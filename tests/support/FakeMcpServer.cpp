@@ -227,6 +227,7 @@ int main(int argc, char** argv) {
   std::string pending_call_id;
   std::string pending_elic_id;
   bool pending_read = false;
+  std::string cancellation_log;
   while (true) {
     const ssize_t n = ::read(STDIN_FILENO, chunk, sizeof(chunk));
     if (n < 0) {
@@ -291,12 +292,24 @@ int main(int argc, char** argv) {
             (Has(line, "\"cursor\"") ? " cursor" : ""));
         if (mode == "crash-on-list") std::_Exit(4);
         Respond(ToolsListResult(ExtractNumericId(line), mode, line));
+      } else if (mode == "cancel-witness" &&
+                 Has(line, "\"method\":\"notifications/cancelled\"")) {
+        cancellation_log += line;
       } else if (Has(line, "\"method\":\"tools/call\"")) {
         Log("fake-mcp: request tools/call");
         if (mode == "slow-call") SleepForever();
         if (mode == "crash-call") std::_Exit(3);
         const std::string id = ExtractNumericId(line);
-        if (mode == "questions") {
+        if (mode == "cancel-witness") {
+          if (pending_call_id.empty()) {
+            pending_call_id = id;
+          } else {
+            Respond(RpcResult(
+                id, R"({"content":[{"type":"text","text":")" +
+                        EscapeJson(pending_call_id + ":" + cancellation_log) +
+                        R"("}]})"));
+          }
+        } else if (mode == "questions") {
           if (const auto question = AskOperator(id, line, form_params);
               !question.empty()) {
             pending_elic_id = question;

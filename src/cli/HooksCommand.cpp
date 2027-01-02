@@ -55,38 +55,27 @@ std::string_view SeverityName(
 void WriteSandboxJson(pike::json::Writer& w,
                       const pike::config::HookSandboxConfig& sb) {
   w.BeginObject("sandbox");
-  w.Field("enabled", sb.enabled);
-  w.Field("allow_tmp", sb.allow_tmp);
   w.StrArrayField("writable_paths", sb.writable_paths);
-  w.Field("max_memory_bytes", sb.max_memory_bytes);
-  w.Field("max_processes", sb.max_processes);
   w.EndObject();
 }
 
 std::string FormatSandboxSummary(const pike::config::HookSandboxConfig& sb) {
-  return pike::StrCat(
-      {"enabled=", sb.enabled ? "true" : "false",
-       " allow_tmp=", sb.allow_tmp ? "true" : "false", " writable_paths=[",
-       detail::JoinStrings(sb.writable_paths, ","),
-       "] max_memory_bytes=", std::to_string(sb.max_memory_bytes),
-       " max_processes=", std::to_string(sb.max_processes)});
+  return "writable_paths=[" + detail::JoinStrings(sb.writable_paths, ",") + "]";
 }
 
-void WriteHookJson(
-    pike::json::Writer& w, const pike::config::HookDefinition& h,
-    const std::optional<pike::config::HookSandboxConfig>& default_sandbox) {
+void WriteHookJson(pike::json::Writer& w,
+                   const pike::config::HookDefinition& h) {
   w.BeginObject();
   w.Field("name", h.name);
   w.Field("source", pike::config::HookSourceName(h.source));
   w.Field("source_path", h.source_path);
-  w.Field("matcher", h.matcher);
+  if (!h.match.empty()) w.StrArrayField("match", h.match);
   w.StrArrayField("command", h.command);
   w.Field("timeout_ms", h.timeout_ms);
   w.Field("on_error", pike::config::HookErrorPolicyName(h.on_error));
   w.Field("async", h.is_async);
-  w.Field("status_message", h.status_message);
   w.StrMapField("env", h.env);
-  WriteSandboxJson(w, pike::config::EffectiveHookSandbox(h, default_sandbox));
+  if (h.sandbox) WriteSandboxJson(w, *h.sandbox);
   w.EndObject();
 }
 
@@ -102,12 +91,11 @@ int EmitHooksJson(const pike::config::HooksConfig& cfg,
   w.Field("cwd", cwd);
   w.Field("config_dir", config_dir);
   w.Field("max_stop_continuations", cfg.max_stop_continuations);
-  WriteSandboxJson(w, cfg.sandbox.value_or(pike::config::HookSandboxConfig{}));
   w.BeginObject("hooks");
   for (const auto& slot : pike::config::HookEventSlots()) {
     w.BeginArray(slot.name);
     for (const auto& h : cfg.*(slot.member)) {
-      WriteHookJson(w, h, cfg.sandbox);
+      WriteHookJson(w, h);
     }
     w.EndArray();
   }
@@ -133,27 +121,20 @@ int EmitHooksJson(const pike::config::HooksConfig& cfg,
   return 0;
 }
 
-void EmitHookText(
-    const pike::config::HookDefinition& h,
-    const std::optional<pike::config::HookSandboxConfig>& default_sandbox,
-    std::string* out) {
-  const pike::config::HookSandboxConfig sb =
-      pike::config::EffectiveHookSandbox(h, default_sandbox);
+void EmitHookText(const pike::config::HookDefinition& h, std::string* out) {
   EmitOut(
       pike::StrCat({"  - name=", h.name,
                     " source=", pike::config::HookSourceName(h.source),
-                    " matcher=", h.matcher,
+                    " match=", detail::JoinStrings(h.match, ","),
                     " timeout_ms=", std::to_string(h.timeout_ms),
                     " on_error=", pike::config::HookErrorPolicyName(h.on_error),
                     " async=", (h.is_async ? "true" : "false"),
-                    " sandbox=", sb.enabled ? "enabled" : "disabled"}),
+                    " sandbox=", h.sandbox ? "enabled" : "disabled"}),
       out);
   EmitOut("    command: " + detail::JoinStrings(h.command, " "), out);
   EmitOut("    source_path: " + h.source_path, out);
-  EmitOut("    sandbox: " + FormatSandboxSummary(sb), out);
-  if (!h.status_message.empty()) {
-    EmitOut("    status_message: " + h.status_message, out);
-  }
+  if (h.sandbox)
+    EmitOut("    sandbox: " + FormatSandboxSummary(*h.sandbox), out);
 }
 
 void EmitHooksText(const pike::config::HooksConfig& cfg,
@@ -167,9 +148,6 @@ void EmitHooksText(const pike::config::HooksConfig& cfg,
   EmitOut(
       "max_stop_continuations: " + std::to_string(cfg.max_stop_continuations),
       out);
-  EmitOut("sandbox: " + FormatSandboxSummary(cfg.sandbox.value_or(
-                            pike::config::HookSandboxConfig{})),
-          out);
   for (const auto& slot : pike::config::HookEventSlots()) {
     const auto& hooks = cfg.*(slot.member);
     EmitOut("", out);
@@ -180,7 +158,7 @@ void EmitHooksText(const pike::config::HooksConfig& cfg,
       continue;
     }
     for (const auto& h : hooks) {
-      EmitHookText(h, cfg.sandbox, out);
+      EmitHookText(h, out);
     }
   }
   EmitOut("", out);
@@ -234,6 +212,10 @@ int CmdList(std::span<const std::string_view> args, std::string_view cwd,
   if (parsed->help_requested) {
     EmitOut(kHelpText, out);
     return 0;
+  }
+  if (explicit_hooks && no_hooks) {
+    EmitErr("Error: --hooks cannot be combined with --no-hooks", err);
+    return 2;
   }
   if (explicit_hooks.has_value() && explicit_hooks->empty()) {
     EmitErr("Error: --hooks requires a non-empty path", err);

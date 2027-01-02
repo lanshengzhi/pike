@@ -10,6 +10,7 @@
 #include <map>
 #include <optional>
 #include <span>
+#include <set>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -33,6 +34,8 @@ constexpr std::array<std::string_view, 3> kCodemodePolicyValues = {"off", "on",
                                                                    "only"};
 constexpr std::array<std::string_view, 3> kSessionMcpModeValues = {
     "disabled", "discover_config", "explicit_only"};
+constexpr std::array<std::string_view, 3> kPolicyPresets = {
+    "full_access", "auto_accept_edits", "approval_required"};
 constexpr std::array<std::string_view, 3> kPolicyDispositionValues = {
     "allow", "ask", "deny"};
 constexpr std::array<std::string_view, 7> kSessionGrantKindValues = {
@@ -195,49 +198,79 @@ struct ExecutionPolicyWire {
   std::map<std::string, pike::tools::McpServerPolicyRule> mcp_server_rules{};
   std::map<std::string, pike::tools::ToolPolicyRule> tool_rules{};
 
-  static constexpr auto JsonFields() noexcept {
-    using pike::json::Field;
-    using T = ExecutionPolicyWire;
-    return std::tuple{
-        Field("preset", &T::preset, {.omit_empty = true}),
-        Field("read_workspace", &T::read_workspace),
-        Field("read_outside_workspace", &T::read_outside_workspace),
-        Field("edit_workspace", &T::edit_workspace),
-        Field("edit_outside_workspace", &T::edit_outside_workspace),
-        Field("bash", &T::bash),
-        Field("mcp_read_only", &T::mcp_read_only),
-        Field("mcp_mutating", &T::mcp_mutating),
-        Field("other_dynamic", &T::other_dynamic),
-        Field("extra_roots", &T::extra_roots, {.omit_empty = true}),
-        Field("extra_read_roots", &T::extra_read_roots, {.omit_empty = true}),
-        Field("mcp_server_rules", &T::mcp_server_rules, {.omit_empty = true}),
-        Field("tool_rules", &T::tool_rules, {.omit_empty = true}),
-    };
-  }
+  static constexpr auto JsonFields() noexcept;
 };
 
 struct PolicyDispositionSlot {
+  pike::tools::ToolCategory category;
   pike::tools::PolicyDisposition pike::tools::ExecutionPolicy::* domain;
   std::optional<pike::tools::PolicyDisposition> ExecutionPolicyWire::* wire;
 };
 
 constexpr std::array<PolicyDispositionSlot, 8> kPolicyDispositionSlots = {{
-    {&pike::tools::ExecutionPolicy::read_workspace,
+    {pike::tools::ToolCategory::kReadWorkspace,
+     &pike::tools::ExecutionPolicy::read_workspace,
      &ExecutionPolicyWire::read_workspace},
-    {&pike::tools::ExecutionPolicy::read_outside_workspace,
+    {pike::tools::ToolCategory::kReadOutsideWorkspace,
+     &pike::tools::ExecutionPolicy::read_outside_workspace,
      &ExecutionPolicyWire::read_outside_workspace},
-    {&pike::tools::ExecutionPolicy::edit_workspace,
+    {pike::tools::ToolCategory::kEditWorkspace,
+     &pike::tools::ExecutionPolicy::edit_workspace,
      &ExecutionPolicyWire::edit_workspace},
-    {&pike::tools::ExecutionPolicy::edit_outside_workspace,
+    {pike::tools::ToolCategory::kEditOutsideWorkspace,
+     &pike::tools::ExecutionPolicy::edit_outside_workspace,
      &ExecutionPolicyWire::edit_outside_workspace},
-    {&pike::tools::ExecutionPolicy::bash, &ExecutionPolicyWire::bash},
-    {&pike::tools::ExecutionPolicy::mcp_read_only,
+    {pike::tools::ToolCategory::kBash, &pike::tools::ExecutionPolicy::bash,
+     &ExecutionPolicyWire::bash},
+    {pike::tools::ToolCategory::kMcpReadOnly,
+     &pike::tools::ExecutionPolicy::mcp_read_only,
      &ExecutionPolicyWire::mcp_read_only},
-    {&pike::tools::ExecutionPolicy::mcp_mutating,
+    {pike::tools::ToolCategory::kMcpMutating,
+     &pike::tools::ExecutionPolicy::mcp_mutating,
      &ExecutionPolicyWire::mcp_mutating},
-    {&pike::tools::ExecutionPolicy::other_dynamic,
+    {pike::tools::ToolCategory::kOtherDynamic,
+     &pike::tools::ExecutionPolicy::other_dynamic,
      &ExecutionPolicyWire::other_dynamic},
 }};
+
+constexpr auto ExecutionPolicyWire::JsonFields() noexcept {
+  using pike::json::Field;
+  using T = ExecutionPolicyWire;
+  return std::apply(
+      [](const auto&... slots) {
+        return std::tuple{
+            Field("preset", &T::preset,
+                  {.omit_empty = true, .allowed_values = kPolicyPresets}),
+            Field(pike::tools::ToolCategoryName(slots.category), slots.wire)...,
+            Field("extra_roots", &T::extra_roots, {.omit_empty = true}),
+            Field("extra_read_roots", &T::extra_read_roots,
+                  {.omit_empty = true}),
+            Field("mcp_server_rules", &T::mcp_server_rules,
+                  {.omit_empty = true}),
+            Field("tool_rules", &T::tool_rules, {.omit_empty = true}),
+        };
+      },
+      kPolicyDispositionSlots);
+}
+
+// Optional fields and maps normally accept null and duplicate keys. A policy
+// replacement must have a single, explicit meaning at every level.
+pike::Status ValidatePolicyFields(pike::json::View object) {
+  std::set<std::string_view> keys;
+  for (auto field = object.ObjectIter(); field.Next();) {
+    const auto key = field.Key();
+    const auto value = field.Value();
+    if (key.empty() || !keys.insert(key).second || value.IsNull()) {
+      return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                        "empty, duplicate or null execution_policy field '" +
+                            std::string{key} + "'");
+    }
+    if (value.IsObject()) {
+      PIKE_TRY(ValidatePolicyFields(value));
+    }
+  }
+  return pike::Ok();
+}
 
 struct McpServerWire {
   std::string name{};
@@ -775,6 +808,10 @@ pike::Status JsonValueCodec<pike::tools::ToolPolicyRule>::Decode(
           "unknown field '" + std::string{key} + "' in tool policy rule");
     }
   }
+  if (!parsed.disposition.has_value()) {
+    return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                      "tool policy rule requires a disposition");
+  }
   out = std::move(parsed);
   return pike::Ok();
 }
@@ -805,41 +842,74 @@ void JsonValueCodec<pike::tools::ToolPolicyRule>::WriteSchema(
   sd::WriteEnumSchema(writer, FieldOptions{}, sd::kPolicyDispositionValues);
   writer.EndObject();
   writer.EndObject();
+  writer.BeginArray("required");
+  writer.Elem("disposition");
+  writer.EndArray();
   writer.Field("additionalProperties", false);
   writer.EndObject();
   writer.EndArray();
+}
+
+pike::Status JsonValueCodec<pike::tools::McpServerPolicyRule>::Decode(
+    View val, pike::tools::McpServerPolicyRule& out) {
+  pike::tools::McpServerPolicyRule rule{};
+  PIKE_TRY(detail::DecodeStruct(val, rule, DecodePolicy{}, nullptr, true));
+  if (!rule.read_only && !rule.mutating && rule.tool_rules.empty()) {
+    return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                      "empty MCP server policy rule");
+  }
+  out = std::move(rule);
+  return pike::Ok();
+}
+
+void JsonValueCodec<pike::tools::McpServerPolicyRule>::Encode(
+    Writer& writer, const pike::tools::McpServerPolicyRule& val) {
+  writer.BeginObject();
+  detail::EncodeStructFields(writer, val);
+  writer.EndObject();
+}
+
+void JsonValueCodec<pike::tools::McpServerPolicyRule>::WriteSchema(
+    Writer& writer, const FieldOptions& opts) {
+  detail::WriteStructSchemaBody<pike::tools::McpServerPolicyRule>(
+      writer, SchemaOptions{}, false, opts);
+  writer.Field("minProperties", 1);
 }
 
 pike::Status JsonValueCodec<pike::tools::ExecutionPolicy>::Decode(
     View val, pike::tools::ExecutionPolicy& out) {
   sd::ExecutionPolicyWire wire{};
   PIKE_TRY(FromJson(val, wire));
+  PIKE_TRY(sd::ValidatePolicyFields(val));
 
-  pike::tools::ExecutionPolicy policy =
-      pike::tools::ExecutionPolicy::FullAccess();
-  if (wire.preset.has_value() && !wire.preset->empty()) {
+  pike::tools::ExecutionPolicy baseline{};
+  if (wire.preset.has_value()) {
     if (*wire.preset == "full_access") {
-      policy = pike::tools::ExecutionPolicy::FullAccess();
+      baseline = pike::tools::ExecutionPolicy::FullAccess();
     } else if (*wire.preset == "auto_accept_edits") {
-      policy = pike::tools::ExecutionPolicy::AutoAcceptEdits();
-    } else if (*wire.preset == "approval_required") {
-      policy = pike::tools::ExecutionPolicy::ApprovalRequired();
+      baseline = pike::tools::ExecutionPolicy::AutoAcceptEdits();
     } else {
-      return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                        "invalid execution_policy preset '" + *wire.preset +
-                            "' (expected full_access, auto_accept_edits, or "
-                            "approval_required)");
+      baseline = pike::tools::ExecutionPolicy::ApprovalRequired();
     }
   }
+  auto policy = baseline;
   for (const auto& slot : sd::kPolicyDispositionSlots) {
-    if (const auto& disp = wire.*(slot.wire); disp.has_value()) {
+    const auto& disp = wire.*(slot.wire);
+    if (disp.has_value()) {
       policy.*(slot.domain) = *disp;
+    } else if (!wire.preset.has_value()) {
+      return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                        "execution_policy requires a preset or all eight "
+                        "category dispositions");
     }
   }
-  policy.extra_roots = std::move(wire.extra_roots);
-  policy.extra_read_roots = std::move(wire.extra_read_roots);
   policy.mcp_server_rules = std::move(wire.mcp_server_rules);
   policy.tool_rules = std::move(wire.tool_rules);
+  // Presets constrain dispositions. The Session Channel resolves and checks
+  // roots against launch authority once the working directory is known.
+  PIKE_TRY(pike::tools::ValidatePolicyReplacement(baseline, policy));
+  policy.extra_roots = std::move(wire.extra_roots);
+  policy.extra_read_roots = std::move(wire.extra_read_roots);
   out = std::move(policy);
   return pike::Ok();
 }
@@ -864,6 +934,20 @@ void JsonValueCodec<pike::tools::ExecutionPolicy>::WriteSchema(
     Writer& writer, const FieldOptions& opts) {
   detail::WriteStructSchemaBody<sd::ExecutionPolicyWire>(
       writer, SchemaOptions{}, false, opts);
+  writer.BeginArray("anyOf");
+  writer.BeginObject();
+  writer.BeginArray("required");
+  writer.Elem("preset");
+  writer.EndArray();
+  writer.EndObject();
+  writer.BeginObject();
+  writer.BeginArray("required");
+  for (const auto& slot : sd::kPolicyDispositionSlots) {
+    writer.Elem(pike::tools::ToolCategoryName(slot.category));
+  }
+  writer.EndArray();
+  writer.EndObject();
+  writer.EndArray();
 }
 
 pike::Status JsonValueCodec<pike::tools::SessionGrantKind>::Decode(

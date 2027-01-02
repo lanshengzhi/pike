@@ -1,4 +1,5 @@
 #include "MockProviderEnvironment.hpp"
+#include "PropertyTest.hpp"
 #include "TestDsl.hpp"
 #include "TestUtils.hpp"
 #include "pike/ai/ModelRuntime.hpp"
@@ -113,11 +114,10 @@ TEST_CASE(
     CHECK((*ch)->Snapshot().resources.diagnostics.empty());
   }
 
-  SUBCASE(
-      "open-time untrusted skip, trust grant, invalid entry, reload, untrust") {
+  SUBCASE("untrusted skip, trust grant, invalid reload, untrust") {
     WriteFileWithParents(
         proj_hooks,
-        R"({"hooks":{"pre_tool_use":[{"name":"p-ok","command":["ok"]},{"name":"p-bad","command":["bad"],"timeout_ms":0}]}})");
+        R"({"hooks":{"pre_tool_use":[{"name":"p-ok","command":["ok"]}]}})");
 
     pike::frontend::SessionChannel::Options opts{};
     opts.spec = BaseChannelSpec(ws, agent);
@@ -146,7 +146,6 @@ TEST_CASE(
     const bool had_genesis_before = ch->Snapshot().has_committed_genesis;
 
     // set_project_trust untrusted -> trusted: project file now parsed, its
-    // invalid entry reported as diagnostic without crashing session.
     REQUIRE(SubmitChannelAndWaitPatch<pike::session::ResourcesReloaded>(
                 *ch,
                 pike::session::SetProjectTrust{
@@ -158,7 +157,7 @@ TEST_CASE(
       CHECK(r.project_trust_state == "trusted");
       CHECK(HasResource(r.detected_local_resources, ".pike/hooks.json"));
       CHECK_FALSE(HasHookDiagContaining(r.diagnostics, "not trusted"));
-      CHECK(HasHookDiagContaining(r.diagnostics, "invalid hook entry"));
+      CHECK_FALSE(HasHookDiagContaining(r.diagnostics, "invalid hook entry"));
     }
 
     // Fix project hooks.json on disk and /reload via slash command.
@@ -174,13 +173,18 @@ TEST_CASE(
     WriteFileWithParents(
         agent + "/hooks.json",
         R"({"hooks":{"pre_tool_use":[{"name":"u-bad","command":[]}]}})");
-    REQUIRE(SubmitChannelAndWaitPatch<pike::session::ResourcesReloaded>(
-                *ch, pike::session::ReloadResources{})
-                .has_value());
-    CHECK(HasHookDiagContaining(ch->Snapshot().resources.diagnostics,
-                                "invalid hook entry"));
-    CHECK(HasHookDiagContaining(ch->Snapshot().resources.diagnostics,
-                                agent + "/hooks.json"));
+    const auto generation = ch->Snapshot().resources.reload_generation;
+    std::optional<pike::Status> status;
+    const auto admitted = ch->Submit(pike::session::ReloadResources{
+        .on_validated = [&](auto result) { status = std::move(result); }});
+    if (admitted) {
+      REQUIRE(PumpUntil(ch->Loop(), [&] { return status.has_value(); }));
+      CHECK_FALSE(status->has_value());
+    } else {
+      CHECK(admitted.error().message.contains("invalid hook entry"));
+    }
+    CHECK(ch->Snapshot().resources.reload_generation == generation);
+    WriteFile(agent + "/hooks.json", "{}");
 
     // set_project_trust trusted -> untrusted: project hooks skipped again.
     REQUIRE(SubmitChannelAndWaitPatch<pike::session::ResourcesReloaded>(
@@ -234,6 +238,86 @@ TEST_CASE(
   }
 }
 
+TEST_CASE("HooksSession: invalid reloads retain the last working guard") {
+  using namespace pike::test;
+  using namespace pike::session;
+  enum class Op : std::uint8_t { kInstall, kRemove, kCorrupt, kRevoke };
+  property::Property<Op> property;
+  property.generate = [](property::Rng& rng) {
+    return static_cast<Op>(rng.Below(4));
+  };
+  property.print = [](Op op) {
+    return std::string{op == Op::kInstall  ? "install"
+                       : op == Op::kRemove ? "remove"
+                       : op == Op::kRevoke ? "revoke"
+                                           : "corrupt"};
+  };
+  property.run = [](const std::vector<Op>& ops) -> std::optional<std::string> {
+    TempDir root;
+    const auto config_dir = root.Path() + "/cfg";
+    const auto path = config_dir + "/hooks.json";
+    const auto project = root.Path() + "/.pike/hooks.json";
+    CreateDirectories(config_dir);
+    pike::config::ProjectTrustStore trust{config_dir};
+    if (!trust.Set(root.Path(), pike::config::TrustDecision::kTrusted))
+      return "cannot grant trust";
+    WriteFileWithParents(
+        project,
+        R"({"hooks":{"pre_tool_use":[{"match":["write"],"command":["/bin/false"]}]}})");
+    pike::EventLoop loop;
+    pike::tools::ToolPipeline pipe{loop, {.workspace_root = root.Path()}};
+    auto models = pike::ai::ModelRuntime::CreateMock({});
+    auto spec = SessionOpenSpec::InMemory("guard-reload");
+    spec.cwd = root.Path();
+    SessionCoordinator::Config config{.model = "mock-model"};
+    config.execution_policy = pike::tools::ExecutionPolicy::FullAccess();
+    config.resources = pike::config::ResourceLoaderOptions{
+        .cwd = root.Path(), .config_dir = config_dir};
+    auto session = SessionCoordinator::Open(loop, models, pipe,
+                                            std::move(config), std::move(spec));
+    if (!session) return session.error().message;
+    bool user_blocks = false;
+    bool project_blocks = true;
+    std::size_t step = 0;
+    for (auto op : ops) {
+      if (op == Op::kRevoke) {
+        if (!trust.Set(root.Path(), pike::config::TrustDecision::kUntrusted))
+          return "cannot revoke trust";
+        project_blocks = false;
+      }
+      const bool invalid = op == Op::kCorrupt || op == Op::kRevoke;
+      if (invalid) {
+        WriteFile(path, "{");
+      } else {
+        user_blocks = op == Op::kInstall;
+        WriteFile(
+            path,
+            user_blocks
+                ? R"({"hooks":{"pre_tool_use":[{"match":["write"],"command":["/bin/false"]}]}})"
+                : "{}");
+      }
+      const auto result = (*session)->Submit(ReloadResources{});
+      if (result.has_value() == invalid) return "wrong reload result";
+      const bool blocked = user_blocks || project_blocks;
+      const auto name = std::to_string(++step);
+      const std::vector<pike::tools::ToolCallRequest> calls{
+          {.id = name,
+           .name = "write",
+           .arguments = "{\"path\":\"" + name + "\",\"content\":\"ok\"}"}};
+      const auto outcomes = RunTaskSync(loop, pipe.ExecuteBatch(calls));
+      if (outcomes.size() != 1 || outcomes.front().success == blocked ||
+          std::filesystem::exists(root.Path() + "/" + name) == blocked) {
+        return "write disagrees with the last valid configuration";
+      }
+    }
+    return std::nullopt;
+  };
+  property::Check(property, {.runs = 30, .max_ops = 8});
+  property::CheckExhaustive<Op>(
+      property, {Op::kInstall, Op::kRemove, Op::kCorrupt, Op::kRevoke},
+      {.depth = 3});
+}
+
 TEST_CASE(
     "HooksSession: SessionCoordinator direct open/reload/trust and hook "
     "overrides") {
@@ -270,15 +354,13 @@ TEST_CASE(
     pike::tools::ToolPipeline pipe{loop, {.workspace_root = ws}};
     auto models = pike::ai::ModelRuntime::CreateMock(
         {.turns = {TextTurn("ok"), TextTurn("ok again")}});
+    CHECK(open_coord(loop, models, pipe, {.model = "mock-model"}) == nullptr);
+    WriteFile(cdir + "/hooks.json", "{}");
     auto coord = open_coord(loop, models, pipe, {.model = "mock-model"});
     REQUIRE(coord != nullptr);
-
-    // Untrusted project hooks + invalid user entry both reported at open.
-    CHECK(CountHookDiagnostics(coord->Snapshot().resources.diagnostics) == 2U);
+    CHECK(CountHookDiagnostics(coord->Snapshot().resources.diagnostics) == 1U);
     CHECK(HasHookDiagContaining(coord->Snapshot().resources.diagnostics,
                                 "not trusted"));
-    CHECK(HasHookDiagContaining(coord->Snapshot().resources.diagnostics,
-                                "invalid hook entry"));
 
     // Trust project via set_project_trust command.
     REQUIRE(SubmitAndWaitPatch<pike::session::ResourcesReloaded>(
@@ -289,8 +371,8 @@ TEST_CASE(
     CHECK(coord->Snapshot().resources.project_trust_state == "trusted");
     CHECK_FALSE(HasHookDiagContaining(coord->Snapshot().resources.diagnostics,
                                       "not trusted"));
-    CHECK(HasHookDiagContaining(coord->Snapshot().resources.diagnostics,
-                                "invalid hook entry"));
+    CHECK_FALSE(HasHookDiagContaining(coord->Snapshot().resources.diagnostics,
+                                      "invalid hook entry"));
 
     // Fix user file on disk and /reload clears diagnostics.
     WriteFileWithParents(cdir + "/hooks.json",
@@ -341,7 +423,7 @@ TEST_CASE(
     const std::string bad_file = dir.Path() + "/bad-hooks.json";
     WriteFileWithParents(
         bad_file,
-        R"({"hooks":{"pre_tool_use":[{"command":["x"],"matcher":"("}]}})");
+        R"({"hooks":{"pre_tool_use":[{"command":["x"],"match":["("]}]}})");
     pike::session::SessionCoordinator::Config bad_cfg{};
     bad_cfg.model = "mock-model";
     bad_cfg.hooks_config_path = bad_file;

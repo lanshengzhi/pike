@@ -530,19 +530,6 @@ constexpr std::string_view PromptDeliveryName(
                                                            : "follow_up";
 }
 
-constexpr std::string_view RunOutcomeName(
-    pike::session::RunOutcome outcome) noexcept {
-  switch (outcome) {
-    case pike::session::RunOutcome::kCompleted:
-      return "completed";
-    case pike::session::RunOutcome::kAborted:
-      return "aborted";
-    case pike::session::RunOutcome::kError:
-      return "error";
-  }
-  return "error";
-}
-
 void WriteCapabilitiesArray(pike::json::Writer& w) {
   w.BeginArray("capabilities");
   ForEachHostCapability([&](std::string_view cap) { w.Elem(cap); });
@@ -965,7 +952,7 @@ void WriteReadModelSnapshot(pike::json::Writer& w,
   w.EndArray();
   w.Field("prompt_runs", snap.prompt_runs);
   w.Field("interrupt_requested", snap.interrupt_requested);
-  w.Field("last_outcome", RunOutcomeName(snap.last_outcome));
+  w.Field("last_outcome", pike::session::RunOutcomeName(snap.last_outcome));
   if (!snap.last_error_code.empty()) {
     w.Field("last_error_code", snap.last_error_code);
   }
@@ -1195,30 +1182,6 @@ std::string_view ErrorCodeSnakeName(pike::ErrorCode code) noexcept {
   return "unknown";
 }
 
-void WriteHostTokenUsageJson(pike::json::Writer& writer,
-                             const pike::ai::TokenUsage& usage) {
-  writer.BeginObject();
-  writer.Field("input", usage.input);
-  writer.Field("output", usage.output);
-  writer.Field("cache_read", usage.cache_read);
-  writer.Field("cache_write", usage.cache_write);
-  writer.OptField("cache_write_1h", usage.cache_write_1h);
-  writer.OptField("reasoning", usage.reasoning);
-  writer.Field("total_tokens", usage.total_tokens);
-  if (usage.cost.has_value()) {
-    writer.BeginObject("cost");
-    writer.Field("input", usage.cost->input);
-    writer.Field("output", usage.cost->output);
-    writer.Field("cache_read", usage.cost->cache_read);
-    writer.Field("cache_write", usage.cost->cache_write);
-    writer.Field("total", usage.cost->total);
-    writer.Field("source", pike::ai::CostSourceName(usage.cost->Source()));
-    writer.OptField("list_total", usage.cost->list_total);
-    writer.EndObject();
-  }
-  writer.EndObject();
-}
-
 std::string EncodeHostSnapshotEvent(
     const pike::session::ReadModelBase& snapshot,
     pike::frontend::HistoryProjection projection) {
@@ -1364,6 +1327,12 @@ void WritePatchFields(pike::json::Writer& w,
   w.Field("aborted", p.aborted);
   if (!p.error_code.empty()) w.Field("error_code", p.error_code);
   if (!p.error_message.empty()) w.Field("error_message", p.error_message);
+  if (p.uncommitted_usage) {
+    w.Field("provider", p.uncommitted_usage->provider);
+    w.Field("model", p.uncommitted_usage->model);
+    w.Key("usage");
+    WriteHostTokenUsageJson(w, p.uncommitted_usage->usage);
+  }
 }
 
 void WritePatchFields(pike::json::Writer& w,
@@ -1466,7 +1435,7 @@ void WritePatchFields(pike::json::Writer& w,
 
 void WritePatchFields(pike::json::Writer& w,
                       const pike::session::RunFinished& p) {
-  w.Field("outcome", host_detail::RunOutcomeName(p.outcome));
+  w.Field("outcome", pike::session::RunOutcomeName(p.outcome));
   if (!p.error_code.empty()) w.Field("error_code", p.error_code);
   if (!p.error_message.empty()) {
     w.Field("error_message", p.error_message);
@@ -2664,9 +2633,15 @@ struct HostSessionEndpoint::Impl {
     const auto weak = lifetime.Weak();
 
     if (cmd == "set_execution_policy") {
+      const auto params = pike::json::ParseDoc(params_json);
+      if (!params || !params->Root().IsObject() || params->Root().Size() != 1) {
+        SendError(env.id, cmd, pike::ErrorCode::kInvalidArgument,
+                  "set_execution_policy requires exactly one policy");
+        return;
+      }
       host_wire::SetExecutionPolicyParamsWire p{};
-      if (const auto st = pike::json::FromJsonString(
-              params_json, p, host_wire::kLenientDecodePolicy);
+      if (const auto st = pike::json::FromJson(params->Root(), p,
+                                               host_wire::kStrictDecodePolicy);
           !st.has_value()) {
         SendError(env.id, cmd, st.error());
         return;
@@ -2821,6 +2796,15 @@ struct HostSessionEndpoint::Impl {
                                   std::string_view params_json, bool& handled) {
     handled = true;
     const auto weak = lifetime.Weak();
+    const auto reply = [weak, id = env.id, command = std::string{cmd}](
+                           const pike::Status& status) {
+      auto* self = weak.Get();
+      if (!self) return;
+      if (status)
+        self->SendOk(id, command);
+      else
+        self->SendError(id, command, status.error());
+    };
 
     if (cmd == "manage_mcp") {
       host_wire::ManageMcpParamsWire p{};
@@ -2841,12 +2825,7 @@ struct HostSessionEndpoint::Impl {
               .server = std::move(p.server),
               .exposure = std::move(p.exposure),
           }});
-      if (!weak.Alive()) return;
-      if (!st.has_value()) {
-        SendError(env.id, cmd, st.error());
-        return;
-      }
-      SendOk(env.id, cmd);
+      reply(st);
       return;
     }
 
@@ -2870,24 +2849,14 @@ struct HostSessionEndpoint::Impl {
       }
       const auto st = channel.Submit(pike::session::SessionCommand{
           pike::session::SetProjectTrust{.action = *act}});
-      if (!weak.Alive()) return;
-      if (!st.has_value()) {
-        SendError(env.id, cmd, st.error());
-        return;
-      }
-      SendOk(env.id, cmd);
+      reply(st);
       return;
     }
 
     if (cmd == "reload_resources") {
-      const auto st = channel.Submit(
-          pike::session::SessionCommand{pike::session::ReloadResources{}});
-      if (!weak.Alive()) return;
-      if (!st.has_value()) {
-        SendError(env.id, cmd, st.error());
-        return;
-      }
-      SendOk(env.id, cmd);
+      const auto st = channel.Submit(pike::session::SessionCommand{
+          pike::session::ReloadResources{.on_validated = reply}});
+      if (!st) reply(st);
       return;
     }
     handled = false;

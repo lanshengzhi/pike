@@ -4,6 +4,7 @@
 #include <yyjson.h>
 
 #include <algorithm>
+#include <set>
 #include <cmath>
 #include <concepts>
 #include <cstdlib>
@@ -521,6 +522,19 @@ ObjectCursor View::ObjectIter() const noexcept {
   cur.count_ = yyjson_obj_size(obj);
   cur.next_ptr_ = cur.count_ > 0 ? unsafe_yyjson_get_first(obj) : nullptr;
   return cur;
+}
+
+Status View::RejectDuplicateKeys() const {
+  if (!IsObject())
+    return Fail(ErrorCode::kInvalidArgument, "expected JSON object");
+  std::set<std::string_view> seen;
+  for (auto it = ObjectIter(); it.Next();) {
+    if (!seen.insert(it.Key()).second) {
+      return Fail(ErrorCode::kInvalidArgument,
+                  "duplicate JSON key '" + std::string{it.Key()} + "'");
+    }
+  }
+  return Ok();
 }
 
 Status View::RejectUnknownKeys(

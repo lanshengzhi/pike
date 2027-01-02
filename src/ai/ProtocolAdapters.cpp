@@ -375,10 +375,7 @@ class StreamingProtocolAdapter final : public detail::InternalProviderAdapter {
     auto dec = std::make_shared<typename Traits::Decoder>(
         std::move(on_event), config_.pricing, config_.max_sse_buffer_bytes);
     return streams_.StartSseStream(
-        std::move(req),
-        Traits::kProtocol == ProviderProtocol::kAnthropicMessages
-            ? GatewayStage::kAnthropicInference
-            : GatewayStage::kInference,
+        std::move(req), GatewayStage::kInference,
         [dec](const pike::SseParser::Event& ev) {
           return dec->FeedSseEvent(ev);
         },
@@ -561,7 +558,7 @@ class OpenAiChatDecoder {
                                 ParseFinishReason(*fr));
           terminal_.Emit(fr);
           FlushPendingReasoningDetails();
-          PIKE_TRY(FlushToolCalls());
+          PIKE_TRY(FlushToolCalls(reason));
           Emit(StreamFinished{.reason = reason,
                               .response_model = response_model_});
         }
@@ -820,8 +817,11 @@ class OpenAiChatDecoder {
     return pike::Ok();
   }
 
-  pike::Status FlushToolCalls() {
+  pike::Status FlushToolCalls(FinishReason reason) {
     for (auto& [_, p] : pending_tools_) {
+      // Keep the fragment as evidence when the output limit cut it short.
+      // Session records the call as not started and stops the run.
+      if (reason == FinishReason::kLength) continue;
       if (p.arguments.empty()) p.arguments = "{}";
       if (!pike::json::ParseDoc(p.arguments)) {
         return pike::Fail(

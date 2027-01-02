@@ -10,8 +10,10 @@
 #include <doctest/doctest.h>
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cstdint>
+#include <filesystem>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -37,6 +39,96 @@ using pike::test::TryWriteFileWithParents;
 using pike::test::WriteFile;
 
 }  // namespace
+
+TEST_CASE("McpCommand: local servers shut down in parallel stages") {
+  TempDir dir;
+  const std::string config = dir.Path() + "/mcp.json";
+  const std::string script = dir.Path() + "/server.py";
+  WriteFile(script, R"py(
+import json, os, signal, sys, time
+name = sys.argv[1]
+with open(name + '.pid', 'w') as log:
+    log.write(str(os.getpid()))
+def record(event):
+    with open(name + '.' + event, 'w') as log:
+        log.write(str(time.monotonic_ns()))
+def terminate(*args):
+    record('term')
+    if name in ('term', 'launcher'):
+        sys.exit(0)
+    time.sleep(1.8)
+    record('still_running')
+signal.signal(signal.SIGTERM, terminate)
+for line in sys.stdin:
+    request = json.loads(line)
+    if 'id' not in request:
+        continue
+    result = {'tools': []}
+    if request['method'] == 'initialize':
+        result = {'protocolVersion': '2025-06-18', 'capabilities': {'tools': {}},
+                  'serverInfo': {'name': name, 'version': '1'}}
+    print(json.dumps({'jsonrpc': '2.0', 'id': request['id'], 'result': result}), flush=True)
+record('eof')
+if name == 'launcher':
+    if os.fork():
+        sys.exit(0)
+    with open(os.devnull, 'wb') as sink:
+        os.dup2(sink.fileno(), 1)
+        os.dup2(sink.fileno(), 2)
+if name != 'eof':
+    time.sleep(10)
+)py");
+  const std::vector<std::string> names{"eof", "term", "first", "second",
+                                       "launcher"};
+  for (const auto& name : names) {
+    pike::tools::McpServerDefinition server;
+    server.transport = pike::tools::McpTransport::kStdio;
+    server.stdio.name = name;
+    server.stdio.argv = {"python3", script, name};
+    REQUIRE(pike::tools::AddMcpServerConfig(config, server).has_value());
+  }
+  pike::EventLoop loop;
+  const auto result = pike::test::RunPikeOnLoop(
+      loop, {"mcp", "list", "--json"},
+      {"PIKE_MCP_CONFIG=" + config, "PIKE_DATA_DIR=" + dir.Path()}, dir.Path());
+  const auto finished = pike::EventLoop::Now().time_since_epoch();
+  REQUIRE(result.exit_code == 0);
+  const auto exists = [](const std::string& path) {
+    std::error_code error;
+    const bool found = std::filesystem::exists(path, error);
+    REQUIRE_FALSE(error);
+    return found;
+  };
+  const auto stamp = [&](const std::string& event) {
+    const auto path = dir.Path() + "/" + event;
+    CAPTURE(event);
+    REQUIRE(exists(path));
+    const std::string text = ReadFile(path);
+    std::int64_t nanos = 0;
+    const auto parsed =
+        std::from_chars(text.data(), text.data() + text.size(), nanos);
+    REQUIRE(parsed.ec == std::errc{});
+    return std::chrono::nanoseconds{nanos};
+  };
+  const auto start = stamp("eof.eof");
+  CHECK_FALSE(exists(dir.Path() + "/eof.term"));
+  for (const std::string name : {"term", "first", "second", "launcher"}) {
+    CAPTURE(name);
+    const auto eof = stamp(name + ".eof");
+    const auto term = stamp(name + ".term");
+    CHECK(eof - start < 1s);
+    CHECK(term - eof >= 450ms);
+    if (name == "first" || name == "second") {
+      CHECK(stamp(name + ".still_running") - term >= 1800ms);
+      CHECK(finished - term >= 1950ms);
+    }
+  }
+  CHECK(finished - start < 4s);
+  for (const auto& name : names) {
+    const auto pid = ReadFile(dir.Path() + "/" + name + ".pid");
+    CHECK_FALSE(exists("/proc/" + pid));
+  }
+}
 
 TEST_CASE("McpCommand: add/list/remove/logout/login, JSON, and validation") {
   TempDir dir;

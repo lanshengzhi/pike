@@ -23,8 +23,7 @@ struct KnownError {
 // Only these literals can cross the diagnostic boundary. In particular, an
 // identifier-shaped string or a substring match is not proof of a safe code.
 KnownError Recognize(json::View error, ErrorCode fallback) {
-  constexpr std::array<KnownError, 22> kKnown{{
-      {"context_length_exceeded", ErrorCode::kContextLengthExceeded},
+  constexpr std::array<KnownError, 21> kKnown{{
       {"invalid_api_key", ErrorCode::kAuthError},
       {"authentication_error", ErrorCode::kAuthError},
       {"permission_error", ErrorCode::kAuthError},
@@ -47,6 +46,18 @@ KnownError Recognize(json::View error, ErrorCode fallback) {
       {"server_error", ErrorCode::kUpstreamServerError},
       {"api_error", ErrorCode::kUpstreamServerError},
   }};
+  if (error.GetString("code") == "context_length_exceeded") {
+    for (const auto key : {"type", "status"}) {
+      const auto category = error.GetString(key).value_or("");
+      if (!category.empty() && category != "context_length_exceeded" &&
+          category != "invalid_request_error" &&
+          category != "invalid_request" && category != "bad_request" &&
+          category != "INVALID_ARGUMENT") {
+        return {{}, fallback};
+      }
+    }
+    return {"context_length_exceeded", ErrorCode::kContextLengthExceeded};
+  }
   for (const auto key : {"code", "type", "status"}) {
     const auto value = error.GetString(key);
     if (!value) continue;
@@ -146,20 +157,16 @@ Error GatewayHttpError(GatewayStage stage, long status, json::View payload) {
   const auto error = ErrorObject(payload);
   auto known = Recognize(error, ErrorCode::kInvalidArgument);
   const bool inference = stage != GatewayStage::kDiscovery;
-  if (status == 401 || status == 403 ||
-      known.category == ErrorCode::kAuthError) {
+  if (status == 413 && known.category != ErrorCode::kContextLengthExceeded) {
+    known.category = ErrorCode::kUpstreamBadRequest;
+  } else if (status == 401 || status == 403 ||
+             known.category == ErrorCode::kAuthError) {
     known.category = ErrorCode::kAuthError;
   } else if (status == 429 || status == 529 ||
              known.category == ErrorCode::kRateLimited) {
     known.category = ErrorCode::kRateLimited;
   } else if (status >= 500) {
     known.category = ErrorCode::kUpstreamServerError;
-  } else if (stage == GatewayStage::kAnthropicInference && status == 400 &&
-             known.name == "invalid_request_error" &&
-             error.GetString("message").value_or("").starts_with(
-                 "prompt is too long:")) {
-    // Legacy Anthropic requests use this form for context overflow.
-    known.category = ErrorCode::kContextLengthExceeded;
   } else if (status >= 400 &&
              known.category == ErrorCode::kUpstreamBadRequest) {
     // An HTTP quota failure must not enable Generate's stream fallback.

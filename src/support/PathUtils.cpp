@@ -201,9 +201,9 @@ Result<fs::path> ResolveBaseDir(std::string_view cwd,
   return NormalizeLexical(base);
 }
 
-Result<std::string> ResolveSingleCleaned(std::string_view cleaned,
-                                         std::string_view cwd,
-                                         std::string_view home_dir) {
+Result<fs::path> ResolveAbsolutePath(std::string_view cleaned,
+                                     std::string_view cwd,
+                                     std::string_view home_dir) {
   if (cleaned.empty()) {
     return Fail(ErrorCode::kInvalidArgument, "path must not be empty");
   }
@@ -213,6 +213,14 @@ Result<std::string> ResolveSingleCleaned(std::string_view cleaned,
                           ResolveBaseDir(cwd, home_dir));
     expanded = base_dir / expanded;
   }
+  return expanded;
+}
+
+Result<std::string> ResolveSingleCleaned(std::string_view cleaned,
+                                         std::string_view cwd,
+                                         std::string_view home_dir) {
+  PIKE_ASSIGN_OR_RETURN(const auto expanded,
+                        ResolveAbsolutePath(cleaned, cwd, home_dir));
   return NormalizeLexical(expanded).generic_string();
 }
 
@@ -273,6 +281,24 @@ Result<std::vector<std::string>> ResolvePathCandidates(
     }
   }
   return out;
+}
+
+Result<std::string> ResolveDirectoryToCwd(std::string_view raw_path,
+                                          std::string_view cwd) {
+  if (raw_path.contains('\0') || cwd.contains('\0')) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "path contains an embedded NUL byte");
+  }
+  PIKE_ASSIGN_OR_RETURN(const auto input, DecodePathPrefix(raw_path));
+  PIKE_ASSIGN_OR_RETURN(const auto absolute,
+                        ResolveAbsolutePath(input, cwd, ResolveHomeDir()));
+  std::error_code ec;
+  const auto resolved = fs::canonical(absolute, ec);
+  if (ec || !fs::is_directory(resolved, ec)) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "expected an existing directory: " + std::string{raw_path});
+  }
+  return resolved.string();
 }
 
 Result<std::string> ResolvePathToCwd(std::string_view raw_path,

@@ -12,7 +12,7 @@
 #include "pike/tools/McpHost.hpp"
 
 #include <cstdint>
-#include <map>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -70,6 +70,8 @@ struct RunUserBash {
 struct SwitchModel {
   static constexpr std::string_view kKind = "switch_model";
   std::string model{};
+  // An explicit level supplied with the model is part of the same choice.
+  std::optional<pike::ai::ThinkingLevel> thinking{};
 };
 
 struct CompactSession {
@@ -125,33 +127,12 @@ struct ImportSession {
   std::string input_path{};
 };
 
-enum class ExportSessionFormat : std::uint8_t {
-  // A `.jsonl` output path exports JSONL; an empty path or any other suffix
-  // exports a self-contained HTML session viewer.
-  kAuto = 0,
-  kJsonl,
-  kHtml,
-};
-
-// Optional resolved theme palette for HTML exports. Keys are theme token
-// names ("userMessageBg", "toolSuccessBg", ...); values are CSS colors
-// ("#rrggbb"). Unset tokens use a built-in dark palette, and page/card/info
-// backgrounds derive from "userMessageBg" unless explicitly set.
-struct ExportSessionTheme {
-  std::map<std::string, std::string, std::less<>> colors{};
-  std::optional<std::string> page_bg{};
-  std::optional<std::string> card_bg{};
-  std::optional<std::string> info_bg{};
-  bool operator==(const ExportSessionTheme&) const = default;
-};
-
-// Exports the active session branch (`/export`). Idle-only. Publishes
-// SessionExported on the Read Model stream with the format and written path.
+// Exports the entire session tree as JSONL (`/export`). Idle-only. An empty
+// output path selects the default filename in the session workspace.
+// Publishes SessionExported with the format and written path.
 struct ExportSession {
   static constexpr std::string_view kKind = "export_session";
   std::string output_path{};
-  ExportSessionFormat format{ExportSessionFormat::kAuto};
-  ExportSessionTheme theme{};
 };
 
 enum class ProjectTrustAction : std::uint8_t {
@@ -170,6 +151,8 @@ struct SetProjectTrust {
 
 struct ReloadResources {
   static constexpr std::string_view kKind = "reload_resources";
+  // Called once for an admitted reload after validation or cancellation.
+  std::function<void(pike::Status)> on_validated{};
 };
 
 // Updates the active set of disabled skill names mid-session. Rejects disabled

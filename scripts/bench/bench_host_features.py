@@ -387,7 +387,6 @@ def bench_media_blob_and_policy(
             "command": "set_execution_policy",
             "params": {
                 "policy": {
-                    "preset": "approval_required",
                     "read_workspace": "allow",
                     "read_outside_workspace": "deny",
                     "edit_workspace": "deny",

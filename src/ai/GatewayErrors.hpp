@@ -12,7 +12,7 @@ namespace pike::ai::proto_detail {
 
 std::uint64_t ParseRetryAfterMs(std::span<const HttpHeader> headers) noexcept;
 
-enum class GatewayStage { kDiscovery, kInference, kAnthropicInference };
+enum class GatewayStage { kDiscovery, kInference };
 
 Error GatewayHttpError(GatewayStage stage, long status, json::View payload);
 void AddGatewayResponseFacts(Error& error, long status,

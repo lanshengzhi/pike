@@ -40,6 +40,16 @@ struct FrameInput {
   std::optional<OverlaySpec> overlay{};
   CursorPosition dock_cursor{};
   const Theme* theme{nullptr};
+
+  [[nodiscard]] bool FitsQuestion(int width, int rows,
+                                  bool in_dock) const noexcept {
+    if (in_dock) return static_cast<int>(dock_lines.size()) < rows;
+    if (!overlay || overlay->lines.empty() || overlay->width > width)
+      return false;
+    const auto height = static_cast<int>(overlay->lines.size());
+    return height <= rows &&
+           (overlay->max_height <= 0 || height <= overlay->max_height);
+  }
 };
 
 void CompositeOverlay(std::vector<std::string>& screen_lines,

@@ -50,7 +50,8 @@ std::string OneHookBody(std::string_view event, std::string_view name,
   w.BeginArray(event);
   w.BeginObject();
   if (!name.empty()) w.Field("name", std::string{name});
-  if (!matcher.empty()) w.Field("matcher", std::string{matcher});
+  if (!matcher.empty())
+    w.StrArrayField("match", std::vector<std::string>{std::string{matcher}});
   w.StrArrayField("command", std::vector<std::string>{script});
   if (!extra_json.empty()) {
     const auto extra = pike::json::ParseDoc(extra_json);
@@ -217,7 +218,7 @@ std::string SingleHookEntry(const std::string& script, std::string_view matcher,
                             std::string_view extra_json = {}) {
   pike::json::Writer w;
   w.BeginObject();
-  w.Field("matcher", std::string{matcher});
+  w.StrArrayField("match", std::vector<std::string>{std::string{matcher}});
   w.StrArrayField("command", std::vector<std::string>{script});
   if (!extra_json.empty()) {
     const auto extra = pike::json::ParseDoc(extra_json);
@@ -446,7 +447,7 @@ TEST_CASE(
   pike::json::Writer pw;
   pw.BeginObject();
   pw.StrArrayField("command", std::vector<std::string>{pre_py});
-  pw.Field("matcher", "mcp__demo__echo");
+  pw.StrArrayField("match", std::vector<std::string>{"mcp__demo__echo"});
   pw.EndObject();
   const std::string pre_entry = pw.Finish();
 
@@ -501,7 +502,7 @@ TEST_CASE(
   pike::json::Writer pre_w;
   pre_w.BeginObject();
   pre_w.StrArrayField("command", std::vector<std::string>{pre_sh});
-  pre_w.Field("matcher", "bash");
+  pre_w.StrArrayField("match", std::vector<std::string>{"bash"});
   pre_w.EndObject();
   env.WritePreAndPost({pre_w.Finish()},
                       {SingleHookEntry(outer_post_sh, "codemode")});

@@ -677,11 +677,12 @@ std::string TuiController::ProjectOverrideNote(const Patch& patch) const {
                    ")";
 }
 
-void TuiController::SelectModelImpl(std::string_view provider,
-                                    const std::string& model_id,
-                                    bool save_default) {
+void TuiController::SelectModelImpl(
+    std::string_view provider, const std::string& model_id, bool save_default,
+    std::optional<pike::ai::ThinkingLevel> thinking) {
   const std::string previous_thinking = base_.thinking_level;
-  if (SubmitCmd(pike::session::SwitchModel{.model = model_id})) {
+  if (SubmitCmd(pike::session::SwitchModel{.model = model_id,
+                                           .thinking = thinking})) {
     auto info = CurrentModelInfo();
     std::string prov =
         !provider.empty()
@@ -857,8 +858,8 @@ void TuiController::SelectModelByPattern(const std::string& pattern) {
       return Render();
     }
     if (res.model) {
-      SelectModel(res.model->id);
-      if (res.thinking_level) SetThinkingLevel(*res.thinking_level);
+      SelectModelImpl({}, res.model->id, /*save_default=*/false,
+                      res.thinking_level);
       return;
     }
   }
@@ -1122,11 +1123,8 @@ const TuiCommandOps::SlashHandler* TuiCommandOps::FindSlashHandler(
       {"/export",
        [](TuiController& c, const std::string& a) {
          const auto path = ParseSlashPathArgument(a);
-         c.SubmitCmdAndRender(pike::session::ExportSession{
-             .output_path = path.value_or(""),
-             .format = pike::session::ExportSessionFormat::kAuto,
-             .theme = c.theme_.ExportTheme(),
-         });
+         c.SubmitCmdAndRender(
+             pike::session::ExportSession{.output_path = path.value_or("")});
        }},
       {"/compact",
        [](TuiController& c, const std::string& a) {

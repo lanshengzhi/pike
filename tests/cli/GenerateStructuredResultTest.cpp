@@ -565,14 +565,15 @@ TEST_CASE("Generate reports Gateway failures without echoed request data") {
       check({.status = 400, .chunks = {json}}, "invalid_argument", "HTTP 400");
       check({.status = 400, .chunks = {std::string{echo}}}, "invalid_argument",
             "HTTP 400");
-      check({.status = 413, .chunks = {json}}, "invalid_argument", "HTTP 413");
+      check({.status = 413, .chunks = {json}}, "upstream_bad_request",
+            "HTTP 413");
       check(
           {.status = 413,
            .chunks =
                {R"({"error":{"code":"context_length_exceeded","message":"DIAGNOSTIC-FIXTURE"}})"}},
           "context_length_exceeded", "HTTP 413");
-      check({.status = 413, .chunks = {std::string{echo}}}, "invalid_argument",
-            "HTTP 413");
+      check({.status = 413, .chunks = {std::string{echo}}},
+            "upstream_bad_request", "HTTP 413");
     }
     SUBCASE("Stream errors") {
       check(SseScript({"data: {\"type\":\"error\"," + json.substr(1) + "\n\n"}),

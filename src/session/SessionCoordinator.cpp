@@ -1,4 +1,3 @@
-#include "SessionHtmlExport.hpp"
 #include "SessionInternal.hpp"
 #include "UserBashResult.hpp"
 
@@ -149,7 +148,8 @@ void ApplyHooksToResourceOptions(const SessionCoordinator::Config& config,
 }
 
 pike::Result<pike::config::LoadedHooksConfig> LoadCoordinatorInitialHooks(
-    std::string_view cwd, const SessionCoordinator::Config& config) {
+    std::string_view cwd, const SessionCoordinator::Config& config,
+    std::span<const std::string> registered) {
   const std::string resolved_cwd =
       cwd.empty() ? pike::config::ResolvePath(".") : std::string{cwd};
   std::string cfg_dir;
@@ -170,22 +170,8 @@ pike::Result<pike::config::LoadedHooksConfig> LoadCoordinatorInitialHooks(
       .project_trusted = trust.trusted,
       .no_hooks = config.no_hooks,
       .explicit_path = config.hooks_config_path,
+      .registered_tool_names = registered,
   });
-}
-
-// Hook-only open-time load for direct `SessionCoordinator::Open` callers that
-// leave `config.resources` unset. Only touches `ReadResources.diagnostics`
-// (never other default fields), and appends nothing when no hooks exist.
-std::vector<pike::config::ResourceDiagnostic> LoadInitialHookDiagnostics(
-    std::string_view cwd, const SessionCoordinator::Config& config) {
-  auto loaded = LoadCoordinatorInitialHooks(cwd, config);
-  if (!loaded.has_value()) {
-    return {{.severity = pike::config::DiagnosticSeverity::kError,
-             .scope = "hooks",
-             .path = config.hooks_config_path,
-             .message = loaded.error().message}};
-  }
-  return std::move(loaded->diagnostics);
 }
 
 ReadResources ProjectResources(
@@ -282,7 +268,8 @@ ReadModelBase BuildInitialReadModel(
     const JsonlSessionStore* store,
     std::unique_ptr<pike::config::ResourceLoader>& resource_loader,
     std::optional<pike::config::ResourceSnapshot>& current_resources,
-    SessionSettings& settings, PromptPrefix& prefix) {
+    SessionSettings& settings, PromptPrefix& prefix,
+    pike::config::LoadedHooksConfig& initial_hooks) {
   prefix.SyncBranch(history.ActiveRecordRefs(), pipeline, false);
   if (config.resources) {
     pike::config::ResourceLoaderOptions opts = *config.resources;
@@ -292,18 +279,10 @@ ReadModelBase BuildInitialReadModel(
     ApplyHooksToResourceOptions(config, opts);
     *config.resources = opts;
     resource_loader = std::make_unique<pike::config::ResourceLoader>(opts);
-    std::optional<pike::config::ResourceSnapshot> snapshot;
-    if (!opts.no_hooks && opts.hooks_config_path.empty() &&
-        config.initial_resources && config.initial_resources->cwd == opts.cwd) {
-      snapshot = std::move(*config.initial_resources);
-    } else if (auto loaded = resource_loader->Reload()) {
-      snapshot = std::move(*loaded);
-    }
-    config.initial_resources.reset();
-    if (snapshot) {
-      (void)settings.Apply(ConfigLoaded{.merged = snapshot->settings.merged});
-      current_resources = std::move(*snapshot);
-    }
+    current_resources = std::move(config.initial_resources);
+    if (current_resources)
+      (void)settings.Apply(
+          ConfigLoaded{.merged = current_resources->settings.merged});
   }
 
   (void)settings.Apply(
@@ -350,11 +329,7 @@ ReadModelBase BuildInitialReadModel(
     base.resources.disabled_skills = initial_disabled_skills;
     base.resources.slash_commands =
         pike::config::BuildSlashCommandRegistry({}, {}).commands;
-    auto hook_diags = LoadInitialHookDiagnostics(base.cwd, config);
-    base.resources.diagnostics.insert(
-        base.resources.diagnostics.end(),
-        std::make_move_iterator(hook_diags.begin()),
-        std::make_move_iterator(hook_diags.end()));
+    base.resources.diagnostics = std::move(initial_hooks.diagnostics);
   }
   SyncUnknownContextWindowDiagnostic(base.resources, now);
   base.execution_policy = config.execution_policy;
@@ -368,18 +343,23 @@ ReadModelBase BuildInitialReadModel(
   return base;
 }
 
-pike::Task<pike::Result<pike::config::ResourceSnapshot>>
-RunOffloadedResourceReload(pike::OffloadPool& pool,
-                           pike::config::ResourceLoaderOptions opts,
-                           std::optional<bool> session_trust_override,
-                           pike::CancelToken token) {
+struct ReloadCandidate {
+  bool trusted{false};
+  pike::Result<pike::config::ResourceSnapshot> snapshot;
+};
+
+pike::Task<pike::Result<ReloadCandidate>> RunOffloadedResourceReload(
+    pike::OffloadPool& pool, pike::config::ResourceLoaderOptions opts,
+    std::optional<bool> session_trust_override, pike::CancelToken token) {
   opts.has_ui = false;
   opts.trust_prompt = {};
   co_return co_await pool.Run(
       [opts = std::move(opts), session_trust_override]() mutable {
         pike::config::ResourceLoader loader{std::move(opts)};
         loader.SetSessionTrustOverride(session_trust_override);
-        return loader.Reload();
+        ReloadCandidate candidate;
+        candidate.snapshot = loader.Reload(&candidate.trusted);
+        return pike::Result<ReloadCandidate>{std::move(candidate)};
       },
       std::move(token));
 }
@@ -1310,18 +1290,19 @@ SessionCoordinator::Impl::Impl(pike::EventLoop& loop_ref,
       mcp(std::make_unique<McpRuntime>(*this)),
       broker(coord_detail::BuildInitialReadModel(
           history, models, pipeline, config, owned->store, resource_loader,
-          current_resources, settings, prefix)) {
+          current_resources, settings, prefix, owned->initial_hooks)) {
   FinishConstruction();
 }
 
 SessionCoordinator::Impl::~Impl() = default;
 
 Status SessionCoordinator::Impl::StartInitialMcp() {
-  if (!mcp) {
-    return Ok();
+  if (mcp) {
+    PIKE_TRY(mcp->Start(broker.State().resources.project_trusted,
+                        config.mcp.fail_fast));
+    if (mcp->startup_slot.Active()) return Ok();
   }
-  const bool project_trusted = broker.State().resources.project_trusted;
-  return mcp->Start(project_trusted, config.mcp.fail_fast);
+  return ValidateHookSelections(*active_hooks);
 }
 
 void SessionCoordinator::Impl::ShutdownMcp() noexcept {
@@ -1460,13 +1441,13 @@ pike::tools::ToolBatchContext SessionCoordinator::Impl::BeginToolBatch() {
 }
 
 void SessionCoordinator::Impl::OnPromptRunFinished(
-    const void* run_ptr, std::optional<pike::Error> error) {
+    const void* run_ptr, RunOutcome outcome, std::optional<pike::Error> error) {
   if (active_run.get() == run_ptr) {
     active_run.reset();
   }
   // An interrupt already held the queue. A prompt submitted since then has
   // released it.
-  if (error && !IsInterruptRequested()) {
+  if (outcome != RunOutcome::kCompleted && !IsInterruptRequested()) {
     prompt_queue_held = true;
   }
   last_run_error = std::move(error);
@@ -1545,7 +1526,7 @@ void SessionCoordinator::Impl::MaybeStartNextQueuedPrompt() {
   const auto weak = lifetime.Weak();
   if (!weak.Alive() || broker.State().status == SessionStatus::kClosed ||
       prompt_queue_held || active_run != nullptr || HasActiveWork() ||
-      broker.State().queued_prompts.empty()) {
+      broker.State().queued_prompts.empty() || !history.CheckWritable()) {
     return;
   }
   auto queued = broker.State().queued_prompts;
@@ -1738,6 +1719,7 @@ void SessionCoordinator::Impl::EnsureResourceLoader() {
     opts.cwd = broker.State().cwd;
   }
   coord_detail::ApplyHooksToResourceOptions(config, opts);
+  opts.registered_tool_names = pipeline.AllToolNames();
   resource_loader = std::make_unique<pike::config::ResourceLoader>(opts);
 }
 
@@ -1762,28 +1744,11 @@ pike::tools::HookCommonContext SessionCoordinator::Impl::BuildHookCommonContext(
   return ctx;
 }
 
-std::vector<std::string>
-SessionCoordinator::Impl::BuildHookSandboxWritableRoots(
-    std::string_view cwd) const {
-  std::vector<std::string> roots{};
-  roots.reserve(1U + config.execution_policy.extra_roots.size());
-  if (!cwd.empty()) {
-    roots.push_back(pike::config::ResolvePath(cwd));
-  }
-  for (const auto& root : config.execution_policy.extra_roots) {
-    if (root.empty()) continue;
-    roots.push_back(pike::config::ResolvePath(root, cwd));
-  }
-  return roots;
-}
-
 void SessionCoordinator::Impl::PopulateCompactionHooks(
     CompactionRunSpec& spec, std::string_view turn_id) const {
   spec.hook_runner = hook_runner;
   spec.active_hooks = active_hooks;
   spec.hook_context = BuildHookCommonContext(turn_id);
-  spec.hook_sandbox_writable_roots =
-      BuildHookSandboxWritableRoots(spec.hook_context.cwd);
   spec.hook_artifacts_dir = pipeline.ArtifactsDir();
 }
 
@@ -1798,9 +1763,7 @@ void SessionCoordinator::Impl::SyncHooksToPipeline() {
       if (!ep.api_key_env.empty()) extra_env_unset.push_back(ep.api_key_env);
     }
   } else {
-    auto loaded =
-        coord_detail::LoadCoordinatorInitialHooks(broker.State().cwd, config);
-    if (loaded.has_value()) *next_hooks = std::move(loaded->config);
+    *next_hooks = std::move(owned->initial_hooks.config);
   }
   active_hooks = std::move(next_hooks);
   pipeline.SetHooksConfig(active_hooks);
@@ -2183,6 +2146,10 @@ void SessionCoordinator::Impl::CancelInFlightMcpWork() {
     return;
   }
   active_reload.Cancel();
+  if (!weak.Alive()) return;
+  if (auto reply = std::exchange(reload_response, {})) {
+    reply(Fail(ErrorCode::kCancelled, "resource reload cancelled"));
+  }
   if (weak.Alive()) {
     active_mcp.Cancel();
   }
@@ -2693,24 +2660,11 @@ Result<void> SessionCoordinator::Impl::SubmitExportSession(
                              : ((owned && owned->store) ? owned->store->cwd()
                                                         : std::string_view{});
   const auto records = coord_detail::HistoryToStoredRecords(history);
-  const bool as_html = command.format == ExportSessionFormat::kHtml ||
-                       (command.format == ExportSessionFormat::kAuto &&
-                        !command.output_path.ends_with(".jsonl"));
-  if (as_html) {
-    PIKE_ASSIGN_OR_RETURN(
-        std::string written,
-        detail::ExportSnapshotToHtmlFile(
-            history.header(), records, history.active_cursor(), export_cwd,
-            command.output_path, history.session_locator(), command.theme,
-            media.DurableStore()));
-    Publish(SessionExported{.format = "html", .output_path = written});
-    return Ok();
-  }
   PIKE_ASSIGN_OR_RETURN(std::string written,
                         JsonlSessionStore::ExportToJsonlFile(
                             history.header(), records, export_cwd,
                             command.output_path, history.session_locator()));
-  Publish(SessionExported{.format = "jsonl", .output_path = written});
+  Publish(SessionExported{.output_path = written});
   return Ok();
 }
 
@@ -2842,34 +2796,49 @@ Result<void> SessionCoordinator::Impl::SubmitSwitchModel(
                 "model '" + command.model +
                     "' has no resolvable metadata in the active model catalog");
   }
-  PIKE_TRY(catalog.SelectModel(command.model));
-  const SettingsDelta changed = settings.Apply(ModelSwitched{
-      .model = command.model, .scoped_thinking = scoped_thinking});
+  PIKE_ASSIGN_OR_RETURN(auto model, catalog.PrepareModel(command.model));
+  SessionSettings candidate = settings;
+  const SettingsDelta changed =
+      candidate.Apply(ModelSwitched{.model = command.model,
+                                    .scoped_thinking = scoped_thinking,
+                                    .thinking = command.thinking});
   std::vector<ConversationRecord> records;
   if (!history.entries().empty()) {
     records.emplace_back(
-        ModelChangeRecord{.provider = settings.Effective().provider,
-                          .model_id = settings.Effective().model});
-    if (changed.thinking) {
-      records.emplace_back(settings.ThinkingRecord());
-      settings.MarkThinkingRecorded();
+        ModelChangeRecord{.provider = candidate.Effective().provider,
+                          .model_id = candidate.Effective().model});
+    if (changed.thinking || command.thinking) {
+      records.emplace_back(candidate.ThinkingRecord());
+      candidate.MarkThinkingRecorded();
     }
   }
-  return PublishSettingsThenCommit(changed, records);
+  return CommitSettings(std::move(candidate), changed, records,
+                        std::move(model));
 }
 
-Result<void> SessionCoordinator::Impl::PublishSettingsThenCommit(
-    const SettingsDelta& changed, std::span<const ConversationRecord> records) {
-  const auto weak = lifetime.Weak();
-  PublishSettings(changed);
-  if (weak.Alive()) {
-    PIKE_TRY(CommitRecords(records));
+Result<void> SessionCoordinator::Impl::CommitSettings(
+    SessionSettings candidate, const SettingsDelta& changed,
+    std::span<const ConversationRecord> records,
+    std::optional<pike::ai::ModelRuntime::CatalogView::PreparedModel> model) {
+  const HistoryMark mark = MarkHistory();
+  if (auto saved = history.AppendBatch(records); !saved) {
+    // A thinking change can fail during a run. Stop any pending continuation
+    // if the store could not establish the previous committed position.
+    if (!history.CheckWritable()) (void)SubmitInterruptRun({});
+    return std::unexpected(std::move(saved.error()));
   }
+  if (model) models.Catalog().ActivateModel(std::move(*model));
+  settings = std::move(candidate);
+  broker.PublishBatch([&] {
+    PublishSettings(changed);
+    PublishRecordsSince(mark);
+  });
   return Ok();
 }
 
 void SessionCoordinator::Impl::OnCatalogUpdated() {
-  if (broker.State().status == SessionStatus::kClosed) {
+  if (broker.State().status == SessionStatus::kClosed ||
+      !history.CheckWritable()) {
     return;
   }
   const auto catalog = models.Catalog();
@@ -2916,6 +2885,7 @@ void SessionCoordinator::Impl::ClearActiveModel() {
 
 Result<std::optional<SessionCoordinator::ModelCycleResult>>
 SessionCoordinator::Impl::CycleModel(bool backward) {
+  PIKE_TRY(history.CheckWritable());
   if (broker.State().status == SessionStatus::kClosed) {
     return Fail(ErrorCode::kInvalidArgument, "session is closed");
   }
@@ -2948,6 +2918,7 @@ SessionCoordinator::Impl::CycleModel(bool backward) {
 
 Result<std::optional<pike::ai::ThinkingLevel>>
 SessionCoordinator::Impl::CycleThinkingLevel() {
+  PIKE_TRY(history.CheckWritable());
   if (broker.State().status == SessionStatus::kClosed) {
     return Fail(ErrorCode::kInvalidArgument, "session is closed");
   }
@@ -2965,14 +2936,12 @@ SessionCoordinator::Impl::CycleThinkingLevel() {
 
 Result<void> SessionCoordinator::Impl::SubmitSetThinkingLevel(
     const SetThinkingLevel& command) {
-  const SettingsDelta changed = settings.Apply(command);
-  if (history.entries().empty()) {
-    PublishSettings(changed);
-    return Ok();
-  }
-  const ConversationRecord record = settings.ThinkingRecord();
-  settings.MarkThinkingRecorded();
-  return PublishSettingsThenCommit(changed, {&record, 1});
+  if (history.entries().empty()) return ApplyAndPublish(command);
+  SessionSettings candidate = settings;
+  const SettingsDelta changed = candidate.Apply(command);
+  const ConversationRecord record = candidate.ThinkingRecord();
+  candidate.MarkThinkingRecorded();
+  return CommitSettings(std::move(candidate), changed, {&record, 1});
 }
 
 pike::AsyncOp SessionCoordinator::Impl::StartMcpElicitation(
@@ -3308,7 +3277,6 @@ Result<void> SessionCoordinator::Impl::CompleteSwitchBranch(
     const std::string& target_id, const std::string& previous_leaf,
     std::string summary, std::optional<pike::ai::TokenUsage> usage,
     std::string details_json) {
-  const auto weak = lifetime.Weak();
   if (!broker.State().queued_prompts.empty()) {
     return Fail(ErrorCode::kBusy,
                 "cannot switch branch while queued prompts are pending");
@@ -3320,56 +3288,16 @@ Result<void> SessionCoordinator::Impl::CompleteSwitchBranch(
   } else {
     PIKE_TRY(history.Fork(target_id));
   }
+  std::vector<ConversationRecord> records;
   if (!history.entries().empty()) {
-    const ConversationRecord head{BranchHeadRecord{
+    records.emplace_back(BranchHeadRecord{
         .target_id = target_id.empty() ? std::nullopt
                                        : std::optional<std::string>{target_id},
-    }};
-    if (const auto appended = history.AppendBatch({&head, 1}, {}); !appended) {
-      // Stay on the old branch, which all other state still describes.
-      PIKE_TRY(history.MoveCursor(previous_cursor));
-      return std::unexpected(appended.error());
-    }
-  }
-  SettingsDelta changed =
-      settings.Apply(BranchEntered{.recorded = history.RecordedSettings()});
-  // `BranchSwitched` carries these itself.
-  changed.provider = changed.model = changed.thinking = false;
-  prefix.SyncBranch(history.ActiveRecordRefs(), pipeline);
-  PublishRecordsSince(mark);
-  if (!weak.Alive()) {
-    return Ok();
-  }
-  auto next_lineage = coord_detail::ProjectLineage(history.LineageIds());
-  Publish(BranchSwitched{
-      .active_cursor = std::string{history.active_cursor()},
-      .lineage = std::move(next_lineage),
-      .session_name = history.SessionName(),
-      .provider = settings.Effective().provider,
-      .model = settings.Effective().model,
-      .thinking_level = std::string{pike::ai::ThinkingLevelName(
-          settings.Effective().thinking)},
-      .compaction_count = history.CompactionCount(),
-  });
-  if (!weak.Alive()) {
-    return Ok();
-  }
-  last_assistant_cache_retention.reset();
-  observation_masking_latched = false;
-  const auto branch_turn =
-      coord_detail::LatestActiveLineageTurnId(broker.State());
-  PublishTurnTelemetryIfChanged(
-      branch_turn ? std::optional<std::string_view>{*branch_turn}
-                  : std::optional<std::string_view>{""});
-  if (weak.Alive()) {
-    PublishSettings(changed);
-  }
-  if (!weak.Alive()) {
-    return Ok();
+    });
   }
   if (!summary.empty()) {
     const bool from_model = usage.has_value();
-    PIKE_TRY(CommitRecord(BranchSummaryRecord{
+    records.emplace_back(BranchSummaryRecord{
         .summary = std::move(summary),
         .source_branch_id = std::string{history.session_id()},
         .source_record_id = previous_leaf.empty() ? "root" : previous_leaf,
@@ -3377,8 +3305,40 @@ Result<void> SessionCoordinator::Impl::CompleteSwitchBranch(
         .usage = std::move(usage),
         .provider = from_model ? settings.Effective().provider : std::string{},
         .model = from_model ? settings.Effective().model : std::string{},
-    }));
+    });
   }
+  if (const auto appended = history.AppendBatch(records); !appended) {
+    // Stay on the old branch, which all other state still describes.
+    PIKE_TRY(history.MoveCursor(previous_cursor));
+    return std::unexpected(appended.error());
+  }
+  SettingsDelta changed =
+      settings.Apply(BranchEntered{.recorded = history.RecordedSettings()});
+  // `BranchSwitched` carries these itself.
+  changed.provider = changed.model = changed.thinking = false;
+  prefix.SyncBranch(history.ActiveRecordRefs(), pipeline);
+  broker.PublishBatch([&] {
+    PublishRecordsSince(mark);
+    auto next_lineage = coord_detail::ProjectLineage(history.LineageIds());
+    Publish(BranchSwitched{
+        .active_cursor = std::string{history.active_cursor()},
+        .lineage = std::move(next_lineage),
+        .session_name = history.SessionName(),
+        .provider = settings.Effective().provider,
+        .model = settings.Effective().model,
+        .thinking_level = std::string{pike::ai::ThinkingLevelName(
+            settings.Effective().thinking)},
+        .compaction_count = history.CompactionCount(),
+    });
+    last_assistant_cache_retention.reset();
+    observation_masking_latched = false;
+    const auto branch_turn =
+        coord_detail::LatestActiveLineageTurnId(broker.State());
+    PublishTurnTelemetryIfChanged(
+        branch_turn ? std::optional<std::string_view>{*branch_turn}
+                    : std::optional<std::string_view>{""});
+    PublishSettings(changed);
+  });
   return Ok();
 }
 
@@ -3431,7 +3391,8 @@ Result<void> SessionCoordinator::Impl::SubmitSwitchBranch(
         if (!self) {
           return;
         }
-        auto finish = [&](Result<void> done) {
+        auto finish = [&](Result<void> done,
+                          std::optional<UsageRecord> usage = std::nullopt) {
           const bool aborted =
               !done && done.error().code == ErrorCode::kCancelled;
           if (!done && !aborted) {
@@ -3443,6 +3404,7 @@ Result<void> SessionCoordinator::Impl::SubmitSwitchBranch(
             finished.error_code = std::string{ErrorCodeName(done.error().code)};
             finished.error_message = done.error().message;
           }
+          if (!done) finished.uncommitted_usage = std::move(usage);
           *sync_result = std::move(done);
           self->Publish(std::move(finished));
           if (Impl* live = weak.Get()) {
@@ -3452,6 +3414,13 @@ Result<void> SessionCoordinator::Impl::SubmitSwitchBranch(
         if (!outcome) {
           finish(std::unexpected(std::move(outcome.error())));
           return;
+        }
+        std::optional<UsageRecord> usage;
+        if (*outcome && (*outcome)->usage) {
+          usage = UsageRecord{.kind = "branch_summary",
+                              .provider = self->settings.Effective().provider,
+                              .model = self->settings.Effective().model,
+                              .usage = *(*outcome)->usage};
         }
         auto done_res =
             *outcome
@@ -3465,7 +3434,7 @@ Result<void> SessionCoordinator::Impl::SubmitSwitchBranch(
         if (self == nullptr) {
           return;
         }
-        finish(std::move(done_res));
+        finish(std::move(done_res), std::move(usage));
       });
   if (!weak.Alive()) {
     return Ok();
@@ -3530,16 +3499,36 @@ Result<void> SessionCoordinator::Impl::SubmitSetProjectTrust(
       clear_overrides();
       break;
   }
+  if (command.action == ProjectTrustAction::kUntrust ||
+      command.action == ProjectTrustAction::kUntrustSessionOnly ||
+      command.action == ProjectTrustAction::kClear) {
+    WithdrawProjectHooks();
+  }
   return SubmitReloadResources({});
 }
 
+void SessionCoordinator::Impl::WithdrawProjectHooks() {
+  if (!active_hooks) return;
+  auto retained = std::make_shared<pike::config::HooksConfig>(*active_hooks);
+  for (const auto& slot : pike::config::HookEventSlots()) {
+    std::erase_if(retained.get()->*slot.member, [](const auto& def) {
+      return def.source == pike::config::HookSource::kProject;
+    });
+  }
+  active_hooks = std::move(retained);
+  pipeline.SetHooksConfig(active_hooks);
+}
+
 Result<void> SessionCoordinator::Impl::SubmitReloadResources(
-    const ReloadResources& /*command*/) {
+    const ReloadResources& command) {
+  const auto weak = lifetime.Weak();
   CancelInFlightMcpWork();
+  if (!weak.Alive())
+    return Fail(ErrorCode::kCancelled, "session closed during reload");
   EnsureResourceLoader();
   if (config.offload_pool != nullptr && !config.offload_pool->IsInline()) {
-    const auto weak = lifetime.Weak();
     auto opts = resource_loader->options();
+    reload_response = command.on_validated;
     (void)active_reload.Start(
         loop,
         [this, opts = std::move(opts)](pike::CancelToken token) mutable {
@@ -3547,24 +3536,61 @@ Result<void> SessionCoordinator::Impl::SubmitReloadResources(
               *config.offload_pool, std::move(opts), session_trust_override,
               std::move(token));
         },
-        [weak](pike::Result<pike::config::ResourceSnapshot> loaded) {
+        [weak](pike::Result<coord_detail::ReloadCandidate> candidate) {
           Impl* self = weak.Get();
           if (!self) {
             return;
           }
+          auto reply = std::exchange(self->reload_response, {});
+          if (candidate && !candidate->trusted) self->WithdrawProjectHooks();
+          auto loaded = candidate
+                            ? std::move(candidate->snapshot)
+                            : pike::Result<pike::config::ResourceSnapshot>{
+                                  std::unexpected(candidate.error())};
+          if (loaded) {
+            if (auto status = self->ValidateHookSelections(loaded->hooks);
+                !status)
+              loaded = std::unexpected(status.error());
+          }
+          if (loaded) {
+            if (auto status = pike::tools::HookRunner::Prepare(loaded->hooks);
+                !status) {
+              loaded = std::unexpected(status.error());
+            }
+          }
           if (!loaded) {
+            if (reply) reply(std::unexpected(loaded.error()));
+            if (!weak.Alive()) return;
             if (loaded.error().code != ErrorCode::kCancelled) {
               self->last_run_error = loaded.error();
+              auto resources = self->broker.State().resources;
+              std::erase_if(resources.diagnostics,
+                            [](const auto& d) { return d.scope == "reload"; });
+              resources.diagnostics.push_back(
+                  {.severity = pike::config::DiagnosticSeverity::kError,
+                   .scope = "reload",
+                   .message = loaded.error().message});
+              self->Publish(
+                  ResourcesReloaded{.resources = std::move(resources)});
+              if (!weak.Alive()) return;
             }
             self->MaybeStartNextQueuedPrompt();
             return;
           }
           self->FinishReloadWithSnapshot(std::move(*loaded));
+          if (reply) reply(Ok());
         });
     return Ok();
   }
-  PIKE_ASSIGN_OR_RETURN(auto next, resource_loader->Reload());
+  bool trusted = false;
+  auto loaded = resource_loader->Reload(&trusted);
+  if (!trusted) WithdrawProjectHooks();
+  PIKE_ASSIGN_OR_RETURN(auto next, std::move(loaded));
+  PIKE_TRY(ValidateHookSelections(next.hooks));
+  PIKE_TRY(pike::tools::HookRunner::Prepare(next.hooks));
+  auto reply = command.on_validated;
   FinishReloadWithSnapshot(std::move(next));
+  if (reply) reply(Ok());
   return Ok();
 }
 
@@ -3740,6 +3766,11 @@ Result<void> SessionCoordinator::Impl::SubmitUpdateUserSettings(
 Result<void> SessionCoordinator::Impl::Submit(const SessionCommand& command) {
   const auto admission = coord_detail::AdmissionFor(command);
   if (admission != coord_detail::CommandAdmission::kAlways &&
+      !std::holds_alternative<CloseSession>(command) &&
+      !std::holds_alternative<ExportSession>(command)) {
+    PIKE_TRY(history.CheckWritable());
+  }
+  if (admission != coord_detail::CommandAdmission::kAlways &&
       broker.State().status == SessionStatus::kClosed) {
     return Fail(ErrorCode::kInvalidArgument, "session is closed");
   }
@@ -3879,16 +3910,25 @@ Result<std::unique_ptr<SessionCoordinator>> SessionCoordinator::Open(
         "Session id must be non-empty, contain only alphanumeric characters, "
         "'-', '_', and '.', and start and end with an alphanumeric character");
   }
-  if (!config.no_hooks && !config.hooks_config_path.empty()) {
-    auto hooks_check = pike::config::LoadHooksConfig({
-        .cwd = spec.cwd,
-        .explicit_path = config.hooks_config_path,
-    });
-    if (!hooks_check.has_value()) {
-      return pike::Fail(hooks_check.error().code, hooks_check.error().message);
-    }
-  }
   auto owned = std::make_unique<Impl::Owned>();
+  if (config.resources) {
+    auto& opts = *config.resources;
+    coord_detail::ApplyHooksToResourceOptions(config, opts);
+    opts.registered_tool_names = pipeline.AllToolNames();
+    if (!spec.cwd.empty()) opts.cwd = spec.cwd;
+    if (!config.initial_resources ||
+        config.initial_resources->cwd != opts.cwd || opts.no_hooks ||
+        !opts.hooks_config_path.empty()) {
+      pike::config::ResourceLoader loader{opts};
+      PIKE_ASSIGN_OR_RETURN(config.initial_resources, loader.Reload());
+    }
+    PIKE_TRY(pike::tools::HookRunner::Prepare(config.initial_resources->hooks));
+  } else {
+    PIKE_ASSIGN_OR_RETURN(owned->initial_hooks,
+                          coord_detail::LoadCoordinatorInitialHooks(
+                              spec.cwd, config, pipeline.AllToolNames()));
+    PIKE_TRY(pike::tools::HookRunner::Prepare(owned->initial_hooks.config));
+  }
   if (spec.mode == SessionOpenSpec::Mode::kInMemory) {
     owned->owned_store.emplace(JsonlSessionStore::InMemory(spec.cwd));
     // optional::emplace returns the contained reference, so no optional
@@ -4004,12 +4044,19 @@ SessionCoordinator::InjectHistory(const session::InjectHistory& command) {
 
 Result<ForkSnapshotResult> SessionCoordinator::ForkSnapshot(
     const ForkSnapshotRequest& request) const {
+  PIKE_TRY(impl_->history.CheckWritable());
   return impl_->history.ForkSnapshot(request);
 }
 pike::AsyncOp SessionCoordinator::WatchMcpStartup(
     std::move_only_function<void(pike::Status)> on_complete) {
   const pike::EventLoop::CallFrame frame{impl_->loop};
-  return impl_->WatchMcpStartup(std::move(on_complete));
+  return impl_->WatchMcpStartup(
+      [weak = impl_->lifetime.Weak(),
+       done = std::move(on_complete)](Status status) mutable {
+        if (auto* self = weak.Get(); self && status)
+          status = self->ValidateHookSelections(*self->active_hooks);
+        if (done) done(std::move(status));
+      });
 }
 
 ReadModelSubscription SessionCoordinator::Subscribe(

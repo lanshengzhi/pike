@@ -108,6 +108,8 @@ struct ActivityHarness {
     h.SubmitLine("/tree");
     h.Type("\x1b[A\x1b[A\r");
     REQUIRE(h.vt.Contains("Summarize abandoned branch?"));
+    REQUIRE(PumpLoopFor(h.channel->Loop(), std::chrono::milliseconds{510})
+                .has_value());
     h.Type("\x1b[B\r");
   }
   void ExpectWorking(std::string_view border) {
