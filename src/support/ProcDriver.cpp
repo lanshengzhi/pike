@@ -566,14 +566,15 @@ namespace {
 
 struct PreparedSandbox {
   bool enabled{false};
+  bool require_enforcement{false};
   const char* const* writable_paths{nullptr};
   std::size_t writable_count{0};
   std::uint64_t max_memory_bytes{0};
   std::uint64_t max_processes{0};
 };
 
-void ApplyChildSandbox(const PreparedSandbox& sb) noexcept {
-  if (!sb.enabled) return;
+bool ApplyChildSandbox(const PreparedSandbox& sb) noexcept {
+  if (!sb.enabled) return true;
   if (sb.max_memory_bytes > 0U) {
     struct rlimit rl{};
     rl.rlim_cur = static_cast<rlim_t>(sb.max_memory_bytes);
@@ -591,11 +592,11 @@ void ApplyChildSandbox(const PreparedSandbox& sb) noexcept {
     defined(SYS_landlock_restrict_self)
   const long abi = ::syscall(SYS_landlock_create_ruleset, nullptr,
                              std::size_t{0}, LANDLOCK_CREATE_RULESET_VERSION);
-  if (abi < 1) {
-    return;
+  if (abi < 1 || (sb.require_enforcement && abi < 3)) {
+    return false;
   }
   if (::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
-    return;
+    return false;
   }
   constexpr std::uint64_t kReadAccess = LANDLOCK_ACCESS_FS_EXECUTE |
                                         LANDLOCK_ACCESS_FS_READ_FILE |
@@ -623,34 +624,44 @@ void ApplyChildSandbox(const PreparedSandbox& sb) noexcept {
   const int ruleset_fd = static_cast<int>(
       ::syscall(SYS_landlock_create_ruleset, &attr, sizeof(attr), 0U));
   if (ruleset_fd < 0) {
-    return;
+    return false;
   }
   auto add_path_rule = [ruleset_fd](const char* path,
                                     std::uint64_t allowed) noexcept {
-    if (path == nullptr || path[0] == '\0') return;
+    if (path == nullptr || path[0] == '\0') return false;
     const int pfd = ::open(path, O_PATH | O_CLOEXEC);
-    if (pfd < 0) return;
+    if (pfd < 0) return false;
     struct landlock_path_beneath_attr rule{};
     rule.allowed_access = allowed;
     rule.parent_fd = pfd;
-    (void)::syscall(SYS_landlock_add_rule, ruleset_fd,
-                    LANDLOCK_RULE_PATH_BENEATH, &rule, 0U);
+    const bool added = ::syscall(SYS_landlock_add_rule, ruleset_fd,
+                                 LANDLOCK_RULE_PATH_BENEATH, &rule, 0U) == 0;
     ::close(pfd);
+    return added;
   };
-  add_path_rule("/", kReadAccess);
+  bool complete = add_path_rule("/", kReadAccess);
   for (std::size_t i = 0; i < sb.writable_count; ++i) {
     const char* p = sb.writable_paths[i];
     if (p == nullptr || p[0] == '\0') continue;
     struct stat st{};
-    if (::stat(p, &st) != 0) continue;
+    if (::stat(p, &st) != 0 ||
+        (sb.require_enforcement && !S_ISDIR(st.st_mode))) {
+      complete = false;
+      continue;
+    }
     if (S_ISDIR(st.st_mode)) {
-      add_path_rule(p, kReadAccess | write_dir_access);
+      complete &= add_path_rule(p, kReadAccess | write_dir_access);
     } else {
-      add_path_rule(p, LANDLOCK_ACCESS_FS_READ_FILE | write_file_access);
+      complete &=
+          add_path_rule(p, LANDLOCK_ACCESS_FS_READ_FILE | write_file_access);
     }
   }
-  (void)::syscall(SYS_landlock_restrict_self, ruleset_fd, 0U);
+  const bool restricted =
+      ::syscall(SYS_landlock_restrict_self, ruleset_fd, 0U) == 0;
   ::close(ruleset_fd);
+  return complete && restricted;
+#else
+  return false;
 #endif
 }
 
@@ -716,7 +727,13 @@ void ApplyChildSandbox(const PreparedSandbox& sb) noexcept {
   if (envp_ptrs != nullptr) {
     ::environ = envp_ptrs;
   }
-  ApplyChildSandbox(sandbox);
+  if (!ApplyChildSandbox(sandbox) && sandbox.require_enforcement) {
+    const int sandbox_error = EPERM;
+    const ssize_t ignored =
+        write(exec_write_fd, &sandbox_error, sizeof(sandbox_error));
+    (void)ignored;
+    _exit(127);
+  }
   ResetCaughtSignalsToDefault(caught_signals);
   // Start every child with an empty signal mask so parent signalfd masks
   // (e.g., SIGTERM/SIGHUP/SIGTSTP/SIGWINCH/SIGPIPE in TUI mode) never block
@@ -861,6 +878,7 @@ Result<OpId> ProcDriver::Spawn(std::vector<std::string> argv,
       }
     }
     prepared_sandbox.enabled = true;
+    prepared_sandbox.require_enforcement = config.sandbox.require_enforcement;
     prepared_sandbox.writable_paths = sandbox_writable_ptrs.data();
     prepared_sandbox.writable_count = sandbox_writable_ptrs.size();
     prepared_sandbox.max_memory_bytes =

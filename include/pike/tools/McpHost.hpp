@@ -49,6 +49,9 @@ enum class McpServerState : std::uint8_t {
   return "error";
 }
 
+// Canonical tool namespace for a service, including the mcp__ prefix.
+[[nodiscard]] std::string McpNamespace(std::string_view server);
+
 struct McpServerSnapshot {
   std::string name{};
   McpConfigScope scope{McpConfigScope::kUser};

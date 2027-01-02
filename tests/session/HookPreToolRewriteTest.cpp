@@ -603,7 +603,7 @@ TEST_CASE(
   }
 
   SUBCASE("non-object updated_arguments is hook_error governed by on_error") {
-    // on_error default warn -> pass -> original command runs.
+    // A malformed rewrite blocks the original command.
     {
       RewriteEnv env;
       const std::string s = pike::test::WriteHookTestScript(
@@ -618,8 +618,8 @@ TEST_CASE(
       REQUIRE(env.SubmitSettled());
       const auto* r = pike::test::MustHookToolRecord(env.C().Snapshot(), "b_w");
       if (r != nullptr) {
-        CHECK(r->success);
-        CHECK(r->content.find("NONOBJ_ORIG") != std::string::npos);
+        CHECK_FALSE(r->success);
+        CHECK(r->error_code == "PermissionDenied");
       }
     }
     // on_error deny -> blocks call fail-closed.
@@ -628,8 +628,8 @@ TEST_CASE(
       const std::string s = pike::test::WriteHookTestScript(
           env.root.Path(), "nonobj_deny.py",
           "echo '{\"updated_arguments\":[1,2]}'\n", false);
-      env.WriteUserHooks({pike::test::BuildHookJsonConfig(
-          "nonobj-deny", s, "bash", R"({"on_error":"deny"})")});
+      env.WriteUserHooks(
+          {pike::test::BuildHookJsonConfig("nonobj-deny", s, "bash")});
       const std::string mark = env.ws + "/nonobj_deny_ran";
       env.Open({.turns = {pike::test::ToolTurn(
                               {BashCall("b_d", "touch \"" + mark + "\"")}),

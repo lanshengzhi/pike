@@ -30,16 +30,15 @@ std::string HookEntryJson(const std::string& script,
   w.BeginArray("command");
   w.Elem(script);
   w.EndArray();
-  if (!matcher.empty()) w.Field("matcher", std::string{matcher});
+  if (!matcher.empty())
+    w.StrArrayField("match", std::vector<std::string>{std::string{matcher}});
   w.EndObject();
   return w.Finish();
 }
 
 }  // namespace
 
-TEST_CASE(
-    "Hooks recursion: nested pike -p from inside a hook skips hooks via "
-    "PIKE_HOOK_DEPTH") {
+TEST_CASE("Hooks recursion: nested pike -p requires explicit --no-hooks") {
   IsolatedCliEnv cli;
   const std::string ws = cli.Root();
   const std::string sse_file = ws + "/mock.sse";
@@ -92,15 +91,13 @@ TEST_CASE(
   // Outer hook ran exactly once and observed PIKE_HOOK_DEPTH=1.
   CHECK(std::string{pike::TrimAscii(ReadFileOrEmpty(invocations_log))} ==
         "hook depth=1");
-  // Nested pike -p actually ran inference to completion (exit 0), with hooks
-  // skipped.
-  CHECK(std::string{pike::TrimAscii(ReadFileOrEmpty(inner_rc))} == "0");
-  CheckHas(ReadFileOrEmpty(inner_out), "recursive mock reply ok");
+  CHECK(std::string{pike::TrimAscii(ReadFileOrEmpty(inner_rc))} == "2");
+  CHECK(ReadFileOrEmpty(inner_out).empty());
+  CheckHas(ReadFileOrEmpty(inner_err), "--no-hooks");
 }
 
 TEST_CASE(
-    "Hooks recursion: outer pike -p with inherited PIKE_HOOK_DEPTH >= 1 skips "
-    "all hooks") {
+    "Hooks recursion: inherited PIKE_HOOK_DEPTH requires explicit opt-out") {
   for (const std::string& depth : {std::string{"1"}, std::string{"2"}}) {
     CAPTURE(depth);
     IsolatedCliEnv cli;
@@ -141,8 +138,16 @@ TEST_CASE(
                          "PIKE_HOOK_DEPTH=" + depth}),
                 ws);
     CAPTURE(r.stderr_text);
-    REQUIRE(r.exit_code == 0);
-    CheckHas(r.stdout_text, "completed with hooks skipped");
+    REQUIRE(r.exit_code == 2);
+    CheckHas(r.stderr_text, "--no-hooks");
+    CHECK(r.stdout_text.empty());
+    CHECK_FALSE(std::filesystem::exists(hits));
+    const auto opted_out = RunPike(
+        {"-p", "--no-session", "--no-mcp", "--no-hooks", "hi"},
+        cli.Env({"PATH=/usr/bin:/bin", "PIKE_PROVIDER=mock",
+                 "PIKE_MOCK_SSE_DIR=" + sse_dir, "PIKE_HOOK_DEPTH=" + depth}),
+        ws);
+    CHECK(opted_out.exit_code == 0);
     CHECK_FALSE(std::filesystem::exists(hits));
   }
 }

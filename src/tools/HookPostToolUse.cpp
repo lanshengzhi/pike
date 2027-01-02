@@ -3,6 +3,7 @@
 #include "pike/support/Json.hpp"
 #include "pike/support/StringUtils.hpp"
 #include "pike/tools/HookRunner.hpp"
+#include "pike/tools/McpHost.hpp"
 
 #include <memory>
 #include <optional>
@@ -123,18 +124,6 @@ std::string BuildPostToolContextRaw(const std::vector<HookRunOutcome>& outcomes,
   return joined;
 }
 
-template <typename ImplT>
-bool HasMatchingPostHook(const ImplT& impl, std::string_view tool_name) {
-  if (HookRunner::HooksDisabledByDepth() || impl.hooks_config == nullptr ||
-      impl.hooks_config->post_tool_use.empty()) {
-    return false;
-  }
-  for (const auto& def : impl.hooks_config->post_tool_use) {
-    if (def.Matches(tool_name)) return true;
-  }
-  return false;
-}
-
 void ApplyFinalRewrite(ToolOutcome& outcome, const PostToolChainState& chain) {
   if (!chain.output_rewritten) return;
   outcome.content = chain.current_output;
@@ -161,7 +150,7 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunPostToolUseHooks(
       outcome.error.code == pike::ErrorCode::kCancelled) {
     co_return outcome;
   }
-  if (!post_hook_detail::HasMatchingPostHook(*impl, call.request.name)) {
+  if (!impl->hooks_config || impl->hooks_config->post_tool_use.empty()) {
     co_return outcome;
   }
 
@@ -173,6 +162,9 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunPostToolUseHooks(
   hreq.event_kind = HookEventKind::kPostToolUse;
   hreq.hooks = impl->hooks_config->post_tool_use;
   hreq.matcher_subject = call.request.name;
+  if (call.dynamic && call.dynamic->mcp_server)
+    hreq.mcp_service = McpNamespace(*call.dynamic->mcp_server).substr(5);
+  hreq.batch_operations = hook_blocks::BatchOperations(call);
   hreq.tool_call_id = call.request.id;
   hreq.parent_tool_call_id = ctx.parent_call_id;
   hreq.route = std::string{hook_blocks::RouteWireName(route)};
@@ -184,8 +176,6 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunPostToolUseHooks(
   }
   hreq.context.model = ctx.bash_env.model;
   hreq.context.execution_policy = impl->execution_policy.preset;
-  hreq.default_sandbox = impl->hooks_config->sandbox;
-  hreq.sandbox_writable_roots = impl->canonical_roots;
   hreq.cancel_token = token;
 
   const auto chain = std::make_shared<post_hook_detail::PostToolChainState>();

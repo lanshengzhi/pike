@@ -166,7 +166,7 @@ std::vector<ArgSpec> BuildPikeSpecs(RawCliOptions* o) {
       b("--no-mcp", "", "Disable MCP server loading and tools",
         sp ? &sp->no_mcp : nullptr),
       v("--hooks", "", "PATH",
-        "Use explicit lifecycle hooks JSON config (replaces discovery)",
+        "Use explicit Lifecycle Hooks JSON (required for Hooks in Host mode)",
         o ? &o->hooks_arg : nullptr),
       b("--no-hooks", "", "Disable all lifecycle hooks for this run",
         sp ? &sp->no_hooks : nullptr),
@@ -767,6 +767,8 @@ Result<CliPlan> ParsePikeCli(std::span<const std::string_view> args,
     // Resolve relative to the operator's directory before resuming a session
     // or applying PIKE_WORKSPACE.
     o.spec.hooks_config_path = pike::config::ResolvePath(*o.hooks_arg);
+  } else if (is_host) {
+    o.spec.no_hooks = true;
   }
   o.spec.provider = o.provider_arg.value_or("");
   o.spec.api_key = o.api_key_arg.value_or("");

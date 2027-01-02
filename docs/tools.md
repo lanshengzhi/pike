@@ -54,6 +54,22 @@ A Script Execution may receive at most 64 MiB cumulative logical results from ne
 
 Use `pike hooks list` to inspect Lifecycle Hooks. `--hooks /absolute/path/to/hooks.json` replaces discovery for a run. `--no-hooks` disables Hooks. Treat Hook programs as trusted code. They can inspect or change inputs and results. See [Lifecycle Hooks](adr/0013-lifecycle-hooks.md) for ordering and failure behavior, and the [Host Protocol](host-protocol.md) for handling approvals, MCP questions and credential renewal.
 
+A `hooks.json` file can contain up to 1 MiB. Across applicable files Pike accepts up to 128 definitions and 64 per event. Invalid entries, unknown fields and unknown events fail the load. For example, this guard checks whole-file writes, including those in `edit_many`.
+
+```json
+{
+  "hooks": {
+    "pre_tool_use": [
+      {"match": ["write"], "command": ["./check-write"], "timeout_ms": 2000}
+    ]
+  }
+}
+```
+
+For tool events, `match` is a nonempty array of exact tool names, `mcp__service__*` for one MCP service, `mcp__*` for all MCP services, or `*` for all tools. Omitting `match` selects every operation. Pike checks exact MCP names against discovered tools and service groups against declared services before the first prompt and on reload. Host mode requires `--hooks PATH` to activate Hooks. A batch invokes a matching Hook once with all targets. Partial edits match `edit` and `read_many` matches `read`. A synchronous pre-tool check must succeed before execution. Set `on_error` to `warn` for advisory prompt or stop checks. Use `async: true` for observers that cannot affect the operation.
+
+Configure Landlock per Hook with `"sandbox": {"writable_paths": ["."]}`. Paths resolve against the event working directory. An empty list allows no ordinary filesystem writes. List a private temporary directory explicitly when needed. If Pike cannot apply the requested isolation, it fails the check before launching the command.
+
 All Hook text contributed to one outward result (denial or ask explanations, feedback, context, replacement text, combined matching definitions, nested script feedback, separators and `<hook_context>` wrappers) shares one 10,000-byte UTF-8 aggregate allowance. Small batches are emitted unchanged. An over-budget batch writes its combined verbatim text to one Output Spill file and emits a UTF-8-safe head and tail preview with the omitted byte count and recovery path. The former per-hook `additional_context_limit` setting is retired; configuration files that still set it are rejected as having an unknown field.
 
 ## Workspace file replacement and cancellation

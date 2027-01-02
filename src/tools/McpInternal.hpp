@@ -642,7 +642,6 @@ using McpHeadersUpdatedCallback =
 [[nodiscard]] std::string McpQualifiedToolName(
     std::string_view server, std::string_view tool,
     const std::unordered_set<std::string>& taken = {});
-[[nodiscard]] std::string McpNamespace(std::string_view server);
 [[nodiscard]] std::string McpServerSummary(std::string_view description,
                                            std::string_view instructions);
 

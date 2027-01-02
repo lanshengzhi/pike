@@ -23,6 +23,30 @@
 #include <vector>
 
 namespace pike::session {
+
+Status SessionCoordinator::Impl::ValidateHookSelections(
+    const pike::config::HooksConfig& hooks) const {
+  const auto names = pipeline.AllToolNames();
+  const auto servers = SnapshotMcpServers();
+  for (const auto& slot : pike::config::HookEventSlots()) {
+    for (const auto& def : hooks.*slot.member) {
+      for (const auto& name : def.match) {
+        if (!name.starts_with("mcp__") || name == "mcp__*") continue;
+        if (name.ends_with("__*")) {
+          if (std::ranges::any_of(servers, [&](const auto& server) {
+                return pike::tools::McpNamespace(server.name) + "__*" == name;
+              }))
+            continue;
+        } else if (std::ranges::contains(names, name))
+          continue;
+        return Fail(ErrorCode::kInvalidArgument,
+                    "unknown Hook tool or service: " + name);
+      }
+    }
+  }
+  return Ok();
+}
+
 namespace prun_detail {
 
 enum class RecoveryAction : std::uint8_t { kFail = 0, kRetry, kCompact };
@@ -723,9 +747,6 @@ struct SessionCoordinator::Impl::PromptRun
     req.hooks = host->active_hooks->user_prompt_submit;
     req.matcher_subject = "";
     req.context = host->BuildHookCommonContext(turn_id);
-    req.default_sandbox = host->active_hooks->sandbox;
-    req.sandbox_writable_roots =
-        host->BuildHookSandboxWritableRoots(req.context.cwd);
     req.cancel_token =
         cancel_token.CanBeCancelled() ? cancel_token : run_cancel.Token();
     req.write_event_fields = [fields](pike::json::Writer& w) {
@@ -1242,6 +1263,11 @@ struct SessionCoordinator::Impl::PromptRun
              pike::Fail(pike::ErrorCode::kCancelled, "prompt run interrupted"));
       co_return false;
     }
+    if (auto status = host->ValidateHookSelections(*host->active_hooks);
+        !status) {
+      Finish(*host, std::unexpected(status.error()));
+      co_return false;
+    }
     co_return true;
   }
 
@@ -1326,20 +1352,6 @@ struct SessionCoordinator::Impl::PromptRun
     return std::nullopt;
   }
 
-  static void PublishStopCapWarning(Host& host, const std::string& message) {
-    ReadResources updated = host.broker.State().resources;
-    std::erase_if(updated.diagnostics,
-                  [](const pike::config::ResourceDiagnostic& d) {
-                    return d.scope == "stop_hooks";
-                  });
-    updated.diagnostics.push_back(pike::config::ResourceDiagnostic{
-        .severity = pike::config::DiagnosticSeverity::kWarning,
-        .scope = "stop_hooks",
-        .message = message,
-    });
-    host.Publish(ResourcesReloaded{.resources = std::move(updated)});
-  }
-
   pike::Task<stop_hook_detail::StopHookGateResult> RunStopHooks() {
     stop_hook_detail::StopHookGateResult empty{};
     Host* host = host_handle.Get();
@@ -1356,9 +1368,6 @@ struct SessionCoordinator::Impl::PromptRun
     input.last_assistant_message = LastCommittedAssistantText(*host);
     input.stop_hook_active = stop_hook_active;
     input.stop_continuations_used = stop_continuations_used;
-    input.default_sandbox = host->active_hooks->sandbox;
-    input.sandbox_writable_roots =
-        host->BuildHookSandboxWritableRoots(input.common.cwd);
     input.artifacts_dir = host->pipeline.ArtifactsDir();
     input.cancel_token = run_cancel.Token();
     co_return co_await stop_hook_detail::RunStopHookGate(std::move(input));
@@ -1380,12 +1389,10 @@ struct SessionCoordinator::Impl::PromptRun
              pike::Fail(pike::ErrorCode::kCancelled, "prompt run interrupted"));
       co_return false;
     }
-    if (!stop_res.cap_warning.empty()) {
-      PublishStopCapWarning(*host, stop_res.cap_warning);
-      host = host_handle.Get();
-      if (!host || finished) {
-        co_return false;
-      }
+    if (!stop_res.check_failure.empty()) {
+      Finish(*host, pike::Fail(pike::ErrorCode::kPermissionDenied,
+                               std::move(stop_res.check_failure)));
+      co_return false;
     }
     if (stop_res.blocked) {
       RuntimeContextDeltaRecord delta{

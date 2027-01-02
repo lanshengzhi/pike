@@ -2,7 +2,10 @@
 
 #include "ToolInvocation.hpp"
 #include "pike/support/Json.hpp"
+#include "ToolWireSchemas.hpp"
 #include "pike/tools/HookOutputSpill.hpp"
+
+#include <algorithm>
 #include "pike/tools/ToolPipeline.hpp"
 
 #include <cstddef>
@@ -13,6 +16,23 @@
 #include <vector>
 
 namespace pike::tools::hook_blocks {
+
+inline std::vector<std::string_view> BatchOperations(
+    const detail::ValidatedCall& call) {
+  if (std::holds_alternative<detail::ReadManyArgs>(call.args)) return {"read"};
+  const auto* batch = std::get_if<detail::EditManyArgs>(&call.args);
+  if (!batch) return {};
+  std::vector<std::string_view> operations;
+  if (std::ranges::any_of(batch->files, [](const auto& file) {
+        return file.content.has_value();
+      }))
+    operations.push_back("write");
+  if (std::ranges::any_of(batch->files, [](const auto& file) {
+        return !file.content.has_value();
+      }))
+    operations.push_back("edit");
+  return operations;
+}
 
 // Keeps model-visible `TextBlock` text identical to `out.content` whenever
 // `content_blocks` already carries any `TextBlock` (wire serializers prefer
