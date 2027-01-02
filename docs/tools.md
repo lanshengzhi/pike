@@ -35,3 +35,9 @@ A script's public error diagnostic in its tool result is limited to 4 KiB (4096 
 `tools.edit_many` validates every target before the first write, so a planning failure changes nothing. If publishing a later file fails, `edit_many` stops without compensating rollback and reports written, unwritten and unknown files.
 
 Use `pike hooks list` to inspect Lifecycle Hooks. `--hooks /absolute/path/to/hooks.json` replaces discovery for a run. `--no-hooks` disables Hooks. Treat Hook programs as trusted code. They can inspect or change inputs and results. See [Lifecycle Hooks](adr/0013-lifecycle-hooks.md) for ordering and failure behavior, and the [Host Protocol](host-protocol.md) for handling approvals, MCP questions and credential renewal.
+
+## Output Spill
+
+When Bash output, Codemode script output, `grep` output or Lifecycle Hook context exceeds its inline budget, Pike can save the overflow to an Output Spill file and return a bounded preview with a recovery path (`spill_path` or a `read` hint). Spill files live in a private per-session directory under the state `artifacts/` directory (`<state>/artifacts/<session-id>/`) with `0700` directory mode and `0600` regular-file mode.
+
+Pike generates each spill file's name and creates it exclusively. File names never derive from a Tool Call ID, so repeated call IDs or different IDs that sanitize to the same text never overwrite an earlier spill. Existing files and symbolic links (including a symlink at the session spill directory) are refused rather than followed or truncated. A later call never replaces or removes a spill file released by an earlier one, and released spill files stay readable by their own Session through `read` under Execution Policy. A spill failure is reported with the result and does not change command or script success status.

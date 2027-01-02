@@ -42,7 +42,6 @@ UserPromptHookFold FoldUserPromptSubmitOutcomes(
   base_spill.artifacts_dir = std::string{artifacts_dir};
   base_spill.cwd = std::string{cwd};
   base_spill.session_id = std::string{session_id};
-  base_spill.label = "user_prompt_submit";
 
   std::string joined;
   for (const auto& o : outcomes) {

@@ -2,6 +2,7 @@
 
 #include "BashSpill.hpp"
 #include "CodemodeDiagnostic.hpp"
+#include "SpillDir.hpp"
 #include "pike/support/FileUtils.hpp"
 #include "pike/support/ImageUtils.hpp"
 #include "pike/support/Json.hpp"
@@ -786,7 +787,7 @@ std::string_view ImageExtensionForMime(std::string_view mime) noexcept {
 }
 
 std::optional<std::string> SaveEmittedImage(
-    const pike::ai::ImageBlock& img, std::size_t index,
+    const pike::ai::ImageBlock& img,
     const bash_kernel::RollingSpillConfig& spill_config) {
   if (spill_config.spill_dir.empty() || img.data.empty()) {
     return std::nullopt;
@@ -795,22 +796,17 @@ std::optional<std::string> SaveEmittedImage(
   if (!decoded.has_value()) {
     return std::nullopt;
   }
-  std::error_code ec;
-  std::filesystem::create_directories(spill_config.spill_dir, ec);
-  if (ec) {
+  auto created = pike::CreateExclusivePrivateFile(
+      spill_config.spill_dir, ImageExtensionForMime(img.mime_type),
+      "codemode image");
+  if (!created.has_value()) return std::nullopt;
+  if (!pike::WriteAllFd(created->fd.Get(), *decoded, "codemode image")
+           .has_value() ||
+      created->fd.Close() != 0) {
+    created->Unlink();
     return std::nullopt;
   }
-  const std::string stem = spill_config.file_stem.empty()
-                               ? std::string{"codemode"}
-                               : spill_config.file_stem;
-  const std::filesystem::path target =
-      std::filesystem::path{spill_config.spill_dir} /
-      (stem + "-image-" + std::to_string(index + 1U) +
-       std::string{ImageExtensionForMime(img.mime_type)});
-  if (!pike::WriteFileAtomically(target.string(), *decoded).has_value()) {
-    return std::nullopt;
-  }
-  return target.string();
+  return created->path;
 }
 
 ToolOutcome RenderScriptOutcome(const ToolCallRequest& request,
@@ -925,7 +921,7 @@ ToolOutcome RenderScriptOutcome(const ToolCallRequest& request,
     saved_image_paths.reserve(result.emitted_images.size());
     for (std::size_t i = 0U; i < result.emitted_images.size(); ++i) {
       saved_image_paths.push_back(
-          SaveEmittedImage(result.emitted_images[i], i, options.spill_config));
+          SaveEmittedImage(result.emitted_images[i], options.spill_config));
     }
     if (const auto& saved0 = saved_image_paths[0]; saved0.has_value()) {
       AppendSection(body, "[image saved to " + *saved0 + "]");
@@ -2044,11 +2040,9 @@ pike::AsyncOp CodemodeExecutor::StartScript(const ToolCallRequest& request,
       .output_budget = output_budget,
       .spill_config =
           bash_kernel::RollingSpillConfig{
-              .spill_dir = bash_kernel::ResolveSessionSpillDir(
+              .spill_dir = pike::tools::spill::ResolveSessionSpillDir(
                   artifacts_dir_, workspace_root_, session_id,
                   "pike-codemode-spill", fallback_spill_dir_),
-              .file_stem =
-                  bash_kernel::SanitizeSpillSegment(request.id, "codemode"),
           },
       .initial_store = host.initial_store,
       .available_tool_names = std::move(available_tool_names),

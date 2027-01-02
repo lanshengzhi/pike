@@ -8,4 +8,6 @@ On timeout or interruption Pike signals the command’s process group and can es
 
 Shell exit alone need not close the output pipes. If descendants keep them open beyond a bounded drain period, Pike reports an Orphaned Pipe with the shell’s exit status and targets the remaining group members for cleanup. Waiting indefinitely would let a descendant hold the call open after the shell finished.
 
+Overflowing output can be saved to an Output Spill file in a private per-Session directory (`0700`) under Pike-generated names. Each file is a `0600` regular file created exclusively, refusing symbolic links and existing files. Names never derive from the Tool Call ID, so repeated or similar call IDs cannot overwrite an earlier released spill; the trade-off is opaque filenames that callers follow through `spill_path` instead of guessing a call ID. A later call never replaces or removes a released spill, and a spill failure is reported without changing the command's status.
+
 A process group cannot guarantee cleanup of every descendant. A process can leave the group, and a shell can background work with redirected output so the call finishes while that work continues. Pike supplies no job handle for such work. Completion of the call alone cannot establish that all effects have ceased.

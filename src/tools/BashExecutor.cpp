@@ -1,6 +1,7 @@
 #include "BashExecutor.hpp"
 
 #include "BashKernelTypes.hpp"
+#include "SpillDir.hpp"
 #include "pike/support/JsonCodec.hpp"
 #include "pike/support/LifetimeGuard.hpp"
 #include "pike/support/ProcDriver.hpp"
@@ -815,10 +816,9 @@ pike::AsyncOp BashExecutor::StartBashInternal(const ToolCallRequest& request,
     }
   }
   const bash_kernel::RollingSpillConfig spill_cfg{
-      .spill_dir = bash_kernel::ResolveSessionSpillDir(
+      .spill_dir = pike::tools::spill::ResolveSessionSpillDir(
           artifacts_dir_, workspace_root_, bash_env.session_id,
           "pike-bash-spill", fallback_spill_dir_),
-      .file_stem = request.id,
       .compact_watermark_bytes = config_.spill_compact_watermark_bytes,
       .head_bytes = config_.spill_head_bytes,
       .tail_bytes = config_.spill_tail_bytes,

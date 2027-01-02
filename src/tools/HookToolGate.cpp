@@ -36,10 +36,8 @@ std::string BuildPreToolContextBlock(
   std::string joined;
   for (const auto& o : outcomes) {
     if (o.additional_context.empty()) continue;
-    HookOutputSpillContext sctx = base_spill;
-    sctx.label = o.name + "-" + o.hook_run_id;
     const std::string piece = BudgetHookAdditionalContext(
-        o.additional_context, o.additional_context_limit, sctx);
+        o.additional_context, o.additional_context_limit, base_spill);
     AppendHookContextPiece(joined, piece);
   }
   return WrapHookContextBlock(joined);

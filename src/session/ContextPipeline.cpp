@@ -2777,7 +2777,6 @@ void AppendAdditionalContext(
   spill.artifacts_dir = spec.hook_artifacts_dir;
   spill.cwd = spec.hook_context.cwd;
   spill.session_id = spec.hook_context.session_id;
-  spill.label = "pre_compact";
 
   std::string joined;
   for (const auto& o : outcomes) {

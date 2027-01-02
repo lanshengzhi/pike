@@ -363,6 +363,10 @@ class ToolPipeline {
     std::size_t max_output_bytes{1u << 20};
     std::size_t max_read_bytes{1u << 20};
     bool auto_resize_images{true};
+    // Base directory for Output Spill files, stored per Session under
+    // `<artifacts_dir>/<session_id>/<generated-id>.log` in private `0700`
+    // directories as exclusive `0600` regular files named by Pike (never
+    // derived from call IDs).
     std::string artifacts_dir{};
     std::size_t spillover_threshold_bytes{std::size_t{16} * 1024U};
     ToolSelectionOptions selection{};

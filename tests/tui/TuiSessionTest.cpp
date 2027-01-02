@@ -670,10 +670,11 @@ TEST_CASE("TuiSession: tool cards, bash errors, and codemode cards/progress") {
       REQUIRE_FALSE(br->error_message.empty());
       REQUIRE(sr != nullptr);
       REQUIRE_FALSE(sr->spilled_output_path.empty());
-      Has(he.vt,
-          {"codemode [script_error]", "1 call (1 ok)", "boom-from-script",
-           "(script_error)", br->error_message, "codemode [completed]",
-           "(truncated; spill:", "cm_spill.log"});
+      const auto sp_base = sr->spilled_output_path.substr(
+          sr->spilled_output_path.rfind('/') + 1);
+      Has(he.vt, {"codemode [script_error]", "1 call (1 ok)",
+                  "boom-from-script", "(script_error)", br->error_message,
+                  "codemode [completed]", "(truncated; spill:", sp_base});
       Lacks(he.vt,
             {"Error[InvalidArgument]:", "Error[ToolExecutionFailed]:",
              "[codemode completed in ", "[codemode script_error after "});
@@ -683,7 +684,7 @@ TEST_CASE("TuiSession: tool cards, bash errors, and codemode cards/progress") {
       const auto rel = he.ReopenPersisted(140, 90);
       Has(rel->vt,
           {"codemode [script_error]", "boom-from-script", "(script_error)",
-           br->error_message, "(truncated; spill:", "cm_spill.log"});
+           br->error_message, "(truncated; spill:", sp_base});
       CHECK_FALSE(rel->vt.Contains("Error[InvalidArgument]:"));
     }
   }

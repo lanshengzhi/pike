@@ -1,6 +1,7 @@
 #pragma once
 
 #include "pike/support/Result.hpp"
+#include "pike/support/UniqueFd.hpp"
 
 #include <cstddef>
 #include <string>
@@ -35,6 +36,30 @@ struct AtomicWriteOptions {
                                      mode_t mode = 0755,
                                      bool enforce_mode = false,
                                      std::string_view label = "directory");
+
+// An exclusively created regular file inside an opened private directory.
+// `dir_fd` remains open so `Unlink` removes the exact entry via `unlinkat`
+// rather than resolving `path` again.
+struct ExclusivePrivateFile {
+  UniqueFd fd{};
+  UniqueFd dir_fd{};
+  std::string name{};
+  std::string path{};
+
+  // Best-effort removal of the created directory entry; also closes `fd`.
+  void Unlink() noexcept;
+};
+
+// Creates missing parents of `dir` at 0700, opens `dir` with
+// O_RDONLY | O_DIRECTORY | O_NOFOLLOW (refusing symlinks and non-directories),
+// verifies `dir` is owned by geteuid(), and enforces mode 0700 on `dir`. Then
+// creates `<random-hex><extension>` inside that opened directory with
+// O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC at mode 0600, drawing
+// fresh random bytes on EEXIST. Existing files and links are never opened or
+// overwritten. `extension` must not contain '/'.
+[[nodiscard]] Result<ExclusivePrivateFile> CreateExclusivePrivateFile(
+    const std::string& dir, std::string_view extension = ".log",
+    std::string_view label = "private file");
 
 // Atomically writes `bytes` to `path` via an exclusive temp file
 // (`O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC`) + optional `fchmod` + optional

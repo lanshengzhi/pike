@@ -272,8 +272,7 @@ Result<void> FillRandomBytes(std::span<std::uint8_t> out) {
   UniqueFd urand{::open("/dev/urandom", O_RDONLY | O_CLOEXEC)};
   if (!urand.Valid()) {
     return Fail(ErrorCode::kIoError,
-                std::string{"cannot read randomness for the OAuth flow: "} +
-                    std::strerror(errno));
+                std::string{"cannot read randomness: "} + std::strerror(errno));
   }
   while (filled < out.size()) {
     const ssize_t n =
@@ -281,9 +280,8 @@ Result<void> FillRandomBytes(std::span<std::uint8_t> out) {
     if (n > 0) {
       filled += static_cast<std::size_t>(n);
     } else if (!(n < 0 && errno == EINTR)) {
-      return Fail(ErrorCode::kIoError,
-                  std::string{"cannot read randomness for the OAuth flow: "} +
-                      std::strerror(errno));
+      return Fail(ErrorCode::kIoError, std::string{"cannot read randomness: "} +
+                                           std::strerror(errno));
     }
   }
   return Ok();

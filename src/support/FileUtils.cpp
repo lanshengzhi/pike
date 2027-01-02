@@ -1,5 +1,6 @@
 #include "pike/support/FileUtils.hpp"
 
+#include "pike/support/OAuthUtils.hpp"
 #include "pike/support/UniqueFd.hpp"
 
 #include <algorithm>
@@ -50,7 +51,134 @@ Status CheckStatSecurity(const std::string& path, const struct stat& st,
   return Ok();
 }
 
+Result<UniqueFd> OpenVerifiedPrivateDir(const std::string& path,
+                                        std::string_view label) {
+  PIKE_TRY(MakeDirectories(path, 0700, true, label));
+  const int raw =
+      ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (raw < 0) {
+    const int saved = errno;
+    return Fail(saved == ELOOP ? ErrorCode::kPermissionDenied
+                               : ErrorCode::kIoError,
+                "cannot open " + std::string{label} + " directory '" + path +
+                    "' safely: " + std::strerror(saved))
+        .WithSysOrHttpCode(saved);
+  }
+  UniqueFd dir_fd{raw};
+
+  struct stat st{};
+  if (::fstat(dir_fd.Get(), &st) != 0) {
+    const int saved = errno;
+    return Fail(ErrorCode::kIoError, "cannot stat " + std::string{label} +
+                                         " directory '" + path +
+                                         "': " + std::strerror(saved))
+        .WithSysOrHttpCode(saved);
+  }
+  if (!S_ISDIR(st.st_mode) || st.st_uid != ::geteuid()) {
+    return Fail(ErrorCode::kPermissionDenied,
+                std::string{label} + " directory '" + path +
+                    "' is not a private directory owned by the current user");
+  }
+  if ((st.st_mode & 07777) != 0700 && ::fchmod(dir_fd.Get(), 0700) != 0) {
+    const int saved = errno;
+    return Fail(ErrorCode::kIoError,
+                "cannot set mode 0700 on " + std::string{label} +
+                    " directory " + "'" + path + "': " + std::strerror(saved))
+        .WithSysOrHttpCode(saved);
+  }
+  return dir_fd;
+}
+
+Result<std::string> RandomHexToken() {
+  constexpr std::string_view kHex = "0123456789abcdef";
+  std::array<std::uint8_t, 16> bytes{};
+  if (const Status filled = pike::FillRandomBytes(bytes); !filled.has_value()) {
+    return std::unexpected(filled.error());
+  }
+  std::string token(32U, '0');
+  for (std::size_t i = 0; i < bytes.size(); ++i) {
+    token[i * 2U] = kHex[static_cast<std::size_t>((bytes[i] >> 4U) & 0x0FU)];
+    token[i * 2U + 1U] = kHex[static_cast<std::size_t>(bytes[i] & 0x0FU)];
+  }
+  return token;
+}
+
 }  // namespace
+
+void ExclusivePrivateFile::Unlink() noexcept {
+  if (!name.empty() && dir_fd.Valid()) {
+    (void)::unlinkat(dir_fd.Get(), name.c_str(), 0);
+  }
+  name.clear();
+  (void)fd.Close();
+}
+
+Result<ExclusivePrivateFile> CreateExclusivePrivateFile(
+    const std::string& dir, std::string_view extension,
+    std::string_view label) {
+  if (dir.empty() || extension.find('/') != std::string_view::npos ||
+      extension.find('\0') != std::string_view::npos) {
+    return Fail(ErrorCode::kInvalidArgument,
+                std::string{label} + " path or extension is invalid");
+  }
+  PIKE_ASSIGN_OR_RETURN(UniqueFd dir_fd, OpenVerifiedPrivateDir(dir, label));
+
+  std::string base = dir;
+  while (base.size() > 1U && base.back() == '/') base.pop_back();
+
+  constexpr int kMaxCreateAttempts = 32;
+  for (int attempt = 0; attempt < kMaxCreateAttempts; ++attempt) {
+    PIKE_ASSIGN_OR_RETURN(std::string token, RandomHexToken());
+    std::string name = std::move(token);
+    name.append(extension);
+    const int raw =
+        ::openat(dir_fd.Get(), name.c_str(),
+                 O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (raw < 0) {
+      if (errno == EEXIST) continue;
+      const int saved = errno;
+      return Fail(ErrorCode::kIoError, "cannot create " + std::string{label} +
+                                           " in '" + dir +
+                                           "': " + std::strerror(saved))
+          .WithSysOrHttpCode(saved);
+    }
+    UniqueFd fd{raw};
+
+    struct stat st{};
+    if (::fstat(fd.Get(), &st) != 0) {
+      const int saved = errno;
+      (void)::unlinkat(dir_fd.Get(), name.c_str(), 0);
+      return Fail(ErrorCode::kIoError, "cannot fstat " + std::string{label} +
+                                           ": " + std::strerror(saved))
+          .WithSysOrHttpCode(saved);
+    }
+    if (!S_ISREG(st.st_mode) || st.st_nlink != 1 || st.st_uid != ::geteuid()) {
+      (void)::unlinkat(dir_fd.Get(), name.c_str(), 0);
+      return Fail(ErrorCode::kPermissionDenied,
+                  "created " + std::string{label} +
+                      " is not a single-link regular file owned by user");
+    }
+    if (::fchmod(fd.Get(), 0600) != 0) {
+      const int saved = errno;
+      (void)::unlinkat(dir_fd.Get(), name.c_str(), 0);
+      return Fail(ErrorCode::kIoError, "cannot set mode 0600 on " +
+                                           std::string{label} + ": " +
+                                           std::strerror(saved))
+          .WithSysOrHttpCode(saved);
+    }
+
+    ExclusivePrivateFile out{};
+    out.path = base + "/" + name;
+    out.name = std::move(name);
+    out.fd = std::move(fd);
+    out.dir_fd = std::move(dir_fd);
+    return out;
+  }
+
+  return Fail(ErrorCode::kBusy, "could not create unique private " +
+                                    std::string{label} + " in '" + dir +
+                                    "' after 32 attempts");
+}
 
 std::string DirectoryOfPath(std::string_view path) {
   const std::size_t slash = path.find_last_of('/');

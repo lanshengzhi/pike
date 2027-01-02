@@ -365,7 +365,7 @@ A pipe that a descendant of a **Command Execution** keeps open after the shell e
 _Avoid_: Zombie process, command timeout
 
 **Output Spill**:
-Output saved separately so it can be read beyond the portion shown inline.
+Output saved separately so it can be read beyond the portion shown inline. Spill files live in a private per-**Session** directory (`0700`) as `0600` regular files with Pike-generated names created exclusively, never derived from a **Tool Call** ID, and never overwrite earlier released files. Released spill files stay readable by their own **Session**.
 _Avoid_: Full transcript, discarded output
 
 **Script Execution**:

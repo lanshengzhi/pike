@@ -114,18 +114,14 @@ std::string BuildPostToolContextBlock(
   std::string joined;
   for (const auto& o : outcomes) {
     if (o.cancelled) continue;
-    HookOutputSpillContext sctx = base_spill;
-    sctx.label = o.name + "-" + o.hook_run_id;
     if (!o.additional_context.empty()) {
       const std::string piece = BudgetHookAdditionalContext(
-          o.additional_context, o.additional_context_limit, sctx);
+          o.additional_context, o.additional_context_limit, base_spill);
       AppendHookContextPiece(joined, piece);
     }
     if (!o.feedback.empty()) {
-      HookOutputSpillContext fb_sctx = sctx;
-      fb_sctx.label.append("-feedback");
       const std::string fb_piece = BudgetHookAdditionalContext(
-          o.feedback, o.additional_context_limit, fb_sctx);
+          o.feedback, o.additional_context_limit, base_spill);
       AppendHookContextPiece(joined, fb_piece);
     }
   }

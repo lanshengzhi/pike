@@ -18,7 +18,6 @@ pike::tools::HookOutputSpillContext MakeStopSpillContext(
   spill.artifacts_dir = std::string{artifacts_dir};
   spill.cwd = std::string{cwd};
   spill.session_id = std::string{session_id};
-  spill.label = "stop";
   return spill;
 }
 

@@ -118,8 +118,9 @@ TEST_CASE("SessionCoordinator: Script Execution OOM framing and spill") {
         "memory_limit");
 
   CHECK(big->success);
-  CheckContainsAll(big->spilled_output_path,
-                   {"s-cm-spill-session", "cm_big.log"});
+  // L6 Q82 / L5 Q253: Pike generates spill identity, never the call ID.
+  CheckContainsAll(big->spilled_output_path, {"s-cm-spill-session", ".log"});
+  CHECK(big->spilled_output_path.find("cm_big.log") == std::string::npos);
   CheckContainsAll(big->content, {"SESS-LINE-0001", "SESS-LINE-2500"});
   CHECK(big->content.find("SESS-LINE-0500") == std::string::npos);
   CHECK(big->details_json.find("SESS-LINE-0001") == std::string::npos);
