@@ -113,7 +113,9 @@ void SessionSettings::On(const ModelSwitched& change) {
   // so it must not undo a level picked since.
   const bool same_model = IsActiveModel(change.model);
   MoveToModel(change.model, effective_.provider);
-  if (!same_model || change.scoped_thinking) {
+  if (change.thinking) {
+    On(SetThinkingLevel{.level = *change.thinking});
+  } else if (!same_model || change.scoped_thinking) {
     ResolveThinkingForModel(change.scoped_thinking);
   }
 }
@@ -131,7 +133,8 @@ void SessionSettings::On(const CatalogRefreshed& /*change*/) {
     return;
   }
   ClearWindow();
-  if (const auto info = models_.Catalog().ResolveModel(effective_.model)) {
+  if (const auto info =
+          models_.get().Catalog().ResolveModel(effective_.model)) {
     AdoptMetadata(*info);
   }
 }
@@ -209,7 +212,8 @@ void SessionSettings::MoveToModel(std::string model, std::string provider) {
   const bool changed = effective_.model != model;
   effective_.model = std::move(model);
   effective_.provider = std::move(provider);
-  if (const auto info = models_.Catalog().ResolveModel(effective_.model)) {
+  if (const auto info =
+          models_.get().Catalog().ResolveModel(effective_.model)) {
     AdoptMetadata(*info);
   } else if (changed) {
     // An unknown model has an unknown window, never the previous model's.
@@ -258,7 +262,7 @@ std::optional<pike::ai::ThinkingLevel> SessionSettings::ModelThinking() const {
     return std::nullopt;
   }
   const auto& levels = config_->tui.model_thinking_levels;
-  const auto info = models_.Catalog().ResolveModel(effective_.model);
+  const auto info = models_.get().Catalog().ResolveModel(effective_.model);
   const auto it =
       levels.find(info ? info->provider + "/" + info->id
                        : effective_.provider + "/" + effective_.model);
@@ -283,7 +287,7 @@ pike::ai::PromptCacheScope SessionSettings::ResolvePromptCacheScope() const {
   if (overrides_.prompt_cache_scope) {
     return *overrides_.prompt_cache_scope;
   }
-  const auto catalog = models_.Catalog();
+  const auto catalog = models_.get().Catalog();
   if (!config_) {
     return catalog.PromptCacheScopeFor(effective_.model, effective_.provider);
   }
@@ -311,14 +315,14 @@ bool SessionSettings::IsActiveModel(const std::string& model) const {
   if (model == effective_.model) {
     return true;
   }
-  const auto left = models_.Catalog().ResolveModel(effective_.model);
-  const auto right = models_.Catalog().ResolveModel(model);
+  const auto left = models_.get().Catalog().ResolveModel(effective_.model);
+  const auto right = models_.get().Catalog().ResolveModel(model);
   return left && right && left->id == right->id &&
          left->provider == right->provider;
 }
 
 void SessionSettings::Resolve() {
-  const auto info = models_.Catalog().ResolveModel(effective_.model);
+  const auto info = models_.get().Catalog().ResolveModel(effective_.model);
   effective_.thinking =
       info ? info->ClampThinking(target_thinking_) : target_thinking_;
   effective_.cache_retention = ResolveCacheRetention();

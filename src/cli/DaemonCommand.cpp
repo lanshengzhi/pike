@@ -1614,7 +1614,9 @@ struct DaemonServer::Impl {
                                 }));
       thinking_to_apply = sel.thinking_level;
       if (!sel.model_key.empty()) {
-        const auto switched = sess->channel->SwitchModel(sel.model_key);
+        const auto switched =
+            sess->channel->SwitchModel(sel.model_key, thinking_to_apply);
+        thinking_to_apply.reset();
         if (!weak.Alive()) {
           return pike::Fail(pike::ErrorCode::kCancelled,
                             "daemon server stopped during model switch");

@@ -1,4 +1,5 @@
 #include "PropertyTest.hpp"
+#include "ScopedFileSizeLimit.hpp"
 #include "SpillTestSupport.hpp"
 #include "TestDsl.hpp"
 #include "TestUtils.hpp"
@@ -11,7 +12,6 @@
 #include <doctest/doctest.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -272,35 +272,6 @@ std::optional<std::string> RunSpillSequence(const std::vector<SpillOp>& ops) {
   }
   return std::nullopt;
 }
-
-// Ignores SIGXFSZ and sets only RLIMIT_FSIZE's soft limit so partial
-// regular-file writes fail with EFBIG; restores both on scope exit. Pipes are
-// unaffected.
-class ScopedFileSizeLimit {
- public:
-  explicit ScopedFileSizeLimit(rlim_t max_bytes) {
-    REQUIRE(::getrlimit(RLIMIT_FSIZE, &old_limit_) == 0);
-    const struct rlimit lim{max_bytes, old_limit_.rlim_max};
-    struct sigaction ign{};
-    ign.sa_handler = SIG_IGN;
-    ::sigemptyset(&ign.sa_mask);
-    REQUIRE(::sigaction(SIGXFSZ, &ign, &old_action_) == 0);
-    REQUIRE(::setrlimit(RLIMIT_FSIZE, &lim) == 0);
-    active_ = true;
-  }
-  ScopedFileSizeLimit(const ScopedFileSizeLimit&) = delete;
-  ScopedFileSizeLimit& operator=(const ScopedFileSizeLimit&) = delete;
-  ~ScopedFileSizeLimit() noexcept {
-    if (!active_) return;
-    (void)::setrlimit(RLIMIT_FSIZE, &old_limit_);
-    (void)::sigaction(SIGXFSZ, &old_action_, nullptr);
-  }
-
- private:
-  struct rlimit old_limit_{};
-  struct sigaction old_action_{};
-  bool active_{false};
-};
 
 }  // namespace spill_file_identity_test
 

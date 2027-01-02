@@ -290,8 +290,9 @@ class TuiController final {
   [[nodiscard]] std::vector<pike::ai::ModelInfo> AvailableChatModels() const;
   [[nodiscard]] std::vector<pike::ai::ModelInfo> BuildAvailableModelsList()
       const;
-  void SelectModelImpl(std::string_view provider, const std::string& model_id,
-                       bool save_default);
+  void SelectModelImpl(
+      std::string_view provider, const std::string& model_id, bool save_default,
+      std::optional<pike::ai::ThinkingLevel> thinking = std::nullopt);
   // Non-empty when `.pike/config.json` overrides a session setting in `patch`
   // that was just saved to the user's config.
   [[nodiscard]] std::string ProjectOverrideNote(

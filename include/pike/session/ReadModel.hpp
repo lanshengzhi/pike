@@ -264,6 +264,8 @@ struct ReadModelBase {
   std::optional<ReadUserBash> user_bash{};
   // True while the branch being left is summarized before a SwitchBranch.
   bool summarizing_branch{false};
+  // Reported usage from summaries whose branch change could not be committed.
+  std::vector<UsageRecord> uncommitted_summary_usage{};
   // Steering/Follow-Up messages accepted but not yet injected into the active
   // (or next) Prompt Run, in submission order. This is the authoritative queue
   // projection: it survives an aborted or failed run so a frontend can render
@@ -427,15 +429,15 @@ struct BranchSummaryStarted {
   bool operator==(const BranchSummaryStarted&) const = default;
 };
 
-// Ends every BranchSummaryStarted. If the branch was switched, that
-// BranchSwitched comes first; `success` is false when saving the summary failed
-// after it.
+// Ends every BranchSummaryStarted. A successful save publishes BranchSwitched
+// first. If the save fails, the previous branch stays active.
 struct BranchSummaryFinished {
   static constexpr std::string_view kKind = "branch_summary_finished";
   bool success{true};
   bool aborted{false};
   std::string error_code{};
   std::string error_message{};
+  std::optional<UsageRecord> uncommitted_usage{};
   bool operator==(const BranchSummaryFinished&) const = default;
 };
 
@@ -743,8 +745,9 @@ void ApplyReadModelPatchInPlace(ReadModelBase& base,
 [[nodiscard]] std::vector<const ReadRecord*> ActiveWindowRecords(
     const ReadModelBase& base);
 
-// Cumulative session statistics aggregated over ALL records in `base.records`
-// plus active branch context-window usage (stopping at
+// Cumulative session statistics over all records and reported usage from
+// uncommitted branch summaries in this live session, plus active branch
+// context-window usage (stopping at
 // CompactionBoundaryRecord).
 struct SessionStats {
   std::int64_t user_messages{0};

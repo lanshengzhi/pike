@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <variant>
@@ -86,6 +87,7 @@ struct ModelSwitched {
   std::string model{};
   // Level named beside the model in the scoped list (`model:level`).
   std::optional<pike::ai::ThinkingLevel> scoped_thinking{};
+  std::optional<pike::ai::ThinkingLevel> thinking{};
 };
 struct ModelCleared {};
 // Model metadata may have changed under the active model.
@@ -196,7 +198,7 @@ class SessionSettings {
   // Recomputes `effective_` from the sources below.
   void Resolve();
 
-  const pike::ai::ModelRuntime& models_;
+  std::reference_wrapper<const pike::ai::ModelRuntime> models_;
   LaunchSettings launch_;
   std::optional<pike::config::Settings> config_{};
   Overrides overrides_{};
