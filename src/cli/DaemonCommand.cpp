@@ -1832,9 +1832,7 @@ struct DaemonServer::Impl {
     TouchSession(*sess);
     const auto& snap = sess->channel->Snapshot();
     const std::string_view status =
-        finished->outcome == pike::session::RunOutcome::kCompleted ? "completed"
-        : finished->outcome == pike::session::RunOutcome::kAborted ? "aborted"
-                                                                   : "error";
+        pike::session::RunOutcomeName(finished->outcome);
     std::string error_text = finished->error_message;
     if (finished->outcome == pike::session::RunOutcome::kError) {
       if (const auto last_err = sess->channel->LastRunError()) {
@@ -2896,7 +2894,7 @@ int InterpretDaemonRunResponse(std::string_view response_json, bool json_mode) {
     detail::EmitErr(err.empty() ? std::string_view{"Request aborted"} : err);
     return 1;
   }
-  if (status != "completed") {
+  if (status != "completed" && status != "truncated") {
     const std::string_view err = data.GetString("error").value_or("");
     const std::string_view code =
         data.GetString("error_code").value_or("Internal");
@@ -2906,15 +2904,16 @@ int InterpretDaemonRunResponse(std::string_view response_json, bool json_mode) {
                               {"Error[", code, "]: prompt run failed"})});
     return 1;
   }
+  const bool truncated = status == "truncated" || finish_reason == "length";
   if (json_mode) {
-    return finish_reason == "length" ? 1 : 0;
+    return truncated ? 1 : 0;
   }
   if (const auto text = data.GetString("text");
       text.has_value() && !text->empty()) {
     detail::EmitOut(*text);
     std::fflush(stdout);
   }
-  if (finish_reason == "length") {
+  if (truncated) {
     detail::EmitErr(
         "Warning: response truncated: the model reached its output token "
         "limit (finish reason: length)");

@@ -670,7 +670,7 @@ TEST_CASE(
   REQUIRE(trunc_lines.size() == 1U);
   const auto trunc_resp = ParseJson(trunc_lines.back());
   CHECK(trunc_resp.GetBool("success") == true);
-  CHECK(JsonPath(trunc_resp, "data").GetString("status") == "completed");
+  CHECK(JsonPath(trunc_resp, "data").GetString("status") == "truncated");
   CHECK(JsonPath(trunc_resp, "data").GetString("finish_reason") == "length");
   CHECK(JsonPath(trunc_resp, "data").GetString("text") == "cut-short");
 

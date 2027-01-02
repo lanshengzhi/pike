@@ -36,6 +36,8 @@ The configuration directory also contains `keybindings.json`, `mcp.json`, `hooks
 
 Project Trust and permission to execute an individual tool are separate decisions. Use `--no-context-files` to disable `AGENTS.md` and `CLAUDE.md` discovery, `--no-hooks` to disable Lifecycle Hooks and `--no-mcp` to disable MCP loading. See [command-line use](usage.md) for inspection and scripting.
 
+Set `compaction.enabled` to `false` in `config.json` to disable automatic compaction, including recovery from a structured context overflow. Manual `/compact` remains available. See [session recovery](sessions.md#branch-or-copy-a-conversation).
+
 TUI preferences live under `"tui"` in `config.json` (and `/settings` in the UI). `"mode"` selects `"fullscreen"` (default) or `"regular"`. `"external_editor"` sets the command for `Ctrl+G` (falling back to `$VISUAL` then `$EDITOR` when unset). `"fullscreen_exit_output"` selects `"transcript"` (default) or `"resume_hint"`; transcript output applies only to normal operator exits, never to process signals (`SIGINT`/`SIGTERM`/`SIGHUP`), disconnects or other abnormal exits (see [keyboard keys versus process signals](usage.md#keyboard-keys-versus-process-signals)).
 
 ## MCP configuration

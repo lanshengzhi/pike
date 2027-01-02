@@ -139,6 +139,8 @@ struct GenerateTextResponse {
   std::optional<std::string> response_model{};
   std::optional<GenerateUsageWire> usage{};
   std::vector<std::string> warnings{};
+  // Present when generation ends at the model's output limit.
+  std::optional<std::string> outcome{};
 
   static constexpr auto JsonFields() noexcept {
     using pike::json::Field;
@@ -151,6 +153,7 @@ struct GenerateTextResponse {
         Field("response_model", &T::response_model),
         Field("usage", &T::usage),
         Field("warnings", &T::warnings, {.omit_empty = true}),
+        Field("outcome", &T::outcome),
     };
   }
 

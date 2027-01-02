@@ -456,17 +456,6 @@ struct RetryPolicy {
 };
 using RetryPolicySource = std::function<RetryPolicy()>;
 
-struct CompactionRequest {
-  std::string provider{};
-  std::string model{};
-  std::string system_prompt{};
-  std::vector<pike::ai::ToolSchema> fallback_tools{};
-  std::string custom_instructions{};
-  bool force{false};
-  pike::EventLoop* loop{nullptr};
-  RetryPolicySource retry_policy{};
-};
-
 struct BranchSummaryRequest {
   std::string model{};
   std::string old_leaf_id{};
@@ -488,10 +477,6 @@ class ContextCompaction {
   ContextCompaction() = default;
   explicit ContextCompaction(CompactionConfig config);
 
-  [[nodiscard]] pike::Task<Result<std::optional<CompactionBoundaryRecord>>>
-  Compact(const ConversationHistory& history,
-          pike::ai::ModelRuntime::InferenceView inference,
-          CompactionRequest request = {}, pike::CancelToken token = {}) const;
   [[nodiscard]] pike::Task<Result<std::optional<BranchSummaryResult>>>
   SummarizeBranch(const ConversationHistory& history,
                   pike::ai::ModelRuntime::InferenceView inference,
@@ -525,7 +510,6 @@ struct CompactionRunSpec {
   std::string custom_instructions{};
   bool force{false};
   bool will_retry_on_success{false};
-  std::string nothing_to_compact_error{};
   pike::EventLoop* loop{nullptr};
   RetryPolicySource retry_policy{};
   // Lifecycle Hook `pre_compact` inputs (populated by
@@ -636,7 +620,7 @@ struct SessionCoordinator::Impl {
       PromptDelivery delivery);
   [[nodiscard]] PrefixInput BuildPrefixInput() const;
   [[nodiscard]] pike::tools::ToolBatchContext BeginToolBatch();
-  void OnPromptRunFinished(const void* run_ptr,
+  void OnPromptRunFinished(const void* run_ptr, RunOutcome outcome,
                            std::optional<pike::Error> error);
 
   // Implemented in src/session/PromptRun.cpp.
