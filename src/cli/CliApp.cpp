@@ -1,8 +1,8 @@
 #include "pike/cli/CliApp.hpp"
 
 #include "CliUtils.hpp"
+#include "ProviderSubcommands.hpp"
 #include "pike/ai/Thinking.hpp"
-#include "pike/cli/ProviderCommand.hpp"
 #include "pike/cli/SessionCliCommand.hpp"
 #include "pike/config/AgentPaths.hpp"
 #include "pike/frontend/SessionSpec.hpp"
@@ -599,9 +599,7 @@ std::string FormatPikeHelp() {
                         "Reads one JSON task per line on stdin; no positional "
                         "prompts or -p");
   out +=
-      "  Use 'pike <command> --help' for a subcommand's arguments and "
-      "options.\n\n"
-      "Options:\n"
+      "\nOptions:\n"
       "  -h, --help                 Show this help message and exit\n"
       "  -v, --version              Print version and exit\n";
   auto fmt = [](const detail::ArgSpec& s) {
@@ -632,6 +630,9 @@ std::string FormatPikeHelp() {
     }
     detail::AppendHelpRow(out, cmd.name, desc);
   }
+  out +=
+      "\nRun 'pike <command> --help' for a subcommand's arguments and "
+      "options.\n";
   return out;
 }
 

@@ -2,6 +2,7 @@
 #include "pike/cli/ProviderCommand.hpp"
 
 #include "CliUtils.hpp"
+#include "ProviderSubcommands.hpp"
 #include "pike/ai/ModelInfo.hpp"
 #include "pike/ai/ModelResolver.hpp"
 #include "pike/ai/ModelRuntime.hpp"

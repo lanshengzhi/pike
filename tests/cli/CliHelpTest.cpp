@@ -5,6 +5,7 @@
 #include <doctest/doctest.h>
 
 #include <algorithm>
+#include <array>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -20,10 +21,36 @@ using std::string;
 using std::string_view;
 using std::vector;
 
+constexpr string_view kPikePrefix = "  pike ";
+constexpr string_view kModeOption = "--mode";
 constexpr string_view kHelloOut = "Hello, world \xf0\x9f\x8e\x89\n";
 constexpr string_view kInitFrame =
     R"({"type":"request","id":"init-1","command":"initialize","params":{"protocol_version":1}})"
     "\n";
+constexpr std::array<string_view, 7> kTopCommands = {
+    "session", "daemon", "generate", "probe", "provider", "mcp", "hooks"};
+
+vector<string> CleanEnv(const IsolatedCliEnv& cli) {
+  return cli.Env({"PIKE_OFFLINE=1", "PATH=/usr/bin:/bin",
+                  "XDG_RUNTIME_DIR=" + cli.Root()});
+}
+
+vector<string> MockEnv(const IsolatedCliEnv& cli) {
+  return cli.Env({"PIKE_PROVIDER=mock",
+                  "PIKE_MOCK_SSE=" + pike::test::HelloFixturePath(),
+                  "PIKE_OFFLINE=1", "PATH=/usr/bin:/bin"});
+}
+
+vector<string> OfflineBaseArgs() {
+  return {"--no-session", "--offline", "--no-mcp", "--no-hooks", "--no-tools"};
+}
+
+vector<string> ModeArgs(string_view mode) {
+  vector<string> args{"--mode", string{mode}};
+  const auto base = OfflineBaseArgs();
+  args.insert(args.end(), base.begin(), base.end());
+  return args;
+}
 
 vector<string> SplitLines(string_view text) {
   vector<string> out;
@@ -45,6 +72,30 @@ string_view TrimLeft(string_view text) {
   return text;
 }
 
+vector<string> SplitPipe(string_view spec) {
+  vector<string> out;
+  std::size_t start = 0;
+  while (start <= spec.size()) {
+    const std::size_t bar = spec.find('|', start);
+    out.emplace_back(spec.substr(
+        start, bar == string_view::npos ? string_view::npos : bar - start));
+    if (bar == string_view::npos) break;
+    start = bar + 1;
+  }
+  return out;
+}
+
+vector<string> SortUnique(vector<string> items) {
+  std::sort(items.begin(), items.end());
+  items.erase(std::unique(items.begin(), items.end()), items.end());
+  return items;
+}
+
+bool HasName(const vector<string>& names, string_view target) {
+  return std::ranges::any_of(names,
+                             [target](const string& n) { return n == target; });
+}
+
 vector<string> HelpUsageLines(string_view help) {
   const auto lines = SplitLines(help);
   vector<string> out;
@@ -55,7 +106,7 @@ vector<string> HelpUsageLines(string_view help) {
       continue;
     }
     if (line.empty()) break;
-    if (line.starts_with("  pike ")) out.push_back(line);
+    if (line.starts_with(kPikePrefix)) out.push_back(line);
   }
   return out;
 }
@@ -88,31 +139,37 @@ string HelpSubcommandRow(string_view help, string_view name) {
   return {};
 }
 
+vector<string> BracketedAlternatives(string_view text) {
+  const std::size_t open = text.find('<');
+  if (open == string_view::npos) return {};
+  const std::size_t close = text.find('>', open);
+  if (close == string_view::npos) return {};
+  return SplitPipe(text.substr(open + 1, close - open - 1));
+}
+
+vector<string> ParenthesizedSubcommands(string_view row) {
+  const std::size_t open = row.find('(');
+  const std::size_t close = row.rfind(')');
+  if (open == string_view::npos || close == string_view::npos ||
+      close <= open) {
+    return {};
+  }
+  return SortUnique(SplitPipe(row.substr(open + 1, close - open - 1)));
+}
+
 bool UsageLineAdvertisesMode(string_view line, string_view mode) {
-  const std::size_t pos = line.find("--mode");
+  const std::size_t pos = line.find(kModeOption);
   if (pos == string_view::npos) return false;
-  string_view rest = TrimLeft(line.substr(pos + 6));
+  string_view rest = TrimLeft(line.substr(pos + kModeOption.size()));
   if (rest.starts_with('=')) rest = TrimLeft(rest.substr(1));
 
-  string_view spec;
+  vector<string> advertised;
   if (rest.starts_with('<')) {
-    const std::size_t close = rest.find('>');
-    if (close == string_view::npos) return false;
-    spec = rest.substr(1, close - 1);
+    advertised = BracketedAlternatives(rest);
   } else {
-    spec = rest.substr(0, rest.find(' '));
+    advertised.push_back(string{rest.substr(0, rest.find(' '))});
   }
-
-  std::size_t start = 0;
-  while (start <= spec.size()) {
-    const std::size_t bar = spec.find('|', start);
-    const string_view part = spec.substr(
-        start, bar == string_view::npos ? string_view::npos : bar - start);
-    if (part == mode) return true;
-    if (bar == string_view::npos) break;
-    start = bar + 1;
-  }
-  return false;
+  return HasName(advertised, mode);
 }
 
 bool UsageLineHasPromptPlaceholder(string_view line) {
@@ -141,23 +198,20 @@ vector<string> ProviderHelpSubcommands(string_view provider_help) {
     const string name = FirstToken(rest);
     if (!name.empty()) names.push_back(name);
   }
-  std::sort(names.begin(), names.end());
-  names.erase(std::unique(names.begin(), names.end()), names.end());
-  return names;
+  return SortUnique(std::move(names));
 }
 
 vector<string> UsageCommandNames(string_view help) {
   vector<string> names;
   for (const auto& line : HelpUsageLines(help)) {
-    const string first = FirstToken(string_view{line}.substr(7));
+    const string first =
+        FirstToken(string_view{line}.substr(kPikePrefix.size()));
     if (first.empty() || first.front() == '-' || first.front() == '[') {
       continue;
     }
     names.push_back(first);
   }
-  std::sort(names.begin(), names.end());
-  names.erase(std::unique(names.begin(), names.end()), names.end());
-  return names;
+  return SortUnique(std::move(names));
 }
 
 vector<string> SubcommandRowNames(string_view help) {
@@ -165,14 +219,7 @@ vector<string> SubcommandRowNames(string_view help) {
   for (const auto& row : HelpSubcommandRows(help)) {
     names.push_back(FirstToken(row));
   }
-  std::sort(names.begin(), names.end());
-  names.erase(std::unique(names.begin(), names.end()), names.end());
-  return names;
-}
-
-bool HasName(const vector<string>& names, string_view target) {
-  return std::ranges::any_of(names,
-                             [target](const string& n) { return n == target; });
+  return SortUnique(std::move(names));
 }
 
 bool HasCompletedAgentResult(string_view stdout_text, string_view id) {
@@ -208,9 +255,7 @@ TEST_CASE("CLI help: top-level synopsis matches accepted mode inputs") {
   using namespace cli_help_test;
 
   IsolatedCliEnv cli;
-  const vector<string> clean_env =
-      cli.Env({"PIKE_OFFLINE=1", "PATH=/usr/bin:/bin",
-               "XDG_RUNTIME_DIR=" + cli.Root()});
+  const vector<string> clean_env = CleanEnv(cli);
   const RunResult help = RunPike({"--help"}, clean_env, cli.Root());
   REQUIRE(help.exit_code == 0);
   REQUIRE(help.stderr_text.empty());
@@ -238,11 +283,11 @@ TEST_CASE("CLI help: top-level synopsis matches accepted mode inputs") {
   }
 
   SUBCASE("host and agents reject positional prompts and -p with status 2") {
-    for (const std::vector<string>& args :
-         {std::vector<string>{"--mode", "host", "hello"},
-          std::vector<string>{"--mode", "agents", "hello"},
-          std::vector<string>{"-p", "--mode", "host"},
-          std::vector<string>{"-p", "--mode", "agents"}}) {
+    for (const vector<string>& args :
+         {vector<string>{"--mode", "host", "hello"},
+          vector<string>{"--mode", "agents", "hello"},
+          vector<string>{"-p", "--mode", "host"},
+          vector<string>{"-p", "--mode", "agents"}}) {
       CAPTURE(args);
       const RunResult r = RunPike(args, clean_env, cli.Root());
       CHECK(r.exit_code == 2);
@@ -252,22 +297,15 @@ TEST_CASE("CLI help: top-level synopsis matches accepted mode inputs") {
   }
 
   SUBCASE("text and json modes accept prompts using offline fixture") {
-    const vector<string> mock_env =
-        cli.Env({"PIKE_PROVIDER=mock",
-                 "PIKE_MOCK_SSE=" + pike::test::HelloFixturePath(),
-                 "PIKE_OFFLINE=1", "PATH=/usr/bin:/bin"});
-    const std::vector<string> common{"--no-session", "--offline", "--no-mcp",
-                                     "--no-hooks", "--no-tools"};
+    const vector<string> mock_env = MockEnv(cli);
 
-    std::vector<string> text_args{"--mode", "text"};
-    text_args.insert(text_args.end(), common.begin(), common.end());
+    vector<string> text_args = ModeArgs("text");
     text_args.push_back("say hello");
     const RunResult text_run = RunPike(text_args, mock_env, cli.Root());
     CHECK(text_run.exit_code == 0);
     CHECK(text_run.stdout_text == kHelloOut);
 
-    std::vector<string> json_args{"--mode", "json"};
-    json_args.insert(json_args.end(), common.begin(), common.end());
+    vector<string> json_args = ModeArgs("json");
     json_args.push_back("say hello");
     const RunResult json_run = RunPike(json_args, mock_env, cli.Root());
     CHECK(json_run.exit_code == 0);
@@ -275,17 +313,10 @@ TEST_CASE("CLI help: top-level synopsis matches accepted mode inputs") {
   }
 
   SUBCASE("host and agents succeed on stdin requests without positionals") {
-    const vector<string> mock_env =
-        cli.Env({"PIKE_PROVIDER=mock",
-                 "PIKE_MOCK_SSE=" + pike::test::HelloFixturePath(),
-                 "PIKE_OFFLINE=1", "PATH=/usr/bin:/bin"});
-    const std::vector<string> common{"--no-session", "--offline", "--no-mcp",
-                                     "--no-hooks", "--no-tools"};
+    const vector<string> mock_env = MockEnv(cli);
 
-    std::vector<string> host_args{"--mode", "host"};
-    host_args.insert(host_args.end(), common.begin(), common.end());
     const RunResult host_run =
-        RunPike(host_args, mock_env, cli.Root(), kInitFrame);
+        RunPike(ModeArgs("host"), mock_env, cli.Root(), kInitFrame);
     CHECK(host_run.exit_code == 0);
     bool init_ok = false;
     bool snapshot = false;
@@ -299,10 +330,9 @@ TEST_CASE("CLI help: top-level synopsis matches accepted mode inputs") {
     CHECK(init_ok);
     CHECK(snapshot);
 
-    std::vector<string> agents_args{"--mode", "agents"};
-    agents_args.insert(agents_args.end(), common.begin(), common.end());
-    const RunResult agents_run = RunPike(agents_args, mock_env, cli.Root(),
-                                         "{\"id\":\"t1\",\"prompt\":\"hi\"}\n");
+    const RunResult agents_run =
+        RunPike(ModeArgs("agents"), mock_env, cli.Root(),
+                "{\"id\":\"t1\",\"prompt\":\"hi\"}\n");
     CHECK(agents_run.exit_code == 0);
     CHECK(HasCompletedAgentResult(agents_run.stdout_text, "t1"));
   }
@@ -313,9 +343,7 @@ TEST_CASE(
   using namespace cli_help_test;
 
   IsolatedCliEnv cli;
-  const vector<string> clean_env =
-      cli.Env({"PIKE_OFFLINE=1", "PATH=/usr/bin:/bin",
-               "XDG_RUNTIME_DIR=" + cli.Root()});
+  const vector<string> clean_env = CleanEnv(cli);
 
   // `provider --help` runs in an empty credential store with no live service;
   // exit 0 proves neither print subcommand was invoked.
@@ -329,59 +357,36 @@ TEST_CASE(
 
   const RunResult top_help = RunPike({"--help"}, clean_env, cli.Root());
   REQUIRE(top_help.exit_code == 0);
-  string provider_usage_block;
   vector<string> top_provider_alts;
   for (const auto& line : HelpUsageLines(top_help.stdout_text)) {
     if (!line.starts_with("  pike provider ")) continue;
-    provider_usage_block += line + "\n";
-    const std::size_t open = line.find('<');
-    const std::size_t close = line.find('>', open);
-    if (open == string::npos || close == string::npos) continue;
-    const string_view spec{line.data() + open + 1, close - open - 1};
-    std::size_t start = 0;
-    while (start <= spec.size()) {
-      const std::size_t bar = spec.find('|', start);
-      top_provider_alts.emplace_back(spec.substr(
-          start, bar == string_view::npos ? string_view::npos : bar - start));
-      if (bar == string_view::npos) break;
-      start = bar + 1;
-    }
+    const auto alts = BracketedAlternatives(line);
+    top_provider_alts.insert(top_provider_alts.end(), alts.begin(), alts.end());
   }
-  REQUIRE_FALSE(provider_usage_block.empty());
-  std::sort(top_provider_alts.begin(), top_provider_alts.end());
-  top_provider_alts.erase(
-      std::unique(top_provider_alts.begin(), top_provider_alts.end()),
-      top_provider_alts.end());
-  CHECK(top_provider_alts == provider_subs);
+  top_provider_alts = SortUnique(std::move(top_provider_alts));
   const string provider_row =
       HelpSubcommandRow(top_help.stdout_text, "provider");
   REQUIRE_FALSE(provider_row.empty());
+  const auto row_subs = ParenthesizedSubcommands(provider_row);
 
-  for (const auto& name : provider_subs) {
-    CAPTURE(name);
-    CHECK(provider_usage_block.find(name) != string::npos);
-    CHECK(provider_row.find(name) != string::npos);
-  }
-  CHECK(provider_usage_block.find("print-api-key") != string::npos);
-  CHECK(provider_row.find("print-api-key") != string::npos);
-  CHECK(provider_usage_block.find("print-bearer-token") != string::npos);
-  CHECK(provider_row.find("print-bearer-token") != string::npos);
+  CHECK(top_provider_alts == provider_subs);
+  CHECK(row_subs == provider_subs);
+  CHECK(HasName(top_provider_alts, "print-api-key"));
+  CHECK(HasName(top_provider_alts, "print-bearer-token"));
+  CHECK(HasName(row_subs, "print-api-key"));
+  CHECK(HasName(row_subs, "print-bearer-token"));
 }
 
 TEST_CASE("CLI help: top-level help covers every command entry") {
   using namespace cli_help_test;
 
   IsolatedCliEnv cli;
-  const vector<string> clean_env =
-      cli.Env({"PIKE_OFFLINE=1", "PATH=/usr/bin:/bin",
-               "XDG_RUNTIME_DIR=" + cli.Root()});
-  const RunResult top_help = RunPike({"--help"}, clean_env, cli.Root());
+  const RunResult top_help = RunPike({"--help"}, CleanEnv(cli), cli.Root());
   REQUIRE(top_help.exit_code == 0);
 
   const auto usage_cmds = UsageCommandNames(top_help.stdout_text);
   const auto row_cmds = SubcommandRowNames(top_help.stdout_text);
-  for (const string_view name :
-       {"session", "daemon", "generate", "probe", "provider", "mcp", "hooks"}) {
+  for (const string_view name : kTopCommands) {
     CAPTURE(name);
     CHECK(HasName(usage_cmds, name));
     CHECK(HasName(row_cmds, name));
@@ -394,32 +399,37 @@ TEST_CASE(
   using namespace cli_help_test;
 
   IsolatedCliEnv cli;
-  const vector<string> clean_env =
-      cli.Env({"PIKE_OFFLINE=1", "PATH=/usr/bin:/bin",
-               "XDG_RUNTIME_DIR=" + cli.Root()});
+  const vector<string> clean_env = CleanEnv(cli);
 
-  for (const string_view flag : {string_view{"--help"}, string_view{"-h"}}) {
-    CAPTURE(flag);
-    const RunResult r = RunPike({string{flag}}, clean_env, cli.Root());
-    CHECK(r.exit_code == 0);
-    CHECK(r.stderr_text.empty());
-    CHECK(r.stdout_text.starts_with("pike "));
-    CHECK(HelpUsageLines(r.stdout_text).size() >= 7U);
+  SUBCASE("top-level --help and -h") {
+    for (const string_view flag : {string_view{"--help"}, string_view{"-h"}}) {
+      CAPTURE(flag);
+      const RunResult r = RunPike({string{flag}}, clean_env, cli.Root());
+      CHECK(r.exit_code == 0);
+      CHECK(r.stderr_text.empty());
+      CHECK(r.stdout_text.starts_with("pike "));
+      CHECK(UsageCommandNames(r.stdout_text).size() == kTopCommands.size());
+    }
   }
 
-  const RunResult v_long = RunPike({"--version"}, clean_env, cli.Root());
-  const RunResult v_short = RunPike({"-v"}, clean_env, cli.Root());
-  CHECK(v_long.exit_code == 0);
-  CHECK(v_short.exit_code == 0);
-  CHECK(v_long.stdout_text == v_short.stdout_text);
-  CHECK(v_long.stdout_text.starts_with("pike "));
-  CHECK(v_long.stderr_text.empty());
+  SUBCASE("version flags --version and -v") {
+    const RunResult v_long = RunPike({"--version"}, clean_env, cli.Root());
+    const RunResult v_short = RunPike({"-v"}, clean_env, cli.Root());
+    CHECK(v_long.exit_code == 0);
+    CHECK(v_short.exit_code == 0);
+    CHECK(v_long.stdout_text == v_short.stdout_text);
+    CHECK(v_long.stdout_text.starts_with("pike "));
+    CHECK(v_long.stderr_text.empty());
+  }
 
-  for (const string_view sub :
-       {"session", "daemon", "generate", "probe", "provider", "mcp", "hooks"}) {
-    CAPTURE(sub);
-    const RunResult r = RunPike({string{sub}, "--help"}, clean_env, cli.Root());
-    CHECK(r.exit_code == 0);
-    CHECK(r.stdout_text.find("Usage:") != string::npos);
+  SUBCASE("every command's --help") {
+    for (const string_view sub : kTopCommands) {
+      CAPTURE(sub);
+      const RunResult r =
+          RunPike({string{sub}, "--help"}, clean_env, cli.Root());
+      CHECK(r.exit_code == 0);
+      CHECK(r.stdout_text.find("Usage:") != string::npos);
+      CHECK_FALSE(HelpUsageLines(r.stdout_text).empty());
+    }
   }
 }
