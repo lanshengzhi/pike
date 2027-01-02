@@ -8,9 +8,11 @@ Pike recovers a session from committed Conversation Records and their ancestry. 
 
 The Session Coordinator appends related records together before publishing them as history. An exclusive advisory lock keeps cooperating writers from advancing the same session independently. These are logical commits. A crash can leave a partial batch or a torn line, and a successful append does not guarantee survival of power loss.
 
+If an append fails and Pike cannot confirm the previous file position, it blocks further writes and execution in that session. The operator can inspect or export the committed history and close the session. Reopen it to recover from disk before continuing. See [Session Q11 and Q37](https://github.com/lanshengzhi/pike/issues/224#issuecomment-8193135491).
+
 A Turn ID ties the records of one Prompt Run together across model calls and tool batches. A cut by Turn ID selects the last committed record carrying that ID on the active branch, even if the run is still in progress. An Entry ID selects a particular record. Counting messages would give the wrong cut when a run consumes more input.
 
-A branch switch appends a Branch Head so reopening restores the selected ancestry, including a return to the root before Session Genesis. This keeps the Session Locator stable and preserves other branches. Replay recovers branch state such as preferences and the Script Store. Moving the cursor cannot undo file changes or other external effects.
+A branch switch appends a Branch Head together with any summary so reopening restores the selected ancestry, including a return to the root before Session Genesis. A rejected save preserves the previous cursor and settings. This keeps the Session Locator stable and preserves other branches. Replay recovers branch state such as preferences and the Script Store. Moving the cursor cannot undo file changes or other external effects.
 
 The latest explicit rename supplies the name for the whole session, regardless of the selected ancestry. Listing, search and live views agree even when the cursor returns to the root. On reopening a compacted session, Pike reads the Turn IDs from the active ancestry before deferring older record bodies. This lets a host identify retained Prompt Runs on the first snapshot and request the content later. See [L2 Q39 and Q42](https://github.com/lanshengzhi/pike/issues/224#issuecomment-8193135491).
 

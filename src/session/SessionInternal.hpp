@@ -230,6 +230,7 @@ class JsonlSessionStore {
       std::string_view timestamp_iso = {},
       std::string_view workspace_override = {},
       std::string_view file_path_override = {}, std::string_view turn_id = {});
+  [[nodiscard]] Status CheckWritable(std::string_view session_id) const;
   [[nodiscard]] Result<std::string> Append(
       std::string_view session_id, std::string_view parent_id,
       const ConversationRecord& record,
@@ -290,6 +291,8 @@ class JsonlSessionStore {
   [[nodiscard]] Status AppendStoredRecords(
       std::string_view session_id, std::span<const StoredRecord> records);
 
+  // A failed rollback or close leaves the file ahead of the trusted history.
+  std::unordered_set<std::string> uncertain_sessions_{};
   bool persisted_{false};
   std::string session_dir_{};
   std::string cwd_{};
@@ -329,6 +332,7 @@ class ConversationHistory {
     return has_deferred_prefix_;
   }
 
+  [[nodiscard]] Status CheckWritable() const;
   [[nodiscard]] Status EnsurePersistedFile();
   [[nodiscard]] Result<std::string> Append(ConversationRecord record,
                                            std::string_view turn_id = {});
@@ -545,6 +549,8 @@ class ReadModelBroker {
 
   [[nodiscard]] const ReadModelBase& State() const noexcept { return state_; }
   void Publish(ReadModelPatchPayload payload);
+  // Apply all patches for one committed transition before notifying observers.
+  void PublishBatch(const std::function<void()>& publish);
   [[nodiscard]] std::uint64_t Subscribe(
       std::function<void(const ReadModelEvent&)> live);
   void Unsubscribe(std::uint64_t id) noexcept;
@@ -743,11 +749,12 @@ struct SessionCoordinator::Impl {
       const SwitchModel& command,
       std::optional<pike::ai::ThinkingLevel> scoped_thinking = std::nullopt);
   Result<void> SubmitSetThinkingLevel(const SetThinkingLevel& command);
-  // Publishes the new settings in one patch before their history records, so no
-  // subscriber sees a new model beside the old thinking level.
-  Result<void> PublishSettingsThenCommit(
-      const SettingsDelta& changed,
-      std::span<const ConversationRecord> records);
+  // Append before activating the prepared choice or publishing either patch.
+  Result<void> CommitSettings(
+      SessionSettings candidate, const SettingsDelta& changed,
+      std::span<const ConversationRecord> records,
+      std::optional<pike::ai::ModelRuntime::CatalogView::PreparedModel> model =
+          std::nullopt);
   Result<void> SubmitSetExecutionPolicy(const SetExecutionPolicy& command);
   Result<void> SubmitResolveInteraction(const ResolveInteraction& command);
   pike::AsyncOp StartMcpElicitation(
