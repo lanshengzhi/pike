@@ -530,19 +530,6 @@ constexpr std::string_view PromptDeliveryName(
                                                            : "follow_up";
 }
 
-constexpr std::string_view RunOutcomeName(
-    pike::session::RunOutcome outcome) noexcept {
-  switch (outcome) {
-    case pike::session::RunOutcome::kCompleted:
-      return "completed";
-    case pike::session::RunOutcome::kAborted:
-      return "aborted";
-    case pike::session::RunOutcome::kError:
-      return "error";
-  }
-  return "error";
-}
-
 void WriteCapabilitiesArray(pike::json::Writer& w) {
   w.BeginArray("capabilities");
   ForEachHostCapability([&](std::string_view cap) { w.Elem(cap); });
@@ -965,7 +952,7 @@ void WriteReadModelSnapshot(pike::json::Writer& w,
   w.EndArray();
   w.Field("prompt_runs", snap.prompt_runs);
   w.Field("interrupt_requested", snap.interrupt_requested);
-  w.Field("last_outcome", RunOutcomeName(snap.last_outcome));
+  w.Field("last_outcome", pike::session::RunOutcomeName(snap.last_outcome));
   if (!snap.last_error_code.empty()) {
     w.Field("last_error_code", snap.last_error_code);
   }
@@ -1466,7 +1453,7 @@ void WritePatchFields(pike::json::Writer& w,
 
 void WritePatchFields(pike::json::Writer& w,
                       const pike::session::RunFinished& p) {
-  w.Field("outcome", host_detail::RunOutcomeName(p.outcome));
+  w.Field("outcome", pike::session::RunOutcomeName(p.outcome));
   if (!p.error_code.empty()) w.Field("error_code", p.error_code);
   if (!p.error_message.empty()) {
     w.Field("error_message", p.error_message);

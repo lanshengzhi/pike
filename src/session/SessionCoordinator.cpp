@@ -1445,13 +1445,13 @@ pike::tools::ToolBatchContext SessionCoordinator::Impl::BeginToolBatch() {
 }
 
 void SessionCoordinator::Impl::OnPromptRunFinished(
-    const void* run_ptr, std::optional<pike::Error> error) {
+    const void* run_ptr, RunOutcome outcome, std::optional<pike::Error> error) {
   if (active_run.get() == run_ptr) {
     active_run.reset();
   }
   // An interrupt already held the queue. A prompt submitted since then has
   // released it.
-  if (error && !IsInterruptRequested()) {
+  if (outcome != RunOutcome::kCompleted && !IsInterruptRequested()) {
     prompt_queue_held = true;
   }
   last_run_error = std::move(error);

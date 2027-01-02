@@ -115,6 +115,7 @@ int RunPrintPromptBatch(pike::frontend::SessionChannel& channel,
     }
     if (write_failed) return 1;
     final_view = current;
+    if (current.outcome == pike::session::RunOutcome::kTruncated) break;
   }
   return 0;
 }

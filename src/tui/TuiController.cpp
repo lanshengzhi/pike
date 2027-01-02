@@ -855,6 +855,11 @@ void TuiController::HandleTerminalColorReply(std::string_view raw_seq) {
 void TuiController::HandleRunFinished(const pike::session::RunFinished& p) {
   interrupt_retries_ = 0;
   interrupt_retry_timer_.Cancel();
+  if (p.outcome != pike::session::RunOutcome::kCompleted) {
+    pending_initial_messages_.clear();
+    pending_initial_attachments_.clear();
+    initial_msg_timer_.Cancel();
+  }
   switch (p.outcome) {
     case pike::session::RunOutcome::kCompleted:
       ClearStatus();
@@ -871,20 +876,16 @@ void TuiController::HandleRunFinished(const pike::session::RunFinished& p) {
       }
       break;
     case pike::session::RunOutcome::kAborted:
-      pending_initial_messages_.clear();
-      pending_initial_attachments_.clear();
-      initial_msg_timer_.Cancel();
-      SetTransientStatus("aborted");
+    case pike::session::RunOutcome::kTruncated:
+      SetTransientStatus(std::string{pike::session::RunOutcomeName(p.outcome)});
       resting_program_status_ = {.state = ProgramStatusState::kIdle};
-      if (!HasTrailingTerminalAssistantRecord(base_, "aborted")) {
+      if (p.outcome == pike::session::RunOutcome::kAborted &&
+          !HasTrailingTerminalAssistantRecord(base_, "aborted")) {
         AddNotice({.kind = TranscriptNotice::Kind::kAborted,
                    .body = p.error_message});
       }
       break;
     case pike::session::RunOutcome::kError:
-      pending_initial_messages_.clear();
-      pending_initial_attachments_.clear();
-      initial_msg_timer_.Cancel();
       SetPersistentStatus(p.error_code + ": " + p.error_message);
       resting_program_status_ = {
           .state = ProgramStatusState::kError,

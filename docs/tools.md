@@ -74,7 +74,11 @@ All Hook text contributed to one outward result (denial or ask explanations, fee
 
 ## Workspace file replacement and cancellation
 
-`write`, `edit` and each published entry of `edit_many` stage a temporary file alongside the target and publish it by [Atomic Replacement](../GLOSSARY.md) (`rename`). Ordinary workspace writes need process-crash consistency, not a per-write stable-media flush: they do not call `fsync`, so power loss can lose recent changes while a process crash leaves a complete old or new file. There is no durability setting. [Project Trust and stored MCP credentials](configuration.md) keep their `fsync` synchronization before atomic rename.
+For `write`, `edit` and each `edit_many` entry, Pike records the target's **File Version** at authorization, before any approval prompt. It checks the version again just before publishing the staged file. An in-place change can update ctime even when the writer restores mtime and keeps the same size. A mismatch stops publication for that file and removes the staged copy. Review the current file before retrying.
+
+Pike publishes a missing file's staged copy with `renameat2(RENAME_NOREPLACE)`. If another writer creates the file first, that file wins. For an existing file, another writer can still change it in the brief interval between the final check and [Atomic Replacement](../GLOSSARY.md).
+
+`write`, `edit` and each published entry of `edit_many` stage a temporary file alongside the target. Ordinary workspace writes need process-crash consistency, not a per-write stable-media flush: they do not call `fsync`, so power loss can lose recent changes while a process crash leaves a complete old or new file. There is no durability setting. [Project Trust and stored MCP credentials](configuration.md) keep their `fsync` synchronization before atomic rename.
 
 For single-target `write` and `edit`, atomic replacement is the cancellation boundary:
 

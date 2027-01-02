@@ -291,41 +291,9 @@ AssistantTurnRecord BuildAssistantTurnRecord(const EffectiveSettings& settings,
   return rec;
 }
 
-bool IsSilentOverflow(const StreamedTurn& turn,
-                      std::size_t context_window) noexcept {
-  if (context_window == 0 || !turn.usage.has_value()) {
-    return false;
-  }
-  const std::int64_t prompt_tokens =
-      std::max<std::int64_t>(0, turn.usage->input) +
-      std::max<std::int64_t>(0, turn.usage->cache_read) +
-      std::max<std::int64_t>(0, turn.usage->cache_write);
-  return static_cast<std::size_t>(prompt_tokens) > context_window;
-}
-
-bool IsRecoverableLengthStop(const StreamedTurn& turn,
-                             std::size_t context_window,
-                             std::size_t max_output_tokens) noexcept {
-  if (turn.finish_reason != pike::ai::FinishReason::kLength ||
-      !turn.usage.has_value()) {
-    return false;
-  }
-  if (max_output_tokens > 0 && turn.usage->output >= 0 &&
-      static_cast<std::size_t>(turn.usage->output) < max_output_tokens) {
-    return true;
-  }
-  if (context_window > 0 && turn.usage->output == 0) {
-    const std::int64_t prompt_tokens =
-        std::max<std::int64_t>(0, turn.usage->input) +
-        std::max<std::int64_t>(0, turn.usage->cache_read) +
-        std::max<std::int64_t>(0, turn.usage->cache_write);
-    const std::size_t threshold = (context_window * 99U) / 100U;
-    if (static_cast<std::size_t>(prompt_tokens) >= threshold &&
-        prompt_tokens > 0) {
-      return true;
-    }
-  }
-  return false;
+RunOutcome OutcomeForFinish(pike::ai::FinishReason reason) noexcept {
+  return reason == pike::ai::FinishReason::kLength ? RunOutcome::kTruncated
+                                                   : RunOutcome::kCompleted;
 }
 
 }  // namespace prun_detail
@@ -550,9 +518,8 @@ struct SessionCoordinator::Impl::PromptRun
     return d;
   }
 
-  pike::Task<pike::Result<bool>> ExecuteCompaction(
-      bool force, std::string reason,
-      std::optional<bool> will_retry_override = std::nullopt) {
+  pike::Task<pike::Result<bool>> ExecuteCompaction(bool force,
+                                                   std::string reason) {
     Host* host = host_handle.Get();
     if (!host || finished) {
       co_return false;
@@ -567,7 +534,7 @@ struct SessionCoordinator::Impl::PromptRun
       }
     }
     auto self = shared_from_this();
-    const bool will_retry = will_retry_override.value_or(reason == "overflow");
+    const bool will_retry = reason == "overflow";
     PromptPrefixFallback fallback =
         PromptPrefix::MakeFallback(host->BuildPrefixInput());
     CompactionRunSpec spec{
@@ -1028,36 +995,7 @@ struct SessionCoordinator::Impl::PromptRun
       if (!host || finished) {
         co_return false;
       }
-      if (stream_st) {
-        const CompactionConfig ccfg = host->settings.Effective().compaction;
-        if (streamed.tool_calls.empty() &&
-            host->settings.Effective().compaction.enabled &&
-            compactions_used < Recovery(*host).max_compactions &&
-            prun_detail::IsRecoverableLengthStop(
-                streamed, ccfg.context_window_tokens, ccfg.max_output_tokens)) {
-          ++compactions_used;
-          host->Publish(
-              CompactionStarted{.reason = "overflow",
-                                .error_code = "length",
-                                .compaction_attempt = compactions_used,
-                                .trigger = "reactive"});
-          auto compacted = co_await ExecuteCompaction(
-              true, "overflow", /*will_retry_override=*/true);
-          host = host_handle.Get();
-          if (!host || finished) {
-            co_return false;
-          }
-          if (!compacted) {
-            Finish(*host, std::unexpected(std::move(compacted.error())));
-            co_return false;
-          }
-          if (*compacted) {
-            retries_used = 0;
-            continue;
-          }
-        }
-        co_return true;
-      }
+      if (stream_st) co_return true;
 
       const pike::Error err = std::move(stream_st.error());
       const auto decision = DecideRecovery(*host, err);
@@ -1088,12 +1026,6 @@ struct SessionCoordinator::Impl::PromptRun
         }
         if (!compacted) {
           Finish(*host, std::unexpected(std::move(compacted.error())));
-          co_return false;
-        }
-        if (!*compacted) {
-          Finish(*host,
-                 pike::Fail(pike::ErrorCode::kInternal,
-                            "context overflow left no records to summarize"));
           co_return false;
         }
         retries_used = 0;
@@ -1211,31 +1143,6 @@ struct SessionCoordinator::Impl::PromptRun
     return true;
   }
 
-  pike::Task<bool> MaybeSilentOverflowCompact(bool silent_overflow) {
-    Host* host = host_handle.Get();
-    if (!host || finished || !silent_overflow ||
-        !host->settings.Effective().compaction.enabled ||
-        compactions_used >= Recovery(*host).max_compactions) {
-      co_return true;
-    }
-    ++compactions_used;
-    host->Publish(CompactionStarted{.reason = "overflow",
-                                    .error_code = "context_length_exceeded",
-                                    .compaction_attempt = compactions_used,
-                                    .trigger = "reactive"});
-    auto compacted = co_await ExecuteCompaction(true, "overflow",
-                                                /*will_retry_override=*/false);
-    host = host_handle.Get();
-    if (!host || finished) {
-      co_return false;
-    }
-    if (!compacted) {
-      Finish(*host, std::unexpected(std::move(compacted.error())));
-      co_return false;
-    }
-    co_return true;
-  }
-
   pike::Task<bool> AwaitInitialDeclarations() {
     Host* host = host_handle.Get();
     if (!host || finished) {
@@ -1291,7 +1198,7 @@ struct SessionCoordinator::Impl::PromptRun
     co_return true;
   }
 
-  pike::Task<bool> HandleNoToolTurnAfterCompact(pike::ai::FinishReason fr) {
+  pike::Task<bool> HandleNoToolTurn(pike::ai::FinishReason fr) {
     Host* host = host_handle.Get();
     if (!host || finished) {
       co_return false;
@@ -1520,30 +1427,28 @@ struct SessionCoordinator::Impl::PromptRun
       }
 
       retries_used = 0;
-      const bool silent_overflow = prun_detail::IsSilentOverflow(
-          streamed,
-          host->settings.Effective().compaction.context_window_tokens);
       const auto fr = streamed.finish_reason;
-      const auto committed =
-          Commit(*host, prun_detail::BuildAssistantTurnRecord(
-                            host->settings.Effective(), streamed,
-                            current_request.thinking,
-                            FormatStopReason(fr, RunOutcome::kCompleted)));
+      const auto committed = Commit(
+          *host,
+          prun_detail::BuildAssistantTurnRecord(
+              host->settings.Effective(), streamed, current_request.thinking,
+              FormatStopReason(fr, prun_detail::OutcomeForFinish(fr))));
       if (!committed) {
         Finish(*host, std::unexpected(committed.error()));
         co_return;
       }
-
+      host = host_handle.Get();
+      if (!host || finished) co_return;
+      if (fr == pike::ai::FinishReason::kLength) {
+        if (!streamed.tool_calls.empty() && !FailTruncatedToolCalls(*host)) {
+          co_return;
+        }
+        if (Host* live = host_handle.Get()) Finish(*live, fr);
+        co_return;
+      }
       if (streamed.tool_calls.empty()) {
         streamed.Reset();
-        if (!(co_await MaybeSilentOverflowCompact(silent_overflow))) {
-          co_return;
-        }
-        host = host_handle.Get();
-        if (!host || finished) {
-          co_return;
-        }
-        if (!(co_await HandleNoToolTurnAfterCompact(fr))) {
+        if (!(co_await HandleNoToolTurn(fr))) {
           co_return;
         }
         host = host_handle.Get();
@@ -1554,14 +1459,7 @@ struct SessionCoordinator::Impl::PromptRun
         continue;
       }
 
-      if (fr == pike::ai::FinishReason::kLength) {
-        if (!FailTruncatedToolCalls(*host)) {
-          co_return;
-        }
-      } else if (!(co_await ExecuteAndCommitToolBatch())) {
-        co_return;
-      }
-      if (!(co_await MaybeSilentOverflowCompact(silent_overflow))) {
+      if (!(co_await ExecuteAndCommitToolBatch())) {
         co_return;
       }
       steering_boundary = true;
@@ -1627,7 +1525,7 @@ struct SessionCoordinator::Impl::PromptRun
     RunFinished finish_patch{};
     std::optional<pike::Error> terminal_error;
     if (result) {
-      finish_patch.outcome = RunOutcome::kCompleted;
+      finish_patch.outcome = prun_detail::OutcomeForFinish(*result);
       finish_patch.finish_reason = *result;
     } else {
       const pike::Error& err = result.error();
@@ -1637,7 +1535,8 @@ struct SessionCoordinator::Impl::PromptRun
       finish_patch.error_message = err.message;
       terminal_error = err;
     }
-    host.OnPromptRunFinished(this, std::move(terminal_error));
+    host.OnPromptRunFinished(this, finish_patch.outcome,
+                             std::move(terminal_error));
 
     if (!result) {
       const bool has_partial = !streamed.text.empty() ||
@@ -1759,10 +1658,14 @@ namespace detail {
 
 bool HasUnfinishedWork(const ConversationHistory& history) {
   const ActiveWindow window = history.ResolveActiveWindow();
+  bool has_results = false;
   for (std::size_t i = window.records.size(); i > 0; --i) {
     const auto& record = *window.records[i - 1].record;
+    if (detail::IsToolResult(record)) {
+      has_results = true;
+      continue;
+    }
     if (std::holds_alternative<UserPromptRecord>(record) ||
-        detail::IsToolResult(record) ||
         std::holds_alternative<CustomMessageRecord>(record)) {
       return true;
     }
@@ -1776,10 +1679,14 @@ bool HasUnfinishedWork(const ConversationHistory& history) {
       if (detail::IsAbortedOrErrorAssistant(record)) {
         continue;
       }
-      return asst->stop_reason == "tool_calls" && !asst->tool_calls.empty();
+      // Truncated tool calls have synthetic not-started results. They are
+      // evidence for a later prompt, not work for resume_run to continue.
+      if (asst->stop_reason == "length") return false;
+      return has_results ||
+             (asst->stop_reason == "tool_calls" && !asst->tool_calls.empty());
     }
   }
-  return false;
+  return has_results;
 }
 
 }  // namespace detail

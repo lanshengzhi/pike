@@ -19,6 +19,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <limits>
@@ -39,65 +40,79 @@ using pike::ai::ToolEffect;
 using pike::utf8::AppendCodepoint;
 using pike::utf8::DecodeNext;
 
-// ---- File I/O & Identity Guards --------------------------------------------
+// ---- File I/O & Version Guards ---------------------------------------------
 
-DeviceInode IdentityOf(const struct stat& st) noexcept {
-  return DeviceInode{.device = st.st_dev, .inode = st.st_ino};
-}
-
-bool MatchesIdentity(const struct stat& st,
-                     const DeviceInode& identity) noexcept {
-  return st.st_dev == identity.device && st.st_ino == identity.inode;
+FileVersion VersionOf(const struct stat& st) noexcept {
+  return FileVersion{
+      .identity = {.device = st.st_dev, .inode = st.st_ino},
+      .size = st.st_size,
+      .mtime = {st.st_mtim.tv_sec, st.st_mtim.tv_nsec},
+      .ctime = {st.st_ctim.tv_sec, st.st_ctim.tv_nsec},
+  };
 }
 
 pike::Error TargetChanged(std::string_view action, std::string_view path) {
-  return pike::MakeError(
-      pike::ErrorCode::kInvalidArgument,
-      "cannot " + std::string{action} + " '" + std::string{path} +
-          "': target changed after authorization (possible symlink swap)");
+  return pike::MakeError(pike::ErrorCode::kInvalidArgument,
+                         "cannot " + std::string{action} + " '" +
+                             std::string{path} +
+                             "': target changed after authorization");
 }
 
-struct FileSnapshot {
-  std::string data{};
-  DeviceInode identity{};
-};
+enum class TargetAccess : std::uint8_t { kOpen, kWrite };
 
-pike::Result<FileSnapshot> ReadWholeFile(
-    const std::string& path, std::size_t max_bytes,
-    std::optional<DeviceInode> expected_identity) {
+pike::Status CheckApprovedVersion(const ApprovedTarget& target,
+                                  TargetAccess access) {
+  const std::string& path = target.write_target;
+  const std::string_view action =
+      access == TargetAccess::kOpen ? "open" : "write";
+  if (CanonicalizePathFailClosed(target.resolved_path) != path) {
+    return std::unexpected(TargetChanged(action, target.display_path));
+  }
   struct stat st{};
-  if (::stat(path.c_str(), &st) != 0) {
-    return pike::Fail(pike::ErrorCode::kNotFound,
-                      "cannot open '" + path + "': " + std::strerror(errno));
+  if (::lstat(path.c_str(), &st) == 0) {
+    if (!S_ISREG(st.st_mode) || target.authorized_version != VersionOf(st)) {
+      return std::unexpected(TargetChanged(action, target.display_path));
+    }
+    return pike::Ok();
   }
-  if (!S_ISREG(st.st_mode)) {
-    return expected_identity.has_value()
-               ? std::unexpected(TargetChanged("open", path))
-               : pike::Fail(pike::ErrorCode::kInvalidArgument,
-                            "cannot open '" + path + "': not a regular file");
+  const int saved = errno;
+  if (saved != ENOENT) {
+    return pike::Fail(
+        pike::ErrorCode::kIoError,
+        "cannot stat '" + target.display_path + "': " + std::strerror(saved));
   }
-  if (expected_identity.has_value() &&
-      !MatchesIdentity(st, *expected_identity)) {
-    return std::unexpected(TargetChanged("open", path));
+  if (access == TargetAccess::kOpen) {
+    return pike::Fail(
+        pike::ErrorCode::kNotFound,
+        "cannot open '" + target.display_path + "': " + std::strerror(saved));
   }
-  const int raw_fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+  if (target.authorized_version.has_value()) {
+    return std::unexpected(TargetChanged(action, target.display_path));
+  }
+  return pike::Ok();
+}
+
+pike::Result<std::string> ReadWholeFile(const ApprovedTarget& target,
+                                        std::size_t max_bytes) {
+  PIKE_TRY(CheckApprovedVersion(target, TargetAccess::kOpen));
+  const std::string& path = target.display_path;
+  const int raw_fd = ::open(target.write_target.c_str(),
+                            O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
   if (raw_fd < 0) {
+    const int saved = errno;
+    if (saved == ELOOP) return std::unexpected(TargetChanged("open", path));
     return pike::Fail(pike::ErrorCode::kNotFound,
-                      "cannot open '" + path + "': " + std::strerror(errno));
+                      "cannot open '" + path + "': " + std::strerror(saved));
   }
   pike::UniqueFd fd{raw_fd};
   struct stat opened{};
   if (::fstat(fd.Get(), &opened) != 0) {
+    const int saved = errno;
     return pike::Fail(pike::ErrorCode::kIoError,
-                      "cannot stat '" + path + "': " + std::strerror(errno));
+                      "cannot stat '" + path + "': " + std::strerror(saved));
   }
-  if (!S_ISREG(opened.st_mode)) {
-    return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                      "cannot open '" + path + "': not a regular file");
-  }
-  if (!MatchesIdentity(opened, IdentityOf(st)) ||
-      (expected_identity.has_value() &&
-       !MatchesIdentity(opened, *expected_identity))) {
+  if (!S_ISREG(opened.st_mode) ||
+      target.authorized_version != VersionOf(opened)) {
     return std::unexpected(TargetChanged("open", path));
   }
   if (const int flags = ::fcntl(fd.Get(), F_GETFL);
@@ -110,9 +125,10 @@ pike::Result<FileSnapshot> ReadWholeFile(
   for (;;) {
     const ssize_t n = ::read(fd.Get(), buffer.data(), buffer.size());
     if (n < 0) {
-      if (errno == EINTR) continue;
+      const int saved = errno;
+      if (saved == EINTR) continue;
       return pike::Fail(pike::ErrorCode::kIoError,
-                        "cannot read '" + path + "': " + std::strerror(errno));
+                        "cannot read '" + path + "': " + std::strerror(saved));
     }
     if (n == 0) break;
     const std::size_t room = max_bytes - std::min(max_bytes, data.size());
@@ -123,7 +139,7 @@ pike::Result<FileSnapshot> ReadWholeFile(
                         "file '" + path + "' exceeds the readable size limit");
     }
   }
-  return FileSnapshot{.data = std::move(data), .identity = IdentityOf(opened)};
+  return data;
 }
 
 mode_t ReadProcessUmask() noexcept {
@@ -176,41 +192,16 @@ mode_t ReadProcessUmask() noexcept {
 
 // Atomic `rename` is the cancellation boundary (L3b Q70, L4 Q127): pre-rename
 // errors unlink staging and leave target unchanged; no fsync (L3b Q68, Q77).
-pike::Status WriteFileAtomicallyWithIdentity(
-    const std::string& path, std::string_view content, mode_t default_mode,
-    std::optional<DeviceInode> expected_identity,
-    pike::CancelToken cancel_token) {
+pike::Status PublishApprovedFile(const ApprovedTarget& target,
+                                 std::string_view content,
+                                 pike::CancelToken cancel_token) {
   if (cancel_token.IsCancelled()) {
     return pike::Fail(pike::ErrorCode::kCancelled, "Operation aborted");
   }
-
-  struct stat before{};
-  bool found_regular = false;
-  DeviceInode before_identity{};
-  mode_t effective_mode = default_mode;
-
-  if (::lstat(path.c_str(), &before) == 0) {
-    if (!S_ISREG(before.st_mode)) {
-      return expected_identity.has_value()
-                 ? std::unexpected(TargetChanged("write", path))
-                 : pike::Fail(
-                       pike::ErrorCode::kInvalidArgument,
-                       "cannot write '" + path + "': not a regular file");
-    }
-    found_regular = true;
-    before_identity = IdentityOf(before);
-    effective_mode = before.st_mode & 07777;
-    if (expected_identity.has_value() &&
-        !(before_identity == *expected_identity)) {
-      return std::unexpected(TargetChanged("write", path));
-    }
-  } else if (errno != ENOENT) {
-    return pike::Fail(pike::ErrorCode::kIoError,
-                      "cannot stat '" + path + "': " + std::strerror(errno));
-  }
-  if (expected_identity.has_value() && !found_regular) {
-    return std::unexpected(TargetChanged("write", path));
-  }
+  const std::string& path = target.write_target;
+  const std::string& display = target.display_path;
+  PIKE_TRY(CheckApprovedVersion(target, TargetAccess::kWrite));
+  mode_t target_mode = target.file_mode;
 
   const std::string parent_dir = pike::DirectoryOfPath(path);
   const std::size_t slash = path.find_last_of('/');
@@ -222,9 +213,10 @@ pike::Status WriteFileAtomicallyWithIdentity(
       ".pike-tmp-" + std::string{base_name} + ".XXXXXX";
   pike::UniqueFd tmp_fd{::mkostemp(tmp_template.data(), O_CLOEXEC)};
   if (!tmp_fd) {
+    const int saved = errno;
     return pike::Fail(pike::ErrorCode::kIoError,
-                      "cannot create temporary file for '" + path +
-                          "': " + std::strerror(errno));
+                      "cannot create temporary file for '" + display +
+                          "': " + std::strerror(saved));
   }
   struct UnlinkGuard {
     std::string p;
@@ -240,77 +232,50 @@ pike::Status WriteFileAtomicallyWithIdentity(
     }
   } cleanup{tmp_template, true};
 
-  mode_t target_mode = effective_mode;
-  if (!found_regular) {
-    target_mode = default_mode & ~ReadProcessUmask();
-  }
+  if (!target.authorized_version.has_value())
+    target_mode &= ~ReadProcessUmask();
   if (::fchmod(tmp_fd.Get(), target_mode) != 0) {
     const int saved = errno;
     return pike::Fail(pike::ErrorCode::kIoError,
-                      "cannot set permissions on temporary file for '" + path +
-                          "': " + std::strerror(saved))
+                      "cannot set permissions on temporary file for '" +
+                          display + "': " + std::strerror(saved))
         .WithSysOrHttpCode(saved);
   }
   if (pike::Status written =
-          pike::WriteAllFd(tmp_fd.Get(), content, "'" + path + "'");
+          pike::WriteAllFd(tmp_fd.Get(), content, "'" + display + "'");
       !written.has_value()) {
     return std::unexpected(std::move(written.error()));
   }
   if (tmp_fd.Close() != 0) {
-    return pike::Fail(pike::ErrorCode::kIoError,
-                      "cannot close '" + path + "': " + std::strerror(errno));
+    const int saved = errno;
+    return pike::Fail(
+        pike::ErrorCode::kIoError,
+        "cannot close '" + display + "': " + std::strerror(saved));
   }
 
-  struct stat pre_rename{};
-  if (::lstat(path.c_str(), &pre_rename) == 0) {
-    if (!found_regular) {
-      if (!S_ISREG(pre_rename.st_mode) && !S_ISLNK(pre_rename.st_mode)) {
-        return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                          "cannot write '" + path + "': not a regular file");
-      }
-      return std::unexpected(TargetChanged("write", path));
-    }
-    if (!S_ISREG(pre_rename.st_mode) ||
-        !MatchesIdentity(pre_rename, before_identity)) {
-      return std::unexpected(TargetChanged("write", path));
-    }
-  } else if (errno != ENOENT || found_regular) {
-    return found_regular ? std::unexpected(TargetChanged("write", path))
-                         : pike::Fail(pike::ErrorCode::kIoError,
-                                      "cannot stat '" + path +
-                                          "': " + std::strerror(errno));
-  }
-
-  // Recheck cancellation immediately before the atomic replacement boundary.
+  // Existing files can still change between this check and rename. For a
+  // creation, the kernel also checks absence atomically with publication.
+  PIKE_TRY(CheckApprovedVersion(target, TargetAccess::kWrite));
+  const unsigned int flags = target.authorized_version ? 0U : RENAME_NOREPLACE;
   if (cancel_token.IsCancelled()) {
     return pike::Fail(pike::ErrorCode::kCancelled, "Operation aborted");
   }
 
-  if (::rename(tmp_template.c_str(), path.c_str()) != 0) {
+  if (::renameat2(AT_FDCWD, tmp_template.c_str(), AT_FDCWD, path.c_str(),
+                  flags) != 0) {
     const int saved = errno;
+    if (saved == EEXIST) {
+      return std::unexpected(TargetChanged("write", target.display_path));
+    }
     if (saved == EISDIR || saved == ENOTDIR) {
       return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                        "cannot write '" + path + "': not a regular file");
+                        "cannot write '" + display + "': not a regular file");
     }
-    return pike::Fail(pike::ErrorCode::kIoError,
-                      "cannot commit '" + path + "': " + std::strerror(saved));
+    return pike::Fail(
+        pike::ErrorCode::kIoError,
+        "cannot commit '" + display + "': " + std::strerror(saved));
   }
   cleanup.armed = false;
-  return pike::Ok();
-}
-
-// Fails when the approved path now leads to another place, or to a file that
-// did not exist when it was approved. A replaced file is caught by its identity
-// when it is read or written.
-pike::Status CheckStillApproved(const ApprovedTarget& target,
-                                std::string_view display_path) {
-  struct stat st{};
-  const bool appeared = !target.authorized_identity.has_value() &&
-                        ::lstat(target.write_target.c_str(), &st) == 0;
-  if (appeared ||
-      CanonicalizePathFailClosed(target.resolved_path) != target.write_target) {
-    return std::unexpected(TargetChanged("write", display_path));
-  }
   return pike::Ok();
 }
 
@@ -1757,7 +1722,8 @@ UnifiedDiffResult MakeUnifiedDiff(std::string_view old_text,
 
 pike::Result<ApprovedTarget> InspectWriteTarget(const std::string& resolved,
                                                 std::string_view display_path) {
-  ApprovedTarget target{.resolved_path = resolved};
+  ApprovedTarget target{.display_path = std::string{display_path},
+                        .resolved_path = resolved};
   struct stat st{};
   if (::stat(resolved.c_str(), &st) == 0) {
     if (!S_ISREG(st.st_mode)) {
@@ -1765,11 +1731,12 @@ pike::Result<ApprovedTarget> InspectWriteTarget(const std::string& resolved,
                         "cannot access '" + std::string{display_path} +
                             "': not a regular file");
     }
-    target.authorized_identity = IdentityOf(st);
-  } else if (errno != ENOENT) {
+    target.authorized_version = VersionOf(st);
+    target.file_mode = st.st_mode & 07777;
+  } else if (const int saved = errno; saved != ENOENT) {
     return pike::Fail(pike::ErrorCode::kIoError,
                       "cannot stat '" + std::string{display_path} +
-                          "': " + std::strerror(errno));
+                          "': " + std::strerror(saved));
   }
   std::optional<std::string> canonical = CanonicalizePathFailClosed(resolved);
   if (!canonical.has_value()) {
@@ -1889,18 +1856,16 @@ ToolOutcome ExecuteWrite(const ToolCallRequest& request, const WriteArgs& args,
     return FailUnpublished(request, pike::MakeError(pike::ErrorCode::kCancelled,
                                                     "Operation aborted"));
   }
-  if (pike::Status st = CheckStillApproved(target, args.path);
-      !st.has_value()) {
-    return FailUnpublished(request, std::move(st.error()));
+  if (auto checked = CheckApprovedVersion(target, TargetAccess::kWrite);
+      !checked.has_value()) {
+    return FailUnpublished(request, std::move(checked.error()));
   }
   if (pike::Status st = pike::MakeDirectories(
           pike::DirectoryOfPath(target.write_target), 0755, false, "directory");
       !st.has_value()) {
     return FailUnpublished(request, std::move(st.error()));
   }
-  if (pike::Status st = WriteFileAtomicallyWithIdentity(
-          target.write_target, args.content, 0644, target.authorized_identity,
-          cancel_token);
+  if (pike::Status st = PublishApprovedFile(target, args.content, cancel_token);
       !st.has_value()) {
     return FailUnpublished(request, std::move(st.error()));
   }
@@ -1918,25 +1883,19 @@ ToolOutcome ExecuteEdit(const ToolCallRequest& request, const EditArgs& args,
     return FailUnpublished(request, pike::MakeError(pike::ErrorCode::kCancelled,
                                                     "Operation aborted"));
   }
-  if (pike::Status st = CheckStillApproved(target, args.path);
-      !st.has_value()) {
-    return FailUnpublished(request, std::move(st.error()));
-  }
-  auto snapshot = ReadWholeFile(target.write_target, max_read_bytes,
-                                target.authorized_identity);
+  auto snapshot = ReadWholeFile(target, max_read_bytes);
   if (!snapshot.has_value()) {
     return FailUnpublished(request, std::move(snapshot.error()));
   }
   auto planned = !args.line_edits.empty()
-                     ? BuildLineEditPlan(snapshot->data, args.line_edits,
-                                         args.path, args.snapshot.value_or(""))
-                     : BuildEditPlan(snapshot->data, args.edits, args.path);
+                     ? BuildLineEditPlan(*snapshot, args.line_edits, args.path,
+                                         args.snapshot.value_or(""))
+                     : BuildEditPlan(*snapshot, args.edits, args.path);
   if (!planned.has_value()) {
     return FailUnpublished(request, std::move(planned.error()));
   }
-  if (pike::Status st = WriteFileAtomicallyWithIdentity(
-          target.write_target, planned->updated, 0644, snapshot->identity,
-          cancel_token);
+  if (pike::Status st =
+          PublishApprovedFile(target, planned->updated, cancel_token);
       !st.has_value()) {
     return FailUnpublished(request, std::move(st.error()));
   }
@@ -2102,83 +2061,38 @@ MultiFileOutcome ExecuteReadMany(const ToolCallRequest& request,
 namespace {
 
 struct PlannedFileEdit {
-  std::string display_path{};
-  std::string resolved_path{};
-  std::string write_target{};
+  // The target span outlives the plans within ExecuteEditMany.
+  const ApprovedTarget& target;
   std::string updated{};
-  std::optional<DeviceInode> identity{};
   std::size_t edit_count{0};
-  bool create_parents{false};
 };
 
 pike::Result<PlannedFileEdit> PlanEditManyEntry(const EditManyFileEntry& entry,
                                                 const ApprovedTarget& target,
                                                 std::size_t max_read_bytes) {
-  PIKE_TRY(CheckStillApproved(target, entry.path));
-  const std::string& write_target = target.write_target;
-  struct stat st{};
   if (entry.content.has_value()) {
-    if (::lstat(write_target.c_str(), &st) == 0) {
-      if (!S_ISREG(st.st_mode)) {
-        return pike::Fail(
-            pike::ErrorCode::kInvalidArgument,
-            "cannot write '" + entry.path + "': not a regular file");
-      }
-      if (!target.authorized_identity.has_value() ||
-          !MatchesIdentity(st, *target.authorized_identity)) {
-        return std::unexpected(TargetChanged("write", entry.path));
-      }
-      return PlannedFileEdit{
-          .display_path = entry.path,
-          .resolved_path = target.resolved_path,
-          .write_target = write_target,
-          .updated = *entry.content,
-          .identity = IdentityOf(st),
-          .edit_count = 1U,
-          .create_parents = false,
-      };
-    }
-    if (errno == ENOENT) {
-      if (target.authorized_identity.has_value()) {
-        return std::unexpected(TargetChanged("write", entry.path));
-      }
-      return PlannedFileEdit{
-          .display_path = entry.path,
-          .resolved_path = target.resolved_path,
-          .write_target = write_target,
-          .updated = *entry.content,
-          .identity = std::nullopt,
-          .edit_count = 1U,
-          .create_parents = true,
-      };
-    }
-    return pike::Fail(
-        pike::ErrorCode::kIoError,
-        "cannot stat '" + entry.path + "': " + std::strerror(errno));
+    PIKE_TRY(CheckApprovedVersion(target, TargetAccess::kWrite));
+    return PlannedFileEdit{
+        .target = target, .updated = *entry.content, .edit_count = 1U};
   }
-  PIKE_ASSIGN_OR_RETURN(
-      auto snapshot,
-      ReadWholeFile(write_target, max_read_bytes, target.authorized_identity));
+  PIKE_ASSIGN_OR_RETURN(auto snapshot, ReadWholeFile(target, max_read_bytes));
   PIKE_ASSIGN_OR_RETURN(auto planned,
-                        BuildEditPlan(snapshot.data, entry.edits, entry.path));
+                        BuildEditPlan(snapshot, entry.edits, entry.path));
   return PlannedFileEdit{
-      .display_path = entry.path,
-      .resolved_path = target.resolved_path,
-      .write_target = write_target,
+      .target = target,
       .updated = std::move(planned.updated),
-      .identity = snapshot.identity,
       .edit_count = planned.edit_count,
-      .create_parents = false,
   };
 }
 
 pike::Status CommitPlannedFileEdit(const PlannedFileEdit& p,
                                    pike::CancelToken cancel_token) {
+  const ApprovedTarget& target = p.target;
   if (cancel_token.IsCancelled()) {
     return pike::Fail(pike::ErrorCode::kCancelled, "Operation aborted");
   }
-  if (p.create_parents) {
-    const std::string parent_dir = pike::DirectoryOfPath(p.write_target);
+  if (!target.authorized_version.has_value()) {
+    const std::string parent_dir = pike::DirectoryOfPath(target.write_target);
     if (!parent_dir.empty()) {
       std::error_code ec;
       std::filesystem::create_directories(std::filesystem::path{parent_dir},
@@ -2186,12 +2100,11 @@ pike::Status CommitPlannedFileEdit(const PlannedFileEdit& p,
       if (ec) {
         return pike::Fail(pike::ErrorCode::kIoError,
                           "cannot create parent directory for '" +
-                              p.display_path + "': " + ec.message());
+                              target.display_path + "': " + ec.message());
       }
     }
   }
-  return WriteFileAtomicallyWithIdentity(p.write_target, p.updated, 0644,
-                                         p.identity, cancel_token);
+  return PublishApprovedFile(target, p.updated, cancel_token);
 }
 
 std::string JoinPlanPaths(std::span<const PlannedFileEdit> plans) {
@@ -2199,7 +2112,7 @@ std::string JoinPlanPaths(std::span<const PlannedFileEdit> plans) {
   std::string out;
   for (std::size_t i = 0U; i < plans.size(); ++i) {
     if (i > 0U) out += ", ";
-    out += plans[i].display_path;
+    out += plans[i].target.display_path;
   }
   return out;
 }
@@ -2268,10 +2181,10 @@ MultiFileOutcome ExecuteEditMany(const ToolCallRequest& request,
               .observed_paths = std::move(observed)};
     }
     ++edited_files;
-    observed.push_back(p.resolved_path);
+    observed.push_back(p.target.resolved_path);
     total_edits += static_cast<std::uint64_t>(p.edit_count);
     w.BeginObject();
-    w.Field("path", p.display_path);
+    w.Field("path", p.target.display_path);
     w.Field("edits", static_cast<std::uint64_t>(p.edit_count));
     w.EndObject();
   }

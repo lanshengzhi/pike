@@ -29,8 +29,8 @@ const ModelMessage* FindToolMessage(const InferenceRequest& req,
 }
 
 TEST_CASE(
-    "Tool effect: truncated tool calls record not_started in history and next "
-    "request") {
+    "Tool effect: truncated tool calls record not_started in history and the "
+    "next explicit request") {
   EventLoop loop;
   TempDir ws;
   TempSessionDir sdir;
@@ -46,7 +46,9 @@ TEST_CASE(
   auto c = OpenDurableSession(loop, models, pipe,
                               SessionOpenSpec::New("s-trunc-eff", sdir.path()),
                               {.model = "mock-model"});
-  REQUIRE(PromptSync(loop, *c, "write it").has_value());
+  REQUIRE_FALSE(PromptSync(loop, *c, "write it").has_value());
+  CHECK(models.Inference().RecordedRequests().size() == 1);
+  CHECK_FALSE(c->Submit(ResumeRun{}).has_value());
 
   std::error_code ec;
   CHECK_FALSE(std::filesystem::exists(ws.Path() + "/never.txt", ec));
@@ -59,6 +61,7 @@ TEST_CASE(
   CHECK_FALSE(rec.success);
   CHECK(rec.effect == ToolEffect::kNotStarted);
 
+  REQUIRE(PromptSync(loop, *c, "continue").has_value());
   const auto reqs = models.Inference().RecordedRequests();
   REQUIRE(reqs.size() == 2U);
   const ModelMessage* msg = FindToolMessage(reqs[1], "c_trunc");

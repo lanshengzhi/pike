@@ -111,7 +111,9 @@ TEST_CASE("Output limit: a thinking budget stays inside a small model's") {
   auto c =
       OpenInMemorySession(f.loop, models, f.pipe, "s-small",
                           {.model = "ant/m", .thinking = ThinkingLevel::kHigh});
-  REQUIRE(PromptSync(f.loop, *c, "think").has_value());
+  REQUIRE_FALSE(PromptSync(f.loop, *c, "think").has_value());
+  CHECK(c->Snapshot().last_outcome == RunOutcome::kTruncated);
+  CHECK(LastAssistantText(c->Snapshot()) == "half an");
   CHECK(f.max_tokens == std::vector<std::int64_t>{6'000});
   // The API wants a budget below the limit; the rest is for the answer.
   CHECK(f.thinking_budgets == std::vector<std::int64_t>{6'000 - 1'024});

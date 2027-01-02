@@ -1214,7 +1214,7 @@ TEST_CASE("SessionCoordinator: stop_reason matrix and interrupt precedence") {
     };
     const Row kRows[] = {
         {F::kStop, O::kCompleted, {}, "stop", "ok/stop"},
-        {F::kLength, O::kCompleted, {}, "length", "ok/len"},
+        {F::kLength, O::kTruncated, {}, "length", "truncated/len"},
         {F::kToolCalls, O::kCompleted, {}, "tool_calls", "ok/tc"},
         {F::kContentFilter, O::kCompleted, {}, "error", "ok/cf"},
         {F::kStop, O::kAborted, ce, "aborted", "ab/stop"},
@@ -1240,12 +1240,10 @@ TEST_CASE("SessionCoordinator: stop_reason matrix and interrupt precedence") {
       REQUIRE(rf.has_value());
       CHECK(rf->outcome == r.out);
       CHECK(run.coordinator.Snapshot().last_outcome == r.out);
-      if (r.out == O::kCompleted) {
-        CHECK(res.has_value());
+      if (r.out == O::kCompleted || r.out == O::kTruncated) {
         CHECK(rf->finish_reason == r.fin);
-      } else {
-        CHECK_FALSE(res.has_value());
       }
+      CHECK(res.has_value() == (r.out == O::kCompleted));
       const auto* turn = FindRecord<AssistantTurnRecord>(
           run.coordinator.Snapshot(), [](const auto&) { return true; });
       REQUIRE(turn != nullptr);
