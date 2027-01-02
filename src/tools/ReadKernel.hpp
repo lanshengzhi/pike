@@ -98,6 +98,11 @@ struct FileIdentity {
 struct ReadCursor {
   std::int64_t offset{1};
   std::uint64_t column_offset{0};
+
+  [[nodiscard]] bool IsValid() const noexcept {
+    return offset != 0 && offset >= -INT32_MAX && offset <= INT32_MAX &&
+           column_offset <= INT32_MAX;
+  }
 };
 
 enum class FileKind : std::uint8_t {
@@ -129,6 +134,14 @@ struct LineTruncated {
 
 using PageStop = std::variant<EndOfFile, EmptyFile, LineLimitReached,
                               BudgetExhausted, LineTruncated>;
+
+[[nodiscard]] inline std::optional<ReadCursor> NextCursorOf(
+    const PageStop& stop) noexcept {
+  if (const auto* s = std::get_if<LineLimitReached>(&stop)) return s->next;
+  if (const auto* b = std::get_if<BudgetExhausted>(&stop)) return b->next;
+  if (const auto* line = std::get_if<LineTruncated>(&stop)) return line->next;
+  return std::nullopt;
+}
 
 struct LineSlice {
   std::int64_t line_number{0};

@@ -2316,6 +2316,12 @@ std::expected<ReadOutcome, ReadError> ReadFromFile(
             if (!proj.has_value()) {
               return std::unexpected(std::move(proj.error()));
             }
+            const auto next = NextCursorOf(proj->stop);
+            if (next.has_value() && !next->IsValid()) {
+              return std::unexpected(
+                  InvalidArgument{.detail = "incomplete read: continuation "
+                                            "exceeds the coordinate limit"});
+            }
             if (request.anchored) {
               auto snapshot = HashWholeFile(file, stop);
               if (!snapshot.has_value()) {

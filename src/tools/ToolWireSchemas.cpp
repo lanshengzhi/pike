@@ -1006,13 +1006,13 @@ ToolOutcome FailOutcome(const ToolCallRequest& request, pike::Error error,
 
 namespace {
 
-pike::Result<void> ValidateReadOffset(std::string_view name,
-                                      std::int64_t offset) {
-  if (offset == 0 || offset < -INT32_MAX || offset > INT32_MAX) {
-    return pike::Fail(
-        pike::ErrorCode::kToolValidationFailed,
-        pike::StrCat(
-            {name, ": offset must be nonzero and within ±2147483647"}));
+pike::Result<void> ValidateReadCursor(std::string_view name,
+                                      read_kernel::ReadCursor cursor) {
+  if (!cursor.IsValid()) {
+    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                      pike::StrCat({name,
+                                    ": offset must be nonzero and coordinates "
+                                    "must be within ±2147483647"}));
   }
   return {};
 }
@@ -1021,7 +1021,7 @@ pike::Result<ReadManyArgs> ValidateReadManyArguments(
     std::string_view arguments) {
   PIKE_ASSIGN_OR_RETURN(auto args,
                         ParseArgs<ReadManyArgs>("read_many", arguments));
-  PIKE_TRY(ValidateReadOffset("read_many", args.offset.value_or(1)));
+  PIKE_TRY(ValidateReadCursor("read_many", {args.offset.value_or(1)}));
   for (std::size_t i = 0U; i < args.paths.size(); ++i) {
     if (!pike::HasNonWhitespace(args.paths[i])) {
       return pike::Fail(pike::ErrorCode::kToolValidationFailed,
@@ -1078,11 +1078,8 @@ pike::Result<ValidatedArgs> ValidateBuiltinArguments(
       PIKE_ASSIGN_OR_RETURN(
           auto args, ParseArgs<ReadArgs>(call.name, call.arguments, policy));
       PIKE_TRY(CheckNonEmpty(call.name, "path", args.path, /*trim=*/true));
-      PIKE_TRY(ValidateReadOffset(call.name, args.offset.value_or(1)));
-      if (args.column_offset.value_or(0) > INT32_MAX) {
-        return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                          "read: column_offset must be at most 2147483647");
-      }
+      PIKE_TRY(ValidateReadCursor(call.name, {args.offset.value_or(1),
+                                              args.column_offset.value_or(0)}));
       return ValidatedArgs{std::move(args)};
     }
     case ToolKind::kWrite: {

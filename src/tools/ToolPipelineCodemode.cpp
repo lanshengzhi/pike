@@ -51,12 +51,13 @@ constexpr std::string_view kNestedReadReturnType =
     "string | { path: string; kind: \"file\" | \"directory\"; "
     "total_lines?: number; total_entries?: number; lines?: string[]; "
     "start_line?: number; start_entry?: number; next_offset?: number; "
+    "next_column_offset?: number; page_stop?: string; past_eof?: string; "
     "truncated: boolean; "
     "entries?: Array<{ name: string; is_dir: boolean; }>; }";
 constexpr std::string_view kNestedReadDescription =
-    "Read a file or directory (`structured: true` returns raw "
-    "`lines`/`entries` "
-    "& exact `total_lines`).";
+    "Read a file or directory. With `structured: true`, use `lines` or "
+    "`entries` and pass `next_offset` and `next_column_offset` as `offset` "
+    "and `column_offset` to continue. `total_lines` is present when known.";
 constexpr std::string_view kNestedFindReturnType =
     "string | { root: string; files: Array<{ path: string; rel_path: string; "
     "is_dir: boolean; size_bytes: number; }>; total: number; "
@@ -75,7 +76,9 @@ constexpr std::string_view kReadManyReturnType =
     "{ files: Array<{ ok: boolean; path: string; kind?: string; "
     "text?: string; lines?: string[]; matches?: Array<{ line: number; "
     "text: string; }>; match_count?: number; total_lines?: number; "
-    "truncated?: boolean; error?: string; }>; ok_count: number; "
+    "next_offset?: number; next_column_offset?: number; page_stop?: string; "
+    "past_eof?: string; truncated?: boolean; error?: string; }>; ok_count: "
+    "number; "
     "error_count: number; }";
 constexpr std::string_view kEditManyReturnType =
     "{ edited: Array<{ path: string; edits: number; }>; total_files: number; "

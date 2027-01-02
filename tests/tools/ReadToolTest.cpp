@@ -189,6 +189,15 @@ TEST_CASE("ReadTool: wrapper and nested reads stop at the first partial line") {
     CheckLacks(raw.content, "last\n");
     CheckHas(raw.content, "offset=1, column_offset=2000");
   }
+  SUBCASE("raw script distinguishes an empty file from past EOF") {
+    h.Write("empty.txt", "");
+    const auto result = h.CodeJson(R"JS(
+      return {empty: await tools.read('empty.txt'),
+              past: await tools.read('empty.txt', {offset: 2})};
+    )JS");
+    CHECK(result.GetString("empty") == "");
+    CHECK(result.GetString("past").value_or("").contains("past EOF"));
+  }
   SUBCASE("read_many") {
     const auto batch = h.CodeJson(R"JS(
       const [file] = await tools.read_many(['pages.txt']);

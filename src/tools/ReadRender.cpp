@@ -219,13 +219,6 @@ constexpr std::string_view Plural(std::uint64_t n, std::string_view s,
   return n == 1U ? s : p;
 }
 
-std::optional<ReadCursor> NextCursorOf(const PageStop& stop) noexcept {
-  if (const auto* s = std::get_if<LineLimitReached>(&stop)) return s->next;
-  if (const auto* b = std::get_if<BudgetExhausted>(&stop)) return b->next;
-  if (const auto* line = std::get_if<LineTruncated>(&stop)) return line->next;
-  return std::nullopt;
-}
-
 std::string FormatContinueArgs(const ReadCursor& next, const ReadRequest& req) {
   std::string out = "offset=" + std::to_string(next.offset);
   if (next.column_offset > 0) {
@@ -612,11 +605,11 @@ pike::Result<std::string> RenderScriptReadRawText(
             return out;
           },
           [&](const TextProjection& text) -> pike::Result<std::string> {
-            if (std::holds_alternative<EmptyFile>(text.stop)) {
-              return std::string{};
-            }
             if (text.past_eof != PastEofKind::kNone) {
               return FormatTextHeader(outcome, text, path);
+            }
+            if (std::holds_alternative<EmptyFile>(text.stop)) {
+              return std::string{};
             }
             std::string out;
             if (!text.page.lines.empty()) {
