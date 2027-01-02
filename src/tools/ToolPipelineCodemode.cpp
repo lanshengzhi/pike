@@ -1454,6 +1454,7 @@ codemode::HostReply ToHostReply(detail::CallResult result) {
       .terminate_script_declined =
           result.decline_feedback.has_value() &&
           !pike::TrimAscii(*result.decline_feedback).empty(),
+      .cancelled = out.error.code == pike::ErrorCode::kCancelled,
       .effect = effect,
   };
   const bool prefer_content =

@@ -7,6 +7,7 @@
 #include "pike/support/ProcDriver.hpp"
 
 #include <cerrno>
+#include <csignal>
 #include <chrono>
 #include <memory>
 #include <optional>
@@ -17,6 +18,24 @@
 #include <vector>
 
 namespace pike::test {
+
+// Simulate a status consumed before pidfd dispatch, without racing another
+// waiter or changing the signal disposition for the rest of the suite.
+class ScopedLostChildStatus {
+ public:
+  ScopedLostChildStatus() {
+    struct sigaction action{};
+    action.sa_handler = SIG_DFL;
+    action.sa_flags = SA_NOCLDWAIT;
+    REQUIRE(::sigaction(SIGCHLD, &action, &saved_) == 0);
+  }
+  ~ScopedLostChildStatus() { (void)::sigaction(SIGCHLD, &saved_, nullptr); }
+  ScopedLostChildStatus(const ScopedLostChildStatus&) = delete;
+  ScopedLostChildStatus& operator=(const ScopedLostChildStatus&) = delete;
+
+ private:
+  struct sigaction saved_{};
+};
 
 inline ProcDriver::Outcome RunCmd(
     EventLoop& loop, ProcDriver& driver, std::vector<std::string> argv,

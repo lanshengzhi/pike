@@ -1321,11 +1321,7 @@ struct CodemodeExecutor::RunSession
              outcome.SpawnError("failed to spawn codemode worker").message);
     } else {
       Finish(ScriptStop::kWorkerFailed,
-             outcome.reason == pike::ProcDriver::ExitReason::kSignaled
-                 ? ("codemode worker terminated by signal " +
-                    std::to_string(outcome.term_signal))
-                 : ("codemode worker exited unexpectedly (code " +
-                    std::to_string(outcome.exit_code) + ")"));
+             "codemode worker " + outcome.DescribeStatus());
     }
   }
 
@@ -1550,8 +1546,7 @@ struct CodemodeExecutor::RunSession
       s.effect = res.effect;
       if (res.ok) {
         s.status = NestedCallStatus::kOk;
-      } else if (abort_nested_requested && (res.value == "Operation aborted" ||
-                                            res.value == "Command aborted")) {
+      } else if (abort_nested_requested && res.cancelled) {
         s.status = NestedCallStatus::kCancelled;
       } else {
         s.status = NestedCallStatus::kError;

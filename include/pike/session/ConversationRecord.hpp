@@ -155,13 +155,17 @@ struct UserBashRecord {
   static constexpr std::string_view kKind = "bash_execution";
   std::string command{};
   std::string output{};
-  std::int32_t exit_code{0};
+  std::optional<std::int32_t> exit_code{};
   bool success{true};
   bool cancelled{false};
   bool truncated{false};
   std::string full_output_path{};
   bool exclude_from_context{false};
   std::int64_t timestamp_ms{0};
+  std::optional<std::int32_t> signal{};
+  std::optional<bool> incomplete_output{};
+  // For outcomes without a numeric exit code or signal, such as a lost status.
+  std::optional<std::string> execution_stop{};
   bool operator==(const UserBashRecord&) const = default;
 };
 

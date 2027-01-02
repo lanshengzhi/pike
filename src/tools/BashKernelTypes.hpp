@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <variant>
 
 namespace pike::tools::bash_kernel {
@@ -50,9 +51,23 @@ struct TimedOut {
 
 struct OrphanedPipe {
   int shell_exit_code{0};
+  bool group_signaled{false};
 };
 
 struct Aborted {};
+struct Unknown {};
+
+inline constexpr std::string_view kIncompleteOutput =
+    "[Note: output may be incomplete]";
+inline constexpr std::string_view kUnknownResult =
+    "Command result is unknown (lost exit status)";
+
+inline std::string SignalDescription(const Signaled& stop) {
+  const auto name =
+      stop.signal_name.empty() ? SignalName(stop.signal) : stop.signal_name;
+  return "Command terminated by signal " + name + " (" +
+         std::to_string(stop.signal) + ")";
+}
 
 struct SpawnFailed {
   int err_no{0};
@@ -60,7 +75,7 @@ struct SpawnFailed {
 };
 
 using ExecutionStop = std::variant<Exited, Signaled, TimedOut, OrphanedPipe,
-                                   Aborted, SpawnFailed>;
+                                   Aborted, SpawnFailed, Unknown>;
 
 struct BashOutputSummary {
   std::string body{};
@@ -81,6 +96,7 @@ struct BashOutcome {
   std::uint64_t wall_time_ms{0};
   std::optional<std::uint64_t> timeout_ms{};
   BashOutputSummary output{};
+  bool incomplete_output{false};
 };
 
 [[nodiscard]] pike::Status ValidateBashSemantics(const BashArgs& args);

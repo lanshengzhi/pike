@@ -108,8 +108,8 @@ struct BashConfig {
   // while `ProcDriver` finishes reaping asynchronously.
   std::chrono::milliseconds interrupt_settle_wait{
       std::chrono::milliseconds{500}};
-  // Post-`pidfd`-exit pipe drain window before killing surviving
-  // pipe-holding descendants and classifying the run as `OrphanedPipe`.
+  // Drain open pipes after leader exit or final escalation. ProcDriver
+  // caps this window at 200 ms and flags output that may be incomplete.
   std::chrono::milliseconds orphan_pipe_drain{std::chrono::milliseconds{200}};
   // Bash inline output budget (high-SNR defaults; full output spills to disk).
   std::uint64_t max_output_lines{300U};

@@ -319,6 +319,7 @@ struct SubprocessResult {
       pike::ProcDriver::ExitReason::kSpawnFailed};
   int exit_code{-1};
   int term_signal{0};
+  bool incomplete_output{false};
   std::string stdout_data{};
   std::string stderr_data{};
   std::string error_message{};
@@ -559,6 +560,9 @@ HookRunOutcome ClassifyHookSubprocess(const config::HookDefinition& def,
   out.source = def.source;
   out.duration_ms = duration_ms;
 
+  if (proc.incomplete_output) {
+    out.warning_message = "Hook output may be incomplete";
+  }
   std::string error_detail;
   if (proc.timed_out || proc.reason == pike::ProcDriver::ExitReason::kTimeout) {
     error_detail =
@@ -571,6 +575,8 @@ HookRunOutcome ClassifyHookSubprocess(const config::HookDefinition& def,
                        : proc.error_message;
   } else if (proc.stdin_io_error) {
     error_detail = "failed writing hook stdin: " + proc.error_message;
+  } else if (proc.reason == pike::ProcDriver::ExitReason::kUnknown) {
+    error_detail = "hook exit status is unknown";
   } else if (proc.reason == pike::ProcDriver::ExitReason::kSignaled) {
     error_detail =
         "hook terminated by signal " + std::to_string(proc.term_signal);
@@ -641,7 +647,12 @@ HookRunOutcome ClassifyHookSubprocess(const config::HookDefinition& def,
 
   out.hook_error = true;
   out.error_detail = error_detail;
-  HookErrorPolicy policy = def.on_error;
+  // A lost pre-tool status is a failed check (L5 Q321).
+  HookErrorPolicy policy =
+      proc.reason == pike::ProcDriver::ExitReason::kUnknown &&
+              event_kind == HookEventKind::kPreToolUse
+          ? HookErrorPolicy::kDeny
+          : def.on_error;
   if (IsNonBlockingOnErrorDowngrade(event_kind) &&
       policy == HookErrorPolicy::kDeny) {
     policy = HookErrorPolicy::kWarn;
@@ -791,6 +802,7 @@ pike::Task<HookRunOutcome> HookRunner::RunOneHookTask(
               r.reason = out.reason;
               r.exit_code = out.exit_code;
               r.term_signal = out.term_signal;
+              r.incomplete_output = out.orphaned_pipe;
               r.timed_out =
                   out.reason == pike::ProcDriver::ExitReason::kTimeout;
               r.cancelled =

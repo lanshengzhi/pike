@@ -53,20 +53,10 @@ bool ValidEventId(const McpSseParser::Event& event) {
 }
 
 std::string ExitDescription(const ProcDriver::Outcome& outcome) {
-  switch (outcome.reason) {
-    case ProcDriver::ExitReason::kExited:
-      return "server exited with code " + std::to_string(outcome.exit_code);
-    case ProcDriver::ExitReason::kSignaled:
-      return "server was killed by signal " +
-             std::to_string(outcome.term_signal);
-    case ProcDriver::ExitReason::kTimeout:
-      return "server exceeded its deadline";
-    case ProcDriver::ExitReason::kCancelled:
-      return "server was cancelled";
-    case ProcDriver::ExitReason::kSpawnFailed:
-      return outcome.SpawnError("failed to exec server").message;
+  if (outcome.reason == ProcDriver::ExitReason::kSpawnFailed) {
+    return outcome.SpawnError("failed to exec server").message;
   }
-  return "server stopped";
+  return "server " + outcome.DescribeStatus();
 }
 
 std::optional<std::int64_t> ParseResponseId(const McpIncoming& frame) noexcept {
@@ -461,6 +451,7 @@ class McpStdioClient final : public McpToolSource {
                           ? "failed to spawn MCP server '" + config_.name +
                                 "': " + ExitDescription(outcome)
                           : ExitDescription(outcome);
+    if (outcome.orphaned_pipe) msg += ". Output may be incomplete";
     if (!stderr_lines_.empty()) {
       msg += " (last stderr: " + stderr_lines_.back() + ")";
     }

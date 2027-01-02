@@ -1,4 +1,5 @@
 #include "ProcTestHelpers.hpp"
+#include "PropertyTest.hpp"
 #include "TestDsl.hpp"
 
 #include <doctest/doctest.h>
@@ -13,6 +14,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <array>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
@@ -309,6 +311,160 @@ TEST_CASE("ProcDriver: exit/signal, streaming, limits, merged stderr, stdin") {
   }
 }
 
+TEST_CASE("ProcDriver closes input and settles the first cancellation once") {
+  namespace property = pike::test::property;
+  enum class Action { kWrite, kClose, kCancel, kCancelAll };
+  const property::Property<Action> lifecycle{
+      .generate =
+          [](property::Rng& rng) { return static_cast<Action>(rng.Below(4)); },
+      .run =
+          [](const std::vector<Action>& actions) -> std::optional<std::string> {
+        EventLoop loop;
+        Cap result;
+        ProcDriver procs(loop);
+        auto op = procs.Spawn({"/bin/sh", "-c", "cat >/dev/null; exit 7"},
+                              {.stdin_pipe = true, .termination_grace = 5ms},
+                              {}, OnExit(result));
+        if (!op) return "spawn failed";
+        bool input_open = true;
+        bool cancelled = false;
+        for (const Action action : actions) {
+          if (action == Action::kWrite) {
+            const auto write = procs.WriteStdin(*op, "x");
+            if (write.has_value() != input_open) return "input state differs";
+          } else if (action == Action::kClose) {
+            if (!procs.CloseStdin(*op)) return "close failed";
+            input_open = false;
+          } else {
+            const bool accepted = action == Action::kCancel
+                                      ? procs.Cancel(*op)
+                                      : procs.CancelAll() == 1;
+            if (accepted == cancelled)
+              return "cancellation accepted twice or lost";
+            cancelled = true;
+            input_open = false;
+          }
+          if (result.done) return "completion ran inline";
+        }
+        if (!procs.CloseStdin(*op) ||
+            !loop.RunUntil(*op, EventLoop::Now() + 3s)) {
+          return "operation did not settle";
+        }
+        if (result.calls != 1 || procs.Cancel(*op))
+          return "operation still active";
+        if (result.out.reason != (cancelled ? ER::kCancelled : ER::kExited)) {
+          return "wrong terminal cause";
+        }
+        if (!cancelled && result.out.exit_code != 7) return "wrong exit code";
+        return std::nullopt;
+      },
+      .print =
+          [](Action action) {
+            return std::string{
+                std::array{"write", "close", "cancel",
+                           "cancel all"}[static_cast<std::size_t>(action)]};
+          }};
+  property::Check(lifecycle, {.max_ops = 12});
+  property::CheckExhaustive(
+      lifecycle,
+      {Action::kWrite, Action::kClose, Action::kCancel, Action::kCancelAll},
+      {.depth = 3});
+}
+
+TEST_CASE("ProcDriver retains group escalation after leader exit and EOF") {
+  EventLoop loop;
+  ProcDriver procs(loop);
+  for (const bool timeout : {false, true}) {
+    CAPTURE(timeout);
+    Cap result;
+    OpId op = 0;
+    std::string ready;
+    auto spawned = procs.Spawn(
+        {"/bin/sh", "-c",
+         "trap 'exit 0' TERM; (trap '' TERM; exec sleep 60) >/dev/null 2>&1 & "
+         "echo $!; wait"},
+        {.deadline =
+             timeout ? std::optional{EventLoop::Now() + 500ms} : std::nullopt,
+         .termination_grace = 100ms},
+        [&](St, std::string_view chunk) {
+          ready.append(chunk);
+          if (!timeout && ready.ends_with('\n')) CHECK(procs.Cancel(op));
+        },
+        OnExit(result));
+    REQUIRE(spawned.has_value());
+    op = *spawned;
+    REQUIRE(loop.RunUntil(op, EventLoop::Now() + 3s).has_value());
+    CHECK(result.out.reason == (timeout ? ER::kTimeout : ER::kCancelled));
+    const auto pid = static_cast<pid_t>(std::atol(ready.c_str()));
+    REQUIRE(pid > 1);
+    const bool dead = WaitDead(pid, 500ms);
+    if (!dead) (void)::kill(pid, SIGKILL);
+    CHECK(dead);
+  }
+}
+
+TEST_CASE("ProcDriver bounds pipes held in another session") {
+  EventLoop loop;
+  ProcDriver procs(loop);
+  for (const bool timeout : {false, true}) {
+    CAPTURE(timeout);
+    const auto start = EventLoop::Now();
+    const auto out = RunCmd(
+        loop, procs, {"/bin/sh", "-c", "setsid sleep 2 & echo $!; exit 7"},
+        {.deadline = timeout ? std::optional{start + 100ms} : std::nullopt,
+         .termination_grace = 50ms,
+         .orphan_pipe_drain_window =
+             timeout ? std::optional{2s} : std::nullopt});
+    const auto elapsed = EventLoop::Now() - start;
+    const auto pid = static_cast<pid_t>(std::atol(out.stdout_data.c_str()));
+    REQUIRE(pid > 1);
+    const bool alive = !NotAlive(pid);
+    if (alive) (void)::kill(pid, SIGKILL);
+    CHECK(alive);
+    CHECK(elapsed < (timeout ? 450ms : 300ms));
+    CHECK(out.orphaned_pipe);
+    CHECK(out.reason == (timeout ? ER::kTimeout : ER::kExited));
+    CHECK(out.exit_code == (timeout ? -1 : 7));
+  }
+}
+
+TEST_CASE(
+    "ProcDriver leaves redirected background work running on normal exit") {
+  EventLoop loop;
+  ProcDriver procs(loop);
+  const auto out =
+      RunCmd(loop, procs,
+             {"/bin/sh", "-c",
+              "sleep 60 </dev/null >/dev/null 2>&1 & echo $!; exit 0"});
+  const auto pid = static_cast<pid_t>(std::atol(out.stdout_data.c_str()));
+  REQUIRE(pid > 1);
+  const bool alive = !NotAlive(pid);
+  if (alive) (void)::kill(pid, SIGKILL);
+  CHECK(alive);
+  CHECK(out.reason == ER::kExited);
+  CHECK_FALSE(out.orphaned_pipe);
+}
+
+TEST_CASE("ProcDriver distinguishes a lost status from an exit code") {
+  EventLoop loop;
+  ProcDriver procs(loop);
+  Cap result;
+  const auto op = procs.Spawn(
+      {"/bin/sh", "-c", "echo $$; exit 7"}, {},
+      [&](St, std::string_view chunk) {
+        const auto pid =
+            static_cast<pid_t>(std::atol(std::string(chunk).c_str()));
+        REQUIRE(pid > 1);
+        REQUIRE(::waitpid(pid, nullptr, 0) == pid);
+      },
+      OnExit(result));
+  REQUIRE(op.has_value());
+  REQUIRE(loop.RunUntil(*op, EventLoop::Now() + 3s).has_value());
+  CHECK(result.out.reason == ER::kUnknown);
+  CHECK(result.out.exit_code == -1);
+  CHECK(result.out.term_signal == 0);
+}
+
 TEST_CASE(
     "ProcDriver: process trees, escalation, orphan pipe, and re-entrancy") {
   EventLoop loop;
@@ -385,7 +541,9 @@ TEST_CASE(
         OnExit(gc));
     gop = *gsp;
     REQUIRE(loop.RunUntil(gop, EventLoop::Now() + 5s).has_value());
-    CHECK(EventLoop::Now() - cat < 1500ms);
+    // L6 Q109 keeps escalation armed through the full grace period even
+    // after the leader's TERM handler closes the last pipe.
+    CHECK(EventLoop::Now() - cat >= 3000ms);
     CHECK(gc.out.reason == ER::kCancelled);
     CheckHas(gc.out.stdout_data, "cleaned");
 
@@ -424,10 +582,11 @@ TEST_CASE(
     const auto i0 = EventLoop::Now();
     Cap ic;
     auto isp = procs.Spawn({"/bin/sh", "-c", "sleep 60"},
-                           {.termination_grace = 5000ms}, {}, OnExit(ic));
+                           {.termination_grace = 100ms}, {}, OnExit(ic));
     CHECK(procs.Cancel(*isp));
     CHECK_FALSE(procs.Cancel(*isp));
     REQUIRE(loop.RunUntil(*isp, EventLoop::Now() + 5s).has_value());
+    CHECK(EventLoop::Now() - i0 >= 100ms);
     CHECK(EventLoop::Now() - i0 < 2s);
     CHECK(ic.out.reason == ER::kCancelled);
 
