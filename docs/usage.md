@@ -82,7 +82,9 @@ The standalone command contacts the configured provider directly. Applications u
 
 ### Gateway errors
 
-For Model Discovery, Generate, Agent and summaries, Pike reports the failed step and error category. It includes the HTTP status, a recognized Gateway code and a validated retry delay when available. For example, a rate limit can appear as `Gateway inference HTTP 429 RateLimited (rate_limit_exceeded) retry after 750 ms`. The CLI, TUI and Host use the same facts. Pike omits Gateway error bodies and free-form messages, including echoed prompts and credentials.
+For Model Discovery, Generate, Agent and summaries, Pike reports the failed step and error category. It includes the HTTP status, a recognized Gateway code and a validated retry delay when available. For example, a rate limit can appear as `Gateway inference RateLimited (rate_limit_exceeded) (HTTP 429) retry after 750 ms`. The CLI, TUI and Host use the same facts. Pike omits Gateway error bodies and free-form messages, including echoed prompts and credentials.
+
+HTTP 413 indicates a request size limit. Pike needs a recognized context overflow code to classify it as a model context limit. For other failures, an unknown code or an unrecognized message leaves the HTTP status or stream failure as the basis for the category.
 
 ## Select a model and manage Pike
 

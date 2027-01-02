@@ -12,8 +12,11 @@ namespace pike::ai::proto_detail {
 
 std::uint64_t ParseRetryAfterMs(std::span<const HttpHeader> headers) noexcept;
 
-Error GatewayHttpError(std::string_view stage, long status,
-                       std::string_view body, std::uint64_t retry_after_ms);
+enum class GatewayStage { kDiscovery, kInference, kAnthropicInference };
+
+Error GatewayHttpError(GatewayStage stage, long status, json::View payload);
+void AddGatewayResponseFacts(Error& error, long status,
+                             std::uint64_t retry_after_ms);
 Error GatewayStreamError(json::View error, ErrorCode fallback);
 
 }  // namespace pike::ai::proto_detail

@@ -4,7 +4,6 @@
 #include "pike/support/StringUtils.hpp"
 
 #include <algorithm>
-#include <array>
 #include <charconv>
 #include <chrono>
 #include <cmath>
@@ -59,7 +58,7 @@ KnownError Recognize(json::View error, ErrorCode fallback) {
 
 // Generate's existing HTTP 400 fallback needs a choice of input to retry.
 // Keep the provider's prose local and never put it in the diagnostic.
-Error::RejectedInput RejectedInput(json::View error) {
+Error::RejectedInput InferRejectedInput(json::View error) {
   constexpr std::string_view media[] = {"image",
                                         "vision",
                                         "pdf",
@@ -85,20 +84,13 @@ Error::RejectedInput RejectedInput(json::View error) {
   return Error::RejectedInput::kUnknown;
 }
 
-Error Describe(std::string_view stage, KnownError known, long status,
-               std::uint64_t retry_after_ms) {
+Error Describe(std::string_view stage, KnownError known) {
   std::string message = "Gateway ";
   message += stage;
-  if (status != 0) message += " HTTP " + std::to_string(status);
   message += " ";
   message += ErrorCodeName(known.category);
   if (!known.name.empty()) message += " (" + std::string{known.name} + ")";
-  if (retry_after_ms > 0) {
-    message += " retry after " + std::to_string(retry_after_ms) + " ms";
-  }
-  return MakeError(known.category, std::move(message))
-      .WithSysOrHttpCode(status)
-      .WithRetryAfterMs(retry_after_ms);
+  return MakeError(known.category, std::move(message));
 }
 
 json::View ErrorObject(json::View root) {
@@ -135,35 +127,57 @@ std::uint64_t ParseRetryAfterMs(std::span<const HttpHeader> headers) noexcept {
   return 0;
 }
 
-Error GatewayHttpError(std::string_view stage, long status,
-                       std::string_view body, std::uint64_t retry_after_ms) {
-  const auto doc = json::ParseDoc(body);
-  const auto error = doc ? ErrorObject(doc->Root()) : json::View{};
+void AddGatewayResponseFacts(Error& error, long status,
+                             std::uint64_t retry_after_ms) {
+  if (status >= 100 && status < 600) {
+    error.message += " (HTTP " + std::to_string(status) + ")";
+    if (status >= 400) error.sys_or_http_code = status;
+  }
+  if (retry_after_ms > 0 && error.retry_after_ms == 0) {
+    error.retry_after_ms = retry_after_ms;
+    error.message += " retry after " + std::to_string(retry_after_ms) + " ms";
+  }
+}
+
+Error GatewayHttpError(GatewayStage stage, long status, json::View payload) {
+  const auto error = ErrorObject(payload);
   auto known = Recognize(error, ErrorCode::kInvalidArgument);
-  if (status == 401 || status == 403) {
+  const bool inference = stage != GatewayStage::kDiscovery;
+  if (status == 401 || status == 403 ||
+      known.category == ErrorCode::kAuthError) {
     known.category = ErrorCode::kAuthError;
-  } else if (status == 429 || status == 529) {
+  } else if (status == 429 || status == 529 ||
+             known.category == ErrorCode::kRateLimited) {
     known.category = ErrorCode::kRateLimited;
-  } else if (status == 413) {
-    known.category = ErrorCode::kContextLengthExceeded;
   } else if (status >= 500) {
     known.category = ErrorCode::kUpstreamServerError;
-  } else if (stage == "inference" && known.name == "invalid_request_error" &&
+  } else if (stage == GatewayStage::kAnthropicInference && status == 400 &&
+             known.name == "invalid_request_error" &&
              error.GetString("message").value_or("").starts_with(
                  "prompt is too long:")) {
     // Legacy Anthropic requests use this form for context overflow.
     known.category = ErrorCode::kContextLengthExceeded;
+  } else if (status >= 400 &&
+             known.category == ErrorCode::kUpstreamBadRequest) {
+    // An HTTP quota failure must not enable Generate's stream fallback.
+    known.category = ErrorCode::kInvalidArgument;
   }
-  auto result = Describe(stage, known, status, retry_after_ms);
-  if (stage == "inference" && status == 400)
-    result.rejected_input = RejectedInput(error);
+  auto result = Describe(inference ? "inference" : "Model Discovery", known);
+  if (inference && status == 400)
+    result.rejected_input = InferRejectedInput(error);
   return result;
 }
 
 Error GatewayStreamError(json::View error, ErrorCode fallback) {
-  auto result = Describe("stream", Recognize(error, fallback), 0, 0);
+  auto known = Recognize(error, fallback);
+  if (fallback == ErrorCode::kUpstreamBadRequest &&
+      (known.category == ErrorCode::kInvalidArgument ||
+       known.category == ErrorCode::kNotFound)) {
+    known.category = fallback;
+  }
+  auto result = Describe("stream", known);
   if (result.code == ErrorCode::kUpstreamBadRequest) {
-    result.rejected_input = RejectedInput(error);
+    result.rejected_input = InferRejectedInput(error);
   }
   return result;
 }

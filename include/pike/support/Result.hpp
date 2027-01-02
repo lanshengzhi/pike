@@ -96,8 +96,9 @@ struct ErrorFrame {
 };
 
 struct Error {
-  // A request can be rejected for a specific input. Keep the fallback choice
-  // separate from the diagnostic shown to the caller.
+  // Generate uses this optional input kind to choose its existing fallback
+  // after a rejected request. Unknown means no specific input was identified.
+  // The value is internal to retry decisions and is never rendered as text.
   enum class RejectedInput { kUnknown, kMedia, kSchema };
 
   ErrorCode code{ErrorCode::kUnknown};

@@ -312,8 +312,9 @@ pike::Result<std::string> ParseSingleJsonValue(std::string_view raw) {
 }
 
 bool IsHttp400OrBadRequest(const pike::Error& err) noexcept {
-  return err.sys_or_http_code == 400 ||
-         err.code == pike::ErrorCode::kUpstreamBadRequest;
+  return err.code == pike::ErrorCode::kUpstreamBadRequest ||
+         (err.sys_or_http_code == 400 &&
+          err.code == pike::ErrorCode::kInvalidArgument);
 }
 
 std::string BuildPromptEnforcedSchemaInstruction(

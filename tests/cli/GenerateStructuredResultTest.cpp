@@ -551,51 +551,125 @@ TEST_CASE("Generate reports Gateway failures without echoed request data") {
         CHECK(error.GetInt64("http_status") == 401);
         CHECK_FALSE(call.proc.stdout_text.contains("retry after"));
       }
-      if (code == "rate_limited") CHECK(error.GetInt64("http_status") == 429);
+      if (code == "rate_limited") {
+        CHECK(error.GetInt64("http_status") == 429);
+        CHECK(call.proc.stdout_text.contains("retry after 1250 ms"));
+      }
       for (const auto marker : {"DIAGNOSTIC-FIXTURE", "test-gateway-key",
                                 "PROMPT-FIXTURE", "unknown-FIXTURE"}) {
         CHECK_FALSE(call.proc.stdout_text.contains(marker));
         CHECK_FALSE(call.proc.stderr_text.contains(marker));
       }
     };
-    check({.status = 400, .chunks = {json}}, "invalid_argument", "HTTP 400");
-    check({.status = 400, .chunks = {std::string{echo}}}, "invalid_argument",
-          "HTTP 400");
-    check({.status = 413, .chunks = {json}}, "context_length_exceeded",
-          "HTTP 413");
-    check({.status = 413, .chunks = {std::string{echo}}},
+    SUBCASE("HTTP errors") {
+      check({.status = 400, .chunks = {json}}, "invalid_argument", "HTTP 400");
+      check({.status = 400, .chunks = {std::string{echo}}}, "invalid_argument",
+            "HTTP 400");
+      check({.status = 413, .chunks = {json}}, "invalid_argument", "HTTP 413");
+      check(
+          {.status = 413,
+           .chunks =
+               {R"({"error":{"code":"context_length_exceeded","message":"DIAGNOSTIC-FIXTURE"}})"}},
           "context_length_exceeded", "HTTP 413");
-    check(SseScript({"data: {\"type\":\"error\"," + json.substr(1) + "\n\n"}),
-          protocol == LoopProtocol::kChatCompletions ? "upstream_bad_request"
-                                                     : "upstream_server_error",
-          "Gateway stream");
-    if (protocol == LoopProtocol::kResponses) {
-      check(SseScript({"data: {\"type\":\"response.failed\",\"response\":" +
-                       json + "}\n\n"}),
-            "upstream_server_error", "Gateway stream");
+      check({.status = 413, .chunks = {std::string{echo}}}, "invalid_argument",
+            "HTTP 413");
     }
-    check(
-        {.status = 429,
-         .headers = {{"Retry-After", "1.25"}},
-         .chunks =
-             {R"({"error":{"code":"rate_limit_exceeded","message":"DIAGNOSTIC-FIXTURE"}})"}},
-        "rate_limited", "rate_limit_exceeded) retry after 1250 ms");
-    check(
-        {.status = 401,
-         .headers = {{"Retry-After", "1e100"}},
-         .chunks =
-             {R"({"error":{"type":"invalid_api_key","message":"test-gateway-key"}})"}},
-        "auth_error", "invalid_api_key");
-    check(
-        SseScript(
-            {protocol == LoopProtocol::kChatCompletions
-                 ? R"(data: {"choices":[{"finish_reason":"DIAGNOSTIC-FIXTURE"}]})"
-                   "\n\n"
-                 : R"(data: {"type":"response.completed","response":{"status":"DIAGNOSTIC-FIXTURE"}})"
-                   "\n\n"}),
-        "protocol_error",
-        protocol == LoopProtocol::kChatCompletions ? "finish_reason"
-                                                   : "unexpected status");
+    SUBCASE("Stream errors") {
+      check(SseScript({"data: {\"type\":\"error\"," + json.substr(1) + "\n\n"}),
+            protocol == LoopProtocol::kChatCompletions
+                ? "upstream_bad_request"
+                : "upstream_server_error",
+            "Gateway stream");
+      if (protocol == LoopProtocol::kResponses) {
+        check(SseScript({"data: {\"type\":\"response.failed\",\"response\":" +
+                         json + "}\n\n"}),
+              "upstream_server_error", "Gateway stream");
+      }
+    }
+    SUBCASE("Retry delay") {
+      check(
+          {.status = 429,
+           .headers = {{"Retry-After", "1.25"}},
+           .chunks =
+               {R"({"error":{"code":"rate_limit_exceeded","message":"DIAGNOSTIC-FIXTURE"}})"}},
+          "rate_limited", "rate_limit_exceeded");
+      check(
+          {.status = 401,
+           .headers = {{"Retry-After", "1e100"}},
+           .chunks =
+               {R"({"error":{"type":"invalid_api_key","message":"test-gateway-key"}})"}},
+          "auth_error", "invalid_api_key");
+    }
+    SUBCASE("Unknown termination") {
+      check(
+          SseScript(
+              {protocol == LoopProtocol::kChatCompletions
+                   ? R"(data: {"choices":[{"finish_reason":"DIAGNOSTIC-FIXTURE"}]})"
+                     "\n\n"
+                   : R"(data: {"type":"response.completed","response":{"status":"DIAGNOSTIC-FIXTURE"}})"
+                     "\n\n"}),
+          "protocol_error",
+          protocol == LoopProtocol::kChatCompletions ? "finish_reason"
+                                                     : "unexpected status");
+    }
+  }
+}
+
+TEST_CASE("Generate keeps Gateway transport and protocol facts safe") {
+  pike::test::TempDir cwd;
+  for (const auto protocol : kProtocols) {
+    CAPTURE(ProtocolLabel(protocol));
+    LoopbackGatewayFixture gateway{protocol, cwd.Path()};
+    const auto request = BuildRequest("Generate", std::nullopt);
+    SUBCASE("Truncated HTTP error retains header facts") {
+      const auto call = gateway.RunJson(
+          request,
+          {.status = 429,
+           .headers = {{"Content-Length", "1000"}, {"Retry-After", "3"}},
+           .chunks = {R"({"error":{"message":"test-gateway-key"}})"}});
+      CheckRejectedStructured(protocol, call);
+      CHECK(call.proc.stdout_text.contains("HTTP 429"));
+      CHECK(call.proc.stdout_text.contains("retry after 3000 ms"));
+      CHECK_FALSE(call.proc.stdout_text.contains("test-gateway-key"));
+      CHECK_FALSE(call.proc.stderr_text.contains("test-gateway-key"));
+    }
+    SUBCASE("Null error on a normal delta") {
+      auto script = protocol == LoopProtocol::kChatCompletions
+                        ? ChatReplyScript("answer")
+                        : ResponsesReplyScript("answer");
+      auto& data = script.chunks.front();
+      data.insert(data.find('{') + 1, R"("error":null,)");
+      const auto call = gateway.RunJson(request, std::move(script));
+      CHECK(call.proc.exit_code == 0);
+      CHECK(call.proc.stdout_text.contains("answer"));
+    }
+    SUBCASE("Quota rejection does not retry with a different schema") {
+      const auto call = gateway.RunJson(
+          BuildRequest("Generate", kObjectSchema),
+          {.status = 402,
+           .chunks = {
+               R"({"error":{"code":"insufficient_quota","message":"test-gateway-key"}})"}});
+      CheckRejectedStructured(protocol, call);
+      CHECK(call.proc.stdout_text.contains("insufficient_quota"));
+      CHECK_FALSE(call.proc.stdout_text.contains("test-gateway-key"));
+    }
+  }
+}
+
+TEST_CASE("Generate omits malformed Gateway tool names and arguments") {
+  pike::test::TempDir cwd;
+  LoopbackGatewayFixture gateway{LoopProtocol::kChatCompletions, cwd.Path()};
+  const auto call = gateway.RunArgs(
+      {"generate", "--offline", "--prompt", "hello"}, "",
+      SseScript(
+          {R"(data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"NAME-FIXTURE","arguments":"ARGUMENT-FIXTURE"}}]},"finish_reason":"tool_calls"}]})"
+           "\n\n"}));
+  CheckSinglePostBoundary(call);
+  CHECK(call.proc.exit_code == 1);
+  CHECK(call.proc.stderr_text.contains("arguments"));
+  for (const auto* marker : {"NAME-FIXTURE", "ARGUMENT-FIXTURE"}) {
+    CHECK_FALSE(call.proc.stderr_text.contains(marker));
+    CHECK_FALSE(call.proc.stdout_text.contains(marker));
   }
 }
 
@@ -604,21 +678,35 @@ TEST_CASE("Discovery reports Gateway status without the error body") {
   for (const auto protocol : kProtocols) {
     CAPTURE(ProtocolLabel(protocol));
     LoopbackGatewayFixture gateway{protocol, cwd.Path()};
-    const auto call = gateway.RunArgs(
-        {"--list-models", "--refresh"}, "",
-        {.status = 429,
-         .headers = {{"Retry-After-Ms", "750"}},
-         .chunks = {
-             R"({"error":{"code":"rate_limit_exceeded","message":"test-gateway-key"}})"}});
-    CHECK(call.requests == 1U);
-    CHECK(call.posts == 0U);
-    CHECK(call.proc.exit_code == 0);
-    CHECK(call.proc.stdout_text.contains("gen-1"));
-    CHECK_FALSE(call.proc.stdout_text.contains("test-gateway-key"));
-    CHECK_FALSE(call.proc.stderr_text.contains("test-gateway-key"));
-    CHECK(call.proc.stderr_text.contains("Gateway discovery HTTP 429"));
-    CHECK(call.proc.stderr_text.contains("rate_limit_exceeded"));
-    CHECK(call.proc.stderr_text.contains("retry after 750 ms"));
+    SUBCASE("Error envelope with successful HTTP status") {
+      const auto call = gateway.RunArgs(
+          {"--list-models", "--refresh"}, "",
+          {.chunks = {
+               R"({"data":[{"id":"unexpected-model"}],"error":{"code":"invalid_api_key","message":"test-gateway-key"}})"}});
+      CHECK(call.requests == 1U);
+      CHECK(call.proc.stderr_text.contains("HTTP 200"));
+      CHECK(call.proc.stderr_text.contains("invalid_api_key"));
+      CHECK_FALSE(call.proc.stdout_text.contains("unexpected-model"));
+      CHECK_FALSE(call.proc.stderr_text.contains("test-gateway-key"));
+    }
+    SUBCASE("HTTP failure") {
+      const auto call = gateway.RunArgs(
+          {"--list-models", "--refresh"}, "",
+          {.status = 429,
+           .headers = {{"Retry-After-Ms", "750"}},
+           .chunks = {
+               R"({"error":{"code":"rate_limit_exceeded","message":"test-gateway-key"}})"}});
+      CHECK(call.requests == 1U);
+      CHECK(call.posts == 0U);
+      CHECK(call.proc.exit_code == 0);
+      CHECK(call.proc.stdout_text.contains("gen-1"));
+      CHECK_FALSE(call.proc.stdout_text.contains("test-gateway-key"));
+      CHECK_FALSE(call.proc.stderr_text.contains("test-gateway-key"));
+      CHECK(call.proc.stderr_text.contains("Gateway Model Discovery"));
+      CHECK(call.proc.stderr_text.contains("HTTP 429"));
+      CHECK(call.proc.stderr_text.contains("rate_limit_exceeded"));
+      CHECK(call.proc.stderr_text.contains("retry after 750 ms"));
+    }
   }
 }
 

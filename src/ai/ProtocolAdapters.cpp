@@ -376,6 +376,9 @@ class StreamingProtocolAdapter final : public detail::InternalProviderAdapter {
         std::move(on_event), config_.pricing, config_.max_sse_buffer_bytes);
     return streams_.StartSseStream(
         std::move(req),
+        Traits::kProtocol == ProviderProtocol::kAnthropicMessages
+            ? GatewayStage::kAnthropicInference
+            : GatewayStage::kInference,
         [dec](const pike::SseParser::Event& ev) {
           return dec->FeedSseEvent(ev);
         },
@@ -526,7 +529,8 @@ class OpenAiChatDecoder {
                                  : doc.error().message));
     }
     const auto root = doc->Root();
-    if (root.Find("error") || event.name == "error" ||
+    const auto error = root.Find("error");
+    if ((error && !error.IsNull()) || event.name == "error" ||
         root.GetString("type") == "error") {
       const auto err = FindObj(root, "error");
       return std::unexpected(
@@ -820,9 +824,9 @@ class OpenAiChatDecoder {
     for (auto& [_, p] : pending_tools_) {
       if (p.arguments.empty()) p.arguments = "{}";
       if (!pike::json::ParseDoc(p.arguments)) {
-        return pike::Fail(pike::ErrorCode::kParseError,
-                          "Tool call '" + p.name +
-                              "' arguments are not valid JSON: " + p.arguments)
+        return pike::Fail(
+                   pike::ErrorCode::kParseError,
+                   "OpenAI stream tool call arguments are not valid JSON")
             .WithPartialOutputEmitted(true);
       }
     }
@@ -1656,7 +1660,8 @@ class OpenAiResponsesDecoder final : public StreamDecoderBase {
     PIKE_ASSIGN_OR_RETURN(auto doc, ParseSseJson(sse.data, "OpenAI Responses"));
     const auto obj = doc.Root();
     const std::string type = FindStr(obj, "type").value_or(sse.name);
-    if (type == "error" || sse.name == "error" || obj.Find("error")) {
+    const auto error = obj.Find("error");
+    if (type == "error" || sse.name == "error" || (error && !error.IsNull())) {
       const auto e = FindObj(obj, "error");
       return FailInner(e ? e : obj);
     }
