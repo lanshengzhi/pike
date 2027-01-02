@@ -22,6 +22,7 @@ When stdout or stderr is a terminal, Pike removes control sequences from outside
 
 Run `pike` for the default UI or `pike --tui-mode regular` for the inline UI. Enter submits a prompt. Use `/help` for commands, `/hotkeys` for active bindings, `/settings` for preferences and `/quit` to exit.
 
+- In either terminal mode, wait for the whole question to appear and leave the keyboard quiet for 500 ms before answering. Each early key restarts the wait. Text stays in the draft and Enter adds a line. A paste cannot confirm a choice. Ctrl+C interrupts a run immediately, and you can close Pike while it waits. Every new question starts its own wait.
 - While a run is active, Enter queues a Steering Message for delivery after the current response and tool batch. Alt+Enter queues a Follow-Up Message for when no tool work or steering remains. See [interrupting and recovering](sessions.md#recover-after-an-interruption).
 - Type `@` to complete a file path or `$` to select a Skill. Use `/<name>` to run a Prompt Template. Session commands include `/compact`, `/reload` and `/trust`.
 - While idle, `!pwd` runs a shell command and includes its result in model context. `!!pwd` excludes it from model context. Both leave a session record.
