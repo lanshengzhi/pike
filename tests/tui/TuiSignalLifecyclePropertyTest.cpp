@@ -3,6 +3,7 @@
 #include "TestUtils.hpp"
 #include "pike/tui/internal/TuiSession.hpp"
 
+#include <chrono>
 #include <csignal>
 #include <cstdint>
 #include <functional>
@@ -10,6 +11,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -35,7 +37,6 @@ class SignalLifecyclePort final : public pike::tui::TerminalPort {
 
   pike::Result<std::string> EditExternally(std::string_view,
                                            std::string_view initial) override {
-    ++edit_calls_;
     last_initial_ = std::string{initial};
     alt_screen_during_edit_ = screen_.AltScreen();
     const auto hook = on_edit_;
@@ -46,37 +47,54 @@ class SignalLifecyclePort final : public pike::tui::TerminalPort {
     return edit_text_;
   }
 
+  void EditExternallyAsync(
+      std::string_view cmd, std::string_view initial_text,
+      std::function<void(pike::Result<std::string>)> on_done) override {
+    if (!defer_async_) {
+      pike::tui::TerminalPort::EditExternallyAsync(cmd, initial_text,
+                                                   std::move(on_done));
+      return;
+    }
+    last_initial_ = std::string{initial_text};
+    alt_screen_during_edit_ = screen_.AltScreen();
+    pending_done_ = std::move(on_done);
+  }
+
+  bool CompletePending(pike::Result<std::string> result) {
+    auto cb = std::exchange(pending_done_, {});
+    if (!cb) return false;
+    cb(std::move(result));
+    return true;
+  }
+
+  [[nodiscard]] bool has_pending_editor() const noexcept {
+    return static_cast<bool>(pending_done_);
+  }
+
   void SetKeepAwake(bool) override {}
   void Notify(std::string_view) override {}
   void SuspendProcess() override {}
-  void RequestExit(int code) override { port_exit_code_ = code; }
+  void RequestExit(int) override {}
 
   VirtualTerminal& screen() { return screen_; }
-  [[nodiscard]] int edit_calls() const noexcept { return edit_calls_; }
   [[nodiscard]] const std::string& last_initial() const noexcept {
     return last_initial_;
   }
   [[nodiscard]] std::optional<bool> alt_screen_during_edit() const noexcept {
     return alt_screen_during_edit_;
   }
-  [[nodiscard]] int port_exit_code() const noexcept { return port_exit_code_; }
 
   std::function<void()> on_edit_{};
   bool fail_edit_{false};
+  bool defer_async_{false};
   std::string edit_text_{"edited-body"};
 
  private:
   VirtualTerminal screen_;
-  int edit_calls_{0};
   std::string last_initial_{};
   std::optional<bool> alt_screen_during_edit_{};
-  int port_exit_code_{0};
+  std::function<void(pike::Result<std::string>)> pending_done_{};
 };
-
-// Routes a process termination signal into the TUI session.
-void DeliverSignal(pike::tui::TuiSession& session, int signo) {
-  session.HandleTerminateSignal(signo);
-}
 
 struct LifecycleRig {
   TempDir workspace{}, config_dir{}, data_dir{}, state_dir{}, sse_dir{}, home{};
@@ -263,17 +281,17 @@ std::optional<std::string> CheckLifeSequence(bool fullscreen,
 
     switch (op.kind) {
       case LifeOpKind::kSigInt:
-        DeliverSignal(sess, SIGINT);
+        sess.HandleTerminateSignal(SIGINT);
         model.Signal(SIGINT);
         signal_raw_offset = rig.port.screen().RawOutput().size();
         break;
       case LifeOpKind::kSigTerm:
-        DeliverSignal(sess, SIGTERM);
+        sess.HandleTerminateSignal(SIGTERM);
         model.Signal(SIGTERM);
         signal_raw_offset = rig.port.screen().RawOutput().size();
         break;
       case LifeOpKind::kSigHup:
-        DeliverSignal(sess, SIGHUP);
+        sess.HandleTerminateSignal(SIGHUP);
         model.Signal(SIGHUP);
         signal_raw_offset = rig.port.screen().RawOutput().size();
         break;
@@ -318,7 +336,7 @@ std::optional<std::string> CheckLifeSequence(bool fullscreen,
         if (op.kind == LifeOpKind::kEditorSignal) {
           rig.port.edit_text_ = "partial-editor-body";
           rig.port.on_edit_ = [&] {
-            DeliverSignal(sess, SIGINT);
+            sess.HandleTerminateSignal(SIGINT);
             signal_raw_offset = rig.port.screen().RawOutput().size();
           };
           model.Signal(SIGINT);
@@ -335,10 +353,6 @@ std::optional<std::string> CheckLifeSequence(bool fullscreen,
         }
         if (op.kind == LifeOpKind::kEditorOk) {
           model.draft = "edited-body";
-        } else if (op.kind == LifeOpKind::kEditorSignal) {
-          // Model already marked signal exit; draft in session must not take
-          // partial editor output.
-          model.last_ctrl_c = false;
         }
         break;
       }
@@ -353,18 +367,18 @@ std::optional<std::string> CheckLifeSequence(bool fullscreen,
         const bool expect_replay = (model.kind == ExitKind::kOperator ||
                                     model.kind == ExitKind::kRunning) &&
                                    fullscreen && transcript_pref;
-        if (replayed != expect_replay) {
-          return "Stop replayed transcript on non-operator/non-transcript "
-                 "exit or suppressed normal replay";
+        if (replayed && !expect_replay) {
+          return "Stop replayed transcript on signal, EOF or non-transcript "
+                 "exit";
+        }
+        if (!replayed && expect_replay) {
+          return "Stop suppressed transcript on normal operator exit";
         }
         if (rig.port.screen().AltScreen()) {
           return "Stop left terminal on alternate screen";
         }
         if (!rig.port.screen().CursorVisible()) {
           return "Stop left cursor hidden";
-        }
-        if (out.find("partial-editor-body") != std::string_view::npos) {
-          return "Stop emitted partial editor draft";
         }
         break;
       }
@@ -395,12 +409,14 @@ std::optional<std::string> CheckLifeSequence(bool fullscreen,
       if (rig.port.screen().AltScreen() != fullscreen) {
         return "live session alt-screen state wrong after op";
       }
-    } else {
+    } else if (model.kind == ExitKind::kSignal) {
       const std::string_view tail{
           rig.port.screen().RawOutput().data() + signal_raw_offset,
           rig.port.screen().RawOutput().size() - signal_raw_offset};
-      if (tail.find("partial-editor-body") != std::string_view::npos) {
-        return "partial editor text applied after signal exit";
+      // Non-tautological: renderer resume would emit alt-screen / kitty push.
+      if (tail.find("\x1b[?1049h") != std::string_view::npos ||
+          tail.find("\x1b[>5u") != std::string_view::npos) {
+        return "renderer resumed terminal UI modes after exit request";
       }
     }
   }
@@ -419,10 +435,6 @@ property::Property<LifeOp> LifeProperty(bool fullscreen, bool transcript_pref) {
             return CheckLifeSequence(fullscreen, transcript_pref, ops);
           },
       .print = [](const LifeOp& op) { return std::string{OpName(op.kind)}; },
-      .simplify =
-          [](const LifeOp&) {
-            return std::vector<LifeOp>{{LifeOpKind::kStop}};
-          },
   };
 }
 
@@ -468,16 +480,85 @@ TEST_CASE("TuiSession editor failure or interruption keeps original draft") {
     CHECK(rig.port.screen().Contains("keep-me"));
   }
 
-  SUBCASE("signal during editor cancels edit without applying partial text") {
-    rig.port.on_edit_ = [&] { DeliverSignal(sess, SIGINT); };
+  SUBCASE("signal during editor exits 130 without resuming renderer") {
+    std::size_t raw_at_signal = 0;
+    rig.port.on_edit_ = [&] {
+      sess.HandleTerminateSignal(SIGINT);
+      raw_at_signal = rig.port.screen().RawOutput().size();
+    };
     rig.port.edit_text_ = "partial-override";
     sess.SendInputBytes("\x07");
     CHECK(sess.ExitRequested());
     CHECK(sess.ExitCode() == 130);
+    const std::string_view after_signal{
+        rig.port.screen().RawOutput().data() + raw_at_signal,
+        rig.port.screen().RawOutput().size() - raw_at_signal};
+    CHECK(after_signal.find("\x1b[?1049h") == std::string_view::npos);
+    CHECK(after_signal.find("\x1b[>5u") == std::string_view::npos);
     rig.port.screen().ClearRawOutput();
     sess.Stop();
-    CHECK(rig.port.screen().RawOutput().find("partial-override") ==
+    CHECK(rig.port.screen().RawOutput().find("BODY_MARKER_306") ==
           std::string::npos);
+    CHECK_FALSE(rig.port.screen().AltScreen());
+    CHECK(rig.port.screen().CursorVisible());
+  }
+}
+
+TEST_CASE(
+    "TuiSession async editor handoff: input during editor, signal and late "
+    "callback") {
+  SUBCASE("input and resize during open editor are ignored until async done") {
+    LifecycleRig rig{true, true};
+    REQUIRE(rig.SeedConversation());
+    pike::tui::TuiSession& sess = *rig.session;
+    sess.SendInputBytes("base-draft");
+    REQUIRE(rig.port.screen().Contains("base-draft"));
+    rig.port.defer_async_ = true;
+
+    sess.SendInputBytes("\x07");
+    REQUIRE(rig.port.has_pending_editor());
+    CHECK(rig.port.last_initial() == "base-draft");
+    CHECK_FALSE(rig.port.screen().AltScreen());
+
+    rig.port.screen().ClearRawOutput();
+    sess.SendInputBytes("typed-in-editor");
+    sess.Resize(105, 32);
+    // Let any scheduled resize/spinner timer fire while editor stays open.
+    (void)PumpUntil(
+        rig.channel->Loop(), [] { return false; },
+        std::chrono::milliseconds{40});
+    const std::string_view during{rig.port.screen().RawOutput().data(),
+                                  rig.port.screen().RawOutput().size()};
+    CHECK(during.find("\x1b[?1049h") == std::string_view::npos);
+    CHECK(during.find("\x1b[>5u") == std::string_view::npos);
+
+    REQUIRE(rig.port.CompletePending(std::string{"async-edited-result"}));
+    CHECK_FALSE(rig.port.has_pending_editor());
+    CHECK(rig.port.screen().AltScreen());
+    CHECK(rig.port.screen().Contains("async-edited-result"));
+    CHECK_FALSE(rig.port.screen().Contains("base-draft"));
+    CHECK_FALSE(rig.port.screen().Contains("typed-in-editor"));
+  }
+
+  SUBCASE("late async editor callback after signal exit does nothing") {
+    LifecycleRig rig{true, true};
+    REQUIRE(rig.SeedConversation());
+    pike::tui::TuiSession& sess = *rig.session;
+    rig.port.defer_async_ = true;
+
+    sess.SendInputBytes("\x07");
+    REQUIRE(rig.port.has_pending_editor());
+    sess.HandleTerminateSignal(SIGTERM);
+    CHECK(sess.ExitRequested());
+    CHECK(sess.ExitCode() == 143);
+
+    rig.port.screen().ClearRawOutput();
+    // Even a late success result arriving after exit must emit zero bytes
+    // (no renderer resume, no frame paint, no status line).
+    CHECK(rig.port.CompletePending(std::string{"late-editor-partial"}));
+    CHECK(rig.port.screen().RawOutput().empty());
+
+    sess.Stop();
     CHECK(rig.port.screen().RawOutput().find("BODY_MARKER_306") ==
           std::string::npos);
     CHECK_FALSE(rig.port.screen().AltScreen());

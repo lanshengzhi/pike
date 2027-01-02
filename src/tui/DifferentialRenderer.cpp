@@ -1217,11 +1217,12 @@ void DifferentialRenderer::RenderRegular(const FrameInput& frame) {
 }
 
 void DifferentialRenderer::Finish(std::string_view resume_hint_session_id,
-                                  bool allow_transcript) {
+                                  ExitTranscriptReplay transcript_replay) {
   std::string out;
   AppendTeardownPrelude(out);
   if (mode_ == TuiMode::kFullscreen) {
-    if (allow_transcript && exit_output_ == FullscreenExitOutput::kTranscript) {
+    if (transcript_replay == ExitTranscriptReplay::kAllow &&
+        exit_output_ == FullscreenExitOutput::kTranscript) {
       for (const auto& l : viewport_.transcript_lines()) {
         out += l;
         out += "\x1b[0m\r\n";

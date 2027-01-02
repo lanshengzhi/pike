@@ -31,9 +31,13 @@ using namespace pike::test;
 // inherited background-shell SIG_IGN cannot mask a regression.
 class SignalPtyChild {
  public:
+  // When shell_controller is true, a controller process holds the session
+  // and controlling terminal (like an interactive shell) and runs Pike in a
+  // separate foreground process group. That way session-leader exit does not
+  // hang up the tty and mask surviving editor grandchildren.
   SignalPtyChild(const std::vector<std::string>& args,
                  const std::vector<std::string>& env, const std::string& cwd,
-                 int cols = 100, int rows = 30)
+                 int cols = 100, int rows = 30, bool shell_controller = false)
       : vt_(cols, rows) {
     termios tio{};
     ::cfmakeraw(&tio);
@@ -51,6 +55,12 @@ class SignalPtyChild {
     int master_fd = -1, slave_fd = -1;
     REQUIRE(::openpty(&master_fd, &slave_fd, nullptr, &tio, &ws) == 0);
     master_.Reset(master_fd);
+    // Sample baseline termios before any child can enable raw mode.
+    REQUIRE(::tcgetattr(master_.Get(), &orig_termios_) == 0);
+    const int master_flags = ::fcntl(master_.Get(), F_GETFL, 0);
+    if (master_flags >= 0) {
+      (void)::fcntl(master_.Get(), F_SETFL, master_flags | O_NONBLOCK);
+    }
 
     std::vector<std::string> storage{PikeBin()};
     storage.insert(storage.end(), args.begin(), args.end());
@@ -63,36 +73,70 @@ class SignalPtyChild {
     for (const auto& e : env) envp.push_back(const_cast<char*>(e.c_str()));
     envp.push_back(nullptr);
 
-    pid_ = ::fork();
-    REQUIRE(pid_ >= 0);
-    if (pid_ == 0) {
-      (void)::close(master_fd);
-      (void)::setsid();
-      (void)::ioctl(slave_fd, TIOCSCTTY, 0);
-      (void)::dup2(slave_fd, STDIN_FILENO);
-      (void)::dup2(slave_fd, STDOUT_FILENO);
-      (void)::dup2(slave_fd, STDERR_FILENO);
-      if (slave_fd > STDERR_FILENO) (void)::close(slave_fd);
-      (void)::tcsetpgrp(STDIN_FILENO, ::getpgrp());
-      sigset_t empty{};
-      sigemptyset(&empty);
-      (void)::sigprocmask(SIG_SETMASK, &empty, nullptr);
-      struct sigaction dfl{};
-      dfl.sa_handler = SIG_DFL;
-      sigemptyset(&dfl.sa_mask);
-      for (const int s : {SIGINT, SIGQUIT, SIGTERM, SIGHUP, SIGTSTP, SIGTTIN,
-                          SIGTTOU, SIGPIPE, SIGCONT}) {
-        (void)::sigaction(s, &dfl, nullptr);
+    if (!shell_controller) {
+      pid_ = ::fork();
+      REQUIRE(pid_ >= 0);
+      if (pid_ == 0) {
+        (void)::close(master_fd);
+        (void)::setsid();
+        (void)::ioctl(slave_fd, TIOCSCTTY, 0);
+        ExecPikeJob(slave_fd, cwd, argv, envp, true);
       }
-      (void)::prctl(PR_SET_PDEATHSIG, SIGKILL);
-      if (!cwd.empty() && ::chdir(cwd.c_str()) != 0) _exit(127);
-      ::execve(PikeBin(), argv.data(), envp.data());
-      _exit(127);
+    } else {
+      int pipe_fds[2]{-1, -1};
+      REQUIRE(::pipe(pipe_fds) == 0);
+      ctrl_pid_ = ::fork();
+      REQUIRE(ctrl_pid_ >= 0);
+      if (ctrl_pid_ == 0) {
+        (void)::close(master_fd);
+        (void)::close(pipe_fds[0]);
+        (void)::setsid();
+        (void)::ioctl(slave_fd, TIOCSCTTY, 0);
+        struct sigaction ign{};
+        ign.sa_handler = SIG_IGN;
+        sigemptyset(&ign.sa_mask);
+        (void)::sigaction(SIGTTOU, &ign, nullptr);
+        (void)::prctl(PR_SET_PDEATHSIG, SIGKILL);
+        const pid_t job = ::fork();
+        if (job == 0) {
+          (void)::close(pipe_fds[1]);
+          (void)::setpgid(0, 0);
+          ExecPikeJob(slave_fd, cwd, argv, envp, false);
+        }
+        (void)::setpgid(job, job);
+        (void)::tcsetpgrp(slave_fd, job);
+        int out_pid = static_cast<int>(job);
+        if (::write(pipe_fds[1], &out_pid, sizeof(out_pid)) !=
+            static_cast<ssize_t>(sizeof(out_pid))) {
+          _exit(126);
+        }
+        int st = 0;
+        while (::waitpid(job, &st, 0) < 0 && errno == EINTR) {
+        }
+        if (::write(pipe_fds[1], &st, sizeof(st)) !=
+            static_cast<ssize_t>(sizeof(st))) {
+          _exit(126);
+        }
+        for (;;) (void)::pause();
+      }
+      (void)::close(pipe_fds[1]);
+      status_read_.Reset(pipe_fds[0]);
+      const int sflags = ::fcntl(status_read_.Get(), F_GETFL, 0);
+      if (sflags >= 0) {
+        (void)::fcntl(status_read_.Get(), F_SETFL, sflags | O_NONBLOCK);
+      }
+      int job_pid = -1;
+      const auto deadline =
+          std::chrono::steady_clock::now() + std::chrono::seconds{5};
+      while (std::chrono::steady_clock::now() < deadline) {
+        const ssize_t n = ::read(status_read_.Get(), &job_pid, sizeof(job_pid));
+        if (n == static_cast<ssize_t>(sizeof(job_pid))) break;
+        Pump(10);
+      }
+      REQUIRE(job_pid > 1);
+      pid_ = static_cast<pid_t>(job_pid);
     }
     (void)::close(slave_fd);
-    const int flags = ::fcntl(master_.Get(), F_GETFL, 0);
-    if (flags >= 0) (void)::fcntl(master_.Get(), F_SETFL, flags | O_NONBLOCK);
-    REQUIRE(::tcgetattr(master_.Get(), &orig_termios_) == 0);
   }
 
   ~SignalPtyChild() { Cleanup(); }
@@ -117,6 +161,10 @@ class SignalPtyChild {
   void CloseMaster() { master_.Reset(); }
   [[nodiscard]] pid_t pid() const noexcept { return pid_; }
 
+  bool InjectTtySignal(int sig) const {
+    return ::ioctl(master_.Get(), TIOCSIG, sig) == 0;
+  }
+
   void Pump(int timeout_ms) {
     if (master_eof_ || master_.Get() < 0) return;
     pollfd pfd{master_.Get(), POLLIN, 0};
@@ -139,6 +187,17 @@ class SignalPtyChild {
 
   void ReapIfExited() {
     if (reaped_ || pid_ <= 0) return;
+    if (ctrl_pid_ > 0) {
+      int status = 0;
+      const ssize_t n = ::read(status_read_.Get(), &status, sizeof(status));
+      if (n == static_cast<ssize_t>(sizeof(status))) {
+        reaped_ = true;
+        status_ = status;
+        Pump(0);
+        Pump(0);
+      }
+      return;
+    }
     int status = 0;
     const pid_t r = ::waitpid(pid_, &status, WNOHANG);
     if (r == pid_) {
@@ -248,31 +307,72 @@ class SignalPtyChild {
   const VirtualTerminal& vt() const { return vt_; }
 
  private:
+  [[noreturn]] static void ExecPikeJob(int slave_fd, const std::string& cwd,
+                                       const std::vector<char*>& argv,
+                                       const std::vector<char*>& envp,
+                                       bool set_fg) {
+    (void)::dup2(slave_fd, STDIN_FILENO);
+    (void)::dup2(slave_fd, STDOUT_FILENO);
+    (void)::dup2(slave_fd, STDERR_FILENO);
+    if (slave_fd > STDERR_FILENO) (void)::close(slave_fd);
+    if (set_fg) (void)::tcsetpgrp(STDIN_FILENO, ::getpgrp());
+    sigset_t empty{};
+    sigemptyset(&empty);
+    (void)::sigprocmask(SIG_SETMASK, &empty, nullptr);
+    struct sigaction dfl{};
+    dfl.sa_handler = SIG_DFL;
+    sigemptyset(&dfl.sa_mask);
+    for (const int s : {SIGINT, SIGQUIT, SIGTERM, SIGHUP, SIGTSTP, SIGTTIN,
+                        SIGTTOU, SIGPIPE, SIGCONT}) {
+      (void)::sigaction(s, &dfl, nullptr);
+    }
+    (void)::prctl(PR_SET_PDEATHSIG, SIGKILL);
+    if (!cwd.empty() && ::chdir(cwd.c_str()) != 0) _exit(127);
+    ::execve(PikeBin(), const_cast<char* const*>(argv.data()),
+             const_cast<char* const*>(envp.data()));
+    _exit(127);
+  }
+
+ public:
   static std::string TermiosFieldDiff(const termios& a, const termios& b) {
     std::string diff;
-    auto add = [&](std::string_view field) {
-      if (!diff.empty()) diff += ", ";
-      diff.append(field);
+    auto hex = [](unsigned long v) {
+      char buf[24];
+      const auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v, 16);
+      return std::string{buf, ptr};
     };
-    if (a.c_iflag != b.c_iflag) add("c_iflag");
-    if (a.c_oflag != b.c_oflag) add("c_oflag");
-    if (a.c_cflag != b.c_cflag) add("c_cflag");
-    if (a.c_lflag != b.c_lflag) add("c_lflag");
+    auto add_pair = [&](std::string_view field, unsigned long va,
+                        unsigned long vb) {
+      if (!diff.empty()) diff += ", ";
+      diff.append(field).append("=0x").append(hex(va)).append("!=0x").append(
+          hex(vb));
+    };
+    if (a.c_iflag != b.c_iflag) add_pair("c_iflag", a.c_iflag, b.c_iflag);
+    if (a.c_oflag != b.c_oflag) add_pair("c_oflag", a.c_oflag, b.c_oflag);
+    if (a.c_cflag != b.c_cflag) add_pair("c_cflag", a.c_cflag, b.c_cflag);
+    if (a.c_lflag != b.c_lflag) add_pair("c_lflag", a.c_lflag, b.c_lflag);
     for (std::size_t i = 0; i < NCCS; ++i) {
       if (a.c_cc[i] != b.c_cc[i]) {
-        add("c_cc[" + std::to_string(i) + "]");
+        if (!diff.empty()) diff += ", ";
+        diff.append("c_cc[").append(std::to_string(i)).append("]");
       }
     }
     return diff;
   }
 
- public:
-  static std::string CheckTermios(const termios& a, const termios& b) {
-    return TermiosFieldDiff(a, b);
-  }
-
  private:
   void Cleanup() {
+    if (ctrl_pid_ > 0) {
+      if (pid_ > 0) (void)::kill(-pid_, SIGKILL);
+      (void)::kill(ctrl_pid_, SIGKILL);
+      int st = 0;
+      while (::waitpid(ctrl_pid_, &st, 0) < 0 && errno == EINTR) {
+      }
+      ctrl_pid_ = -1;
+      status_read_.Reset();
+      master_.Reset();
+      return;
+    }
     if (pid_ > 0 && !reaped_) {
       (void)::kill(pid_, SIGKILL);
       (void)::kill(-pid_, SIGKILL);
@@ -289,7 +389,9 @@ class SignalPtyChild {
   }
 
   pike::UniqueFd master_{};
+  pike::UniqueFd status_read_{};
   pid_t pid_{-1};
+  pid_t ctrl_pid_{-1};
   bool reaped_{false};
   bool master_eof_{false};
   int status_{0};
@@ -321,7 +423,7 @@ void CheckSignalRestored(const SignalPtyChild& child, int sig,
   CHECK(child.exit_code() == 128 + sig);
   CHECK(child.term_signal() == 0);
   const std::string diff =
-      SignalPtyChild::CheckTermios(child.orig_termios(), after_exit);
+      SignalPtyChild::TermiosFieldDiff(child.orig_termios(), after_exit);
   CHECK_MESSAGE(diff.empty(), "termios fields still changed: ", diff);
   CHECK(child.vt().CursorVisible());
   CHECK_FALSE(child.vt().AltScreen());
@@ -338,6 +440,26 @@ void CheckNoConversationReplay(std::string_view tail) {
   CHECK(tail.find("REPLY_MARKER_306") == std::string_view::npos);
 }
 
+struct SignalExitObservation {
+  bool exited{false};
+  termios after_termios{};
+  std::string tail{};
+};
+
+SignalExitObservation SendSignalAndObserve(SignalPtyChild& child, int sig,
+                                           int timeout_ms = 2000) {
+  child.WaitOutputQuiet();
+  const std::size_t tail_off = child.output().size();
+  REQUIRE(child.Signal(sig));
+  SignalExitObservation obs;
+  obs.exited = child.WaitExit(timeout_ms);
+  obs.after_termios = child.CurrentTermios();
+  child.SyncVt();
+  obs.tail.assign(child.output().data() + tail_off,
+                  child.output().size() - tail_off);
+  return obs;
+}
+
 void SubmitConversationMarker(SignalPtyChild& child) {
   REQUIRE(child.Write("SIGNAL306_CONV_MARKER\r"));
   REQUIRE(child.WaitFor("REPLY_MARKER_306", 5000));
@@ -345,7 +467,141 @@ void SubmitConversationMarker(SignalPtyChild& child) {
                         3000));
 }
 
+// True only while /proc shows a live (non-zombie) process with this pid.
+bool ProcessRunning(pid_t pid) {
+  if (pid <= 1) return false;
+  const std::string stat =
+      ReadFileOrEmpty("/proc/" + std::to_string(pid) + "/stat");
+  const auto close = stat.rfind(')');
+  if (close == std::string::npos || close + 2 >= stat.size()) return false;
+  const char state = stat[close + 2];
+  return state != 'Z' && state != 'X';
+}
+
+std::vector<pid_t> EditorGrandchildPids(std::string_view path) {
+  std::vector<pid_t> out;
+  const std::string content = ReadFile(std::string{path});
+  std::size_t start = 0;
+  while (start < content.size()) {
+    const auto nl = content.find('\n', start);
+    const std::size_t len =
+        (nl == std::string::npos ? content.size() : nl) - start;
+    if (len > 0) {
+      pid_t pid = 0;
+      const std::string_view tok{content.data() + start, len};
+      if (std::from_chars(tok.data(), tok.data() + tok.size(), pid).ec ==
+          std::errc{}) {
+        if (pid > 1) out.push_back(pid);
+      }
+    }
+    if (nl == std::string::npos) break;
+    start = nl + 1;
+  }
+  return out;
+}
+
 }  // namespace
+
+TEST_CASE("TUI signal in wrapper editor: editor descendants do not survive") {
+  for (const char* mode : {"fullscreen", "regular"}) {
+    for (const int sig : {SIGINT, SIGTERM, SIGHUP}) {
+      CAPTURE(sig);
+      INFO("mode: ", std::string{mode});
+      TempDir cfg;
+      const std::string sse = cfg.Path() + "/turn-0.sse";
+      WriteFile(sse, sse::ChatTurn("REPLY_MARKER_306"));
+      const std::string rdy = cfg.Path() + "/editor-ready";
+      const std::string child_file = cfg.Path() + "/grandchild-pid";
+      const std::string ed = cfg.Path() + "/wrapper-editor.sh";
+      // A wrapper that does NOT exec its real editor: a long-lived child
+      // stands in for vim/nvim still running after the wrapper dies.
+      WriteFile(ed,
+                "#!/bin/sh\n"
+                "sleep 600 &\n"
+                "child=$!\n"
+                "printf '%s\\n' \"$child\" > '" +
+                    child_file +
+                    "'\n"
+                    "printf 'WRAPPER_PARTIAL_EDIT' > \"$1\"\n"
+                    ": > '" +
+                    rdy +
+                    "'\n"
+                    "wait \"$child\"\n");
+      REQUIRE(::chmod(ed.c_str(), 0700) == 0);
+      const std::vector<std::string> args{"--tui-mode", mode, "--no-session",
+                                          "--no-mcp"};
+      SignalPtyChild child{
+          args,
+          SignalTuiEnv(cfg, cfg.Path(),
+                       {"EDITOR=" + ed, "PIKE_MOCK_SSE=" + sse}),
+          cfg.Path(),
+          100,
+          30,
+          true};
+      REQUIRE(child.Ready(std::string_view{mode} == "fullscreen"));
+      REQUIRE(child.Write("\x07"));
+      std::error_code ec;
+      REQUIRE(child.WaitUntil(
+          [&] {
+            return std::filesystem::exists(rdy, ec) &&
+                   std::filesystem::exists(child_file, ec);
+          },
+          5000));
+      REQUIRE(child.WaitUntil(
+          [&] { return !EditorGrandchildPids(child_file).empty(); }, 2000));
+      const pid_t grandchild = EditorGrandchildPids(child_file).front();
+      REQUIRE(grandchild > 1);
+      REQUIRE(
+          child.WaitUntil([&] { return ProcessRunning(grandchild); }, 2000));
+
+      child.WaitOutputQuiet();
+      const std::size_t tail_off = child.output().size();
+      REQUIRE(child.Signal(sig));
+      const bool exited = child.WaitExit(2000);
+      CHECK(exited);
+      // Give an unfixed orphan a brief settle window before checking death.
+      const bool grandchild_gone =
+          child.WaitUntil([&] { return !ProcessRunning(grandchild); }, 1200);
+      const termios after_exit = child.CurrentTermios();
+      child.SyncVt();
+      CHECK_MESSAGE(grandchild_gone,
+                    "editor grandchild still running after Pike signal exit: ",
+                    grandchild);
+      if (!grandchild_gone) {
+        (void)::kill(grandchild, SIGKILL);
+      }
+      if (exited) {
+        CheckSignalRestored(child, sig, after_exit,
+                            std::string_view{child.output().data() + tail_off,
+                                             child.output().size() - tail_off});
+      }
+    }
+  }
+}
+
+TEST_CASE("TUI tty signal injection: TIOCSIG SIGINT outside editor exits 130") {
+  for (const char* mode : {"fullscreen", "regular"}) {
+    CAPTURE(std::string{mode});
+    TempDir cfg;
+    const std::vector<std::string> args{"--tui-mode", mode, "--no-session",
+                                        "--no-mcp"};
+    SignalPtyChild child{
+        args, SignalTuiEnv(cfg, cfg.Path()), cfg.Path(), 100, 30, true};
+    REQUIRE(child.Ready(std::string_view{mode} == "fullscreen"));
+    child.WaitOutputQuiet();
+    const std::size_t tail_off = child.output().size();
+    REQUIRE(child.InjectTtySignal(SIGINT));
+    const bool exited = child.WaitExit(1500);
+    const termios after_exit = child.CurrentTermios();
+    child.SyncVt();
+    CHECK(exited);
+    if (exited) {
+      CheckSignalRestored(child, SIGINT, after_exit,
+                          std::string_view{child.output().data() + tail_off,
+                                           child.output().size() - tail_off});
+    }
+  }
+}
 
 TEST_CASE(
     "TUI signal exit: INT, TERM and HUP restore terminal and act at once") {
@@ -366,18 +622,11 @@ TEST_CASE(
             cfg.Path()};
         REQUIRE(child.Ready(fullscreen));
         SubmitConversationMarker(child);
-        child.WaitOutputQuiet();
-        const std::size_t tail_off = child.output().size();
-        REQUIRE(child.Signal(sig));
-        const bool exited_in_time = child.WaitExit(2000);
-        const termios after_exit = child.CurrentTermios();
-        child.SyncVt();
-        const std::string_view tail{child.output().data() + tail_off,
-                                    child.output().size() - tail_off};
-        CHECK(exited_in_time);
-        if (exited_in_time) {
-          CheckSignalRestored(child, sig, after_exit, tail);
-          CheckNoConversationReplay(tail);
+        const auto obs = SendSignalAndObserve(child, sig);
+        CHECK(obs.exited);
+        if (obs.exited) {
+          CheckSignalRestored(child, sig, obs.after_termios, obs.tail);
+          CheckNoConversationReplay(obs.tail);
         }
       }
     }
@@ -406,18 +655,11 @@ TEST_CASE(
         REQUIRE(child.WaitFor("TOOL_BEGAN_306", 5000));
         CHECK(child.WaitUntil([&] { return child.vt().Contains("sleep 10"); },
                               3000));
-        child.WaitOutputQuiet();
-        const std::size_t tail_off = child.output().size();
-        REQUIRE(child.Signal(sig));
-        const bool exited_in_time = child.WaitExit(2000);
-        const termios after_exit = child.CurrentTermios();
-        child.SyncVt();
-        const std::string_view tail{child.output().data() + tail_off,
-                                    child.output().size() - tail_off};
-        CHECK(exited_in_time);
-        if (exited_in_time) {
-          CheckSignalRestored(child, sig, after_exit, tail);
-          CheckNoConversationReplay(tail);
+        const auto obs = SendSignalAndObserve(child, sig);
+        CHECK(obs.exited);
+        if (obs.exited) {
+          CheckSignalRestored(child, sig, obs.after_termios, obs.tail);
+          CheckNoConversationReplay(obs.tail);
         }
       }
     }
@@ -432,6 +674,8 @@ TEST_CASE(
         const std::string rdy = cfg.Path() + "/editor-ready";
         const std::string rel = cfg.Path() + "/editor-release";
         const std::string draft_path_file = cfg.Path() + "/draft-file-path";
+        const std::string reqs = cfg.Path() + "/reqs";
+        CreateDirectories(reqs);
         const std::string ed = cfg.Path() + "/held-editor.sh";
         WriteFile(ed,
                   "#!/bin/sh\n"
@@ -455,7 +699,8 @@ TEST_CASE(
         SignalPtyChild child{
             args,
             SignalTuiEnv(cfg, cfg.Path(),
-                         {"EDITOR=" + ed, "PIKE_MOCK_SSE=" + sse}),
+                         {"EDITOR=" + ed, "PIKE_MOCK_SSE=" + sse,
+                          "PIKE_MOCK_CAPTURE_DIR=" + reqs}),
             cfg.Path()};
         REQUIRE(child.Ready(fullscreen));
         SubmitConversationMarker(child);
@@ -474,23 +719,19 @@ TEST_CASE(
             },
             5000));
 
-        child.WaitOutputQuiet();
-        const std::size_t tail_off = child.output().size();
-        REQUIRE(child.Signal(sig));
         // Hold the editor closed: Pike must exit before the editor ever
         // returns, not merely once the editor eventually exits.
-        const bool exited_while_editor_held = child.WaitExit(1500);
-        const termios after_exit = child.CurrentTermios();
-        child.SyncVt();
-        const std::string_view tail{child.output().data() + tail_off,
-                                    child.output().size() - tail_off};
-        CHECK(exited_while_editor_held);
-        if (exited_while_editor_held) {
-          CheckSignalRestored(child, sig, after_exit, tail);
-          CheckNoConversationReplay(tail);
-          CHECK(tail.find("SHOULD_NOT_APPLY_306") == std::string_view::npos);
-          const std::string draft_path = ReadFile(draft_path_file);
+        const auto obs = SendSignalAndObserve(child, sig, 1500);
+        CHECK(obs.exited);
+        if (obs.exited) {
+          CheckSignalRestored(child, sig, obs.after_termios, obs.tail);
+          CheckNoConversationReplay(obs.tail);
+          // Non-tautological non-submission proof: capture directory recorded
+          // seed request 0, and no follow-up turn carried editor text.
           std::error_code ec;
+          CHECK(std::filesystem::exists(reqs + "/request-0.json", ec));
+          CHECK_FALSE(std::filesystem::exists(reqs + "/request-1.json", ec));
+          const std::string draft_path = ReadFile(draft_path_file);
           CHECK(!draft_path.empty());
           if (!draft_path.empty()) {
             const std::filesystem::path temp_dir =
@@ -508,89 +749,78 @@ TEST_CASE(
   }
 }
 
-TEST_CASE(
-    "TUI signal startup and disconnect: signals and hangup stay managed") {
-  SUBCASE("signal after mask setup before first loop pump exits 130/143/129") {
-    for (const char* mode : {"fullscreen", "regular"}) {
-      for (const int sig : {SIGINT, SIGTERM, SIGHUP}) {
-        CAPTURE(sig);
-        INFO("mode: ", std::string{mode});
-        TempDir cfg;
-        const std::string mcp = cfg.Path() + "/mcp.json";
-        WriteFile(mcp, MakeFakeProjectMcpJson("slow", "slow-init", "direct"));
-        const std::vector<std::string> args{"--tui-mode", mode, "--no-session"};
-        SignalPtyChild child{
-            args, SignalTuiEnv(cfg, cfg.Path(), {"PIKE_MCP_CONFIG=" + mcp}),
-            cfg.Path()};
-        const std::string status_path =
-            "/proc/" + std::to_string(child.pid()) + "/status";
-        const bool masked = child.WaitUntil(
-            [&] {
-              const std::string st = ReadFileOrEmpty(status_path);
-              const auto pos = st.find("\nSigBlk:\t");
-              if (pos == std::string::npos) return false;
-              std::string_view hex{st.data() + pos + 9, st.size() - (pos + 9)};
-              while (!hex.empty() &&
-                     (hex.front() == ' ' || hex.front() == '\t'))
-                hex.remove_prefix(1);
-              const auto end = hex.find_first_not_of("0123456789abcdefABCDEF");
-              if (end == std::string_view::npos || end == 0) return false;
-              hex = hex.substr(0, end);
-              unsigned long blk = 0;
-              const auto [ptr, ec] =
-                  std::from_chars(hex.data(), hex.data() + hex.size(), blk, 16);
-              if (ec != std::errc{} || ptr != hex.data() + hex.size())
-                return false;
-              return (blk & (1UL << (sig - 1))) != 0;
-            },
-            5000);
-        REQUIRE(masked);
-        child.WaitOutputQuiet(60, 1000);
-        const std::size_t tail_off = child.output().size();
-        REQUIRE(child.Signal(sig));
-        const bool exited = child.WaitExit(3000);
-        const termios after_exit = child.CurrentTermios();
-        child.SyncVt();
-        CHECK(exited);
-        if (exited) {
-          CheckSignalRestored(
-              child, sig, after_exit,
-              std::string_view{child.output().data() + tail_off,
-                               child.output().size() - tail_off});
-        }
+TEST_CASE("TUI signal during startup: masked INT, TERM and HUP exit cleanly") {
+  for (const char* mode : {"fullscreen", "regular"}) {
+    for (const int sig : {SIGINT, SIGTERM, SIGHUP}) {
+      CAPTURE(sig);
+      INFO("mode: ", std::string{mode});
+      TempDir cfg;
+      const std::string mcp = cfg.Path() + "/mcp.json";
+      WriteFile(mcp, MakeFakeProjectMcpJson("slow", "slow-init", "direct"));
+      const std::vector<std::string> args{"--tui-mode", mode, "--no-session"};
+      SignalPtyChild child{
+          args, SignalTuiEnv(cfg, cfg.Path(), {"PIKE_MCP_CONFIG=" + mcp}),
+          cfg.Path()};
+      const std::string status_path =
+          "/proc/" + std::to_string(child.pid()) + "/status";
+      const bool masked = child.WaitUntil(
+          [&] {
+            const std::string st = ReadFileOrEmpty(status_path);
+            const auto pos = st.find("\nSigBlk:\t");
+            if (pos == std::string::npos) return false;
+            std::string_view hex{st.data() + pos + 9, st.size() - (pos + 9)};
+            while (!hex.empty() && (hex.front() == ' ' || hex.front() == '\t'))
+              hex.remove_prefix(1);
+            const auto end = hex.find_first_not_of("0123456789abcdefABCDEF");
+            if (end == std::string_view::npos || end == 0) return false;
+            hex = hex.substr(0, end);
+            unsigned long blk = 0;
+            const auto [ptr, ec] =
+                std::from_chars(hex.data(), hex.data() + hex.size(), blk, 16);
+            if (ec != std::errc{} || ptr != hex.data() + hex.size())
+              return false;
+            return (blk & (1UL << (sig - 1))) != 0;
+          },
+          5000);
+      REQUIRE(masked);
+      const auto obs = SendSignalAndObserve(child, sig, 3000);
+      CHECK(obs.exited);
+      if (obs.exited) {
+        CheckSignalRestored(child, sig, obs.after_termios, obs.tail);
       }
     }
   }
+}
 
-  SUBCASE("terminal master close while editor held open exits promptly") {
-    for (const char* mode : {"fullscreen", "regular"}) {
-      CAPTURE(std::string{mode});
-      TempDir cfg;
-      const std::string rdy = cfg.Path() + "/editor-ready";
-      const std::string ed = cfg.Path() + "/hangup-editor.sh";
-      WriteFile(ed,
-                "#!/bin/sh\n"
-                ": > '" +
-                    rdy +
-                    "'\n"
-                    "i=0\n"
-                    "while [ \"$i\" -lt 400 ]; do\n"
-                    "  sleep 0.05\n"
-                    "  i=$((i + 1))\n"
-                    "done\n");
-      REQUIRE(::chmod(ed.c_str(), 0700) == 0);
-      SignalPtyChild child{{"--tui-mode", mode, "--no-session", "--no-mcp"},
-                           SignalTuiEnv(cfg, cfg.Path(), {"EDITOR=" + ed}),
-                           cfg.Path()};
-      REQUIRE(child.Ready(std::string_view{mode} == "fullscreen"));
-      REQUIRE(child.Write("\x07"));
-      std::error_code ec;
-      REQUIRE(child.WaitUntil([&] { return std::filesystem::exists(rdy, ec); },
-                              5000));
-      child.CloseMaster();
-      CHECK(child.WaitExit(2000));
-      CHECK(child.exit_code() == 129);
-    }
+TEST_CASE(
+    "TUI terminal disconnect during editor: master close exits 129 promptly") {
+  for (const char* mode : {"fullscreen", "regular"}) {
+    CAPTURE(std::string{mode});
+    TempDir cfg;
+    const std::string rdy = cfg.Path() + "/editor-ready";
+    const std::string ed = cfg.Path() + "/hangup-editor.sh";
+    WriteFile(ed,
+              "#!/bin/sh\n"
+              ": > '" +
+                  rdy +
+                  "'\n"
+                  "i=0\n"
+                  "while [ \"$i\" -lt 400 ]; do\n"
+                  "  sleep 0.05\n"
+                  "  i=$((i + 1))\n"
+                  "done\n");
+    REQUIRE(::chmod(ed.c_str(), 0700) == 0);
+    SignalPtyChild child{{"--tui-mode", mode, "--no-session", "--no-mcp"},
+                         SignalTuiEnv(cfg, cfg.Path(), {"EDITOR=" + ed}),
+                         cfg.Path()};
+    REQUIRE(child.Ready(std::string_view{mode} == "fullscreen"));
+    REQUIRE(child.Write("\x07"));
+    std::error_code ec;
+    REQUIRE(child.WaitUntil([&] { return std::filesystem::exists(rdy, ec); },
+                            5000));
+    child.CloseMaster();
+    CHECK(child.WaitExit(2000));
+    CHECK(child.exit_code() == 129);
   }
 }
 
@@ -700,7 +930,6 @@ TEST_CASE(
       CHECK(exited);
       if (exited) {
         CheckSignalRestored(child, SIGINT, after_exit, tail);
-        CHECK(tail.find("after-int-edit") == std::string_view::npos);
         const std::string draft_path =
             ReadFile(cfg.Path() + "/draft-file-path");
         if (!draft_path.empty()) {
@@ -711,5 +940,64 @@ TEST_CASE(
       WriteFile(rel, "go\n");
       (void)child.WaitExit(2000);
     }
+  }
+}
+
+TEST_CASE(
+    "TUI external editor non-zero exit: keeps and submits original draft") {
+  for (const char* mode : {"fullscreen", "regular"}) {
+    CAPTURE(std::string{mode});
+    const bool fullscreen = std::string_view{mode} == "fullscreen";
+    TempDir cfg, sdir;
+    WriteFile(sdir.Path() + "/turn-0.sse", sse::ChatTurn("REPLY_ONE_306"));
+    const std::string reqs = cfg.Path() + "/reqs";
+    CreateDirectories(reqs);
+    const std::string ed = cfg.Path() + "/failing-editor.sh";
+    WriteFile(ed,
+              "#!/bin/sh\n"
+              "printf 'PARTIAL_EDIT_MUST_NOT_LOAD' > \"$1\"\n"
+              "exit 2\n");
+    REQUIRE(::chmod(ed.c_str(), 0700) == 0);
+    const std::vector<std::string> args{"--tui-mode", mode, "--no-session",
+                                        "--no-mcp"};
+    SignalPtyChild child{
+        args,
+        SignalTuiEnv(cfg, cfg.Path(),
+                     {"PIKE_MOCK_SSE_DIR=" + sdir.Path(), "EDITOR=" + ed,
+                      "PIKE_MOCK_CAPTURE_DIR=" + reqs}),
+        cfg.Path()};
+    REQUIRE(child.Ready(fullscreen));
+    REQUIRE(child.Write("ORIGINAL_DRAFT_306"));
+    REQUIRE(child.WaitUntil(
+        [&] { return child.vt().Contains("ORIGINAL_DRAFT_306"); }, 3000));
+    child.WaitOutputQuiet();
+    REQUIRE(child.Write("\x07"));
+    REQUIRE(child.WaitUntil(
+        [&] {
+          return child.vt().Contains("external editor exited with code 2") &&
+                 (fullscreen ? child.vt().AltScreen() : true) &&
+                 (child.CurrentTermios().c_lflag & ICANON) == 0;
+        },
+        5000));
+    child.WaitOutputQuiet();
+    child.SyncVt();
+    CHECK_FALSE(child.exited());
+    CHECK(child.vt().Contains("ORIGINAL_DRAFT_306"));
+    CHECK_FALSE(child.vt().Contains("PARTIAL_EDIT_MUST_NOT_LOAD"));
+    CHECK_FALSE(child.vt().Contains("loaded prompt from external editor"));
+
+    // Submitting the draft must send the original draft, never editor text.
+    REQUIRE(child.Write("\r"));
+    REQUIRE(child.WaitFor("REPLY_ONE_306", 5000));
+    std::error_code ec;
+    REQUIRE(std::filesystem::exists(reqs + "/request-0.json", ec));
+    CHECK_FALSE(std::filesystem::exists(reqs + "/request-1.json", ec));
+    const std::string req0 = ReadFile(reqs + "/request-0.json");
+    CHECK(req0.find("ORIGINAL_DRAFT_306") != std::string::npos);
+    CHECK(req0.find("PARTIAL_EDIT_MUST_NOT_LOAD") == std::string::npos);
+
+    REQUIRE(child.Write("/quit\r"));
+    REQUIRE(child.WaitExit(3000));
+    CHECK(child.exit_code() == 0);
   }
 }

@@ -15,11 +15,13 @@
 #include <array>
 #include <cctype>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dirent.h>
 #include <filesystem>
 #include <fcntl.h>
 #include <functional>
@@ -442,6 +444,8 @@ sigset_t MakeTerminalSignalMask() noexcept {
   return mask;
 }
 
+constexpr std::array<int, 3> kManagedTermSignals{SIGINT, SIGTERM, SIGHUP};
+
 class ScopedTerminalSignalMask {
  public:
   ScopedTerminalSignalMask() noexcept : mask_(MakeTerminalSignalMask()) {
@@ -449,12 +453,12 @@ class ScopedTerminalSignalMask {
     // SIG_IGN dispositions discard signals without ever queuing them to
     // signalfd (e.g. background launch from a non-job-control shell). Route
     // SIGINT/SIGTERM/SIGHUP to signalfd with SIG_DFL while they are blocked.
-    constexpr std::array<int, 3> kSigs{SIGINT, SIGTERM, SIGHUP};
-    for (std::size_t i = 0; i < kSigs.size(); ++i) {
+    for (std::size_t i = 0; i < kManagedTermSignals.size(); ++i) {
       struct sigaction dfl{};
       dfl.sa_handler = SIG_DFL;
       sigemptyset(&dfl.sa_mask);
-      action_saved_[i] = ::sigaction(kSigs[i], &dfl, &prev_actions_[i]) == 0;
+      action_saved_[i] =
+          ::sigaction(kManagedTermSignals[i], &dfl, &prev_actions_[i]) == 0;
     }
   }
   ~ScopedTerminalSignalMask() {
@@ -469,17 +473,17 @@ class ScopedTerminalSignalMask {
       const timespec zero{0, 0};
       while (::sigtimedwait(&drain, nullptr, &zero) >= 0) {
       }
-      (void)::pthread_sigmask(SIG_SETMASK, &prev_, nullptr);
     }
-    constexpr std::array<int, 3> kSigs{SIGINT, SIGTERM, SIGHUP};
-    for (std::size_t i = 0; i < kSigs.size(); ++i) {
+    // Restore prior dispositions while still masked, then unmask: a signal
+    // arriving in between can never see a transient disposition unblocked.
+    for (std::size_t i = 0; i < kManagedTermSignals.size(); ++i) {
       if (action_saved_[i]) {
-        (void)::sigaction(kSigs[i], &prev_actions_[i], nullptr);
+        (void)::sigaction(kManagedTermSignals[i], &prev_actions_[i], nullptr);
       }
     }
+    if (blocked_) (void)::pthread_sigmask(SIG_SETMASK, &prev_, nullptr);
   }
   [[nodiscard]] bool blocked() const noexcept { return blocked_; }
-  [[nodiscard]] const sigset_t& mask() const noexcept { return mask_; }
   ScopedTerminalSignalMask(const ScopedTerminalSignalMask&) = delete;
   ScopedTerminalSignalMask& operator=(const ScopedTerminalSignalMask&) = delete;
   ScopedTerminalSignalMask(ScopedTerminalSignalMask&&) = delete;
@@ -493,12 +497,15 @@ class ScopedTerminalSignalMask {
   std::array<bool, 3> action_saved_{};
 };
 
-bool IsTerminationSignalInfo(const signalfd_siginfo& info) noexcept {
+bool IsTerminationSignalInfo(const signalfd_siginfo& info,
+                             bool editor_owns_keyboard) noexcept {
   if (info.ssi_signo == SIGHUP || info.ssi_signo == SIGTERM) return true;
   if (info.ssi_signo == SIGINT) {
-    // Tty-generated Ctrl+C (when ISIG is on for an editor or suspend) has
-    // SI_KERNEL and ssi_pid == 0 and belongs to the foreground terminal job.
-    // External kill()/tkill() SIGINT has a sender code and must exit 130.
+    // Only while an external editor owns the terminal is tty line-discipline
+    // Ctrl+C (SI_KERNEL, ssi_pid == 0) left for the editor. Otherwise (raw mode
+    // has ISIG off; startup has ISIG on before RawTerminal) any SIGINT — kill
+    // or tty-injected such as TIOCSIG — is a managed exit 130.
+    if (!editor_owns_keyboard) return true;
     return !(info.ssi_code == SI_KERNEL && info.ssi_pid == 0);
   }
   return false;
@@ -509,14 +516,14 @@ class TerminalSignalWatcher {
   TerminalSignalWatcher(pike::EventLoop& loop,
                         std::move_only_function<void()> on_resize,
                         std::move_only_function<void()> on_suspend,
-                        std::move_only_function<void(int)> on_terminate)
-      : loop_(loop) {
-    if (!mask_.blocked()) {
-      status_ = pike::Fail(pike::ErrorCode::kIoError,
-                           "failed to block terminal lifecycle signals");
-      return;
-    }
-    fd_.Reset(::signalfd(-1, &mask_.mask(), SFD_NONBLOCK | SFD_CLOEXEC));
+                        std::move_only_function<void(int)> on_terminate,
+                        std::function<bool()> editor_owns_keyboard)
+      : loop_(loop),
+        mask_(MakeTerminalSignalMask()),
+        editor_owns_keyboard_(std::move(editor_owns_keyboard)) {
+    // RunTui's ScopedTerminalSignalMask already blocks these signals for the
+    // process (and workers) before this watcher runs; keep one mask owner.
+    fd_.Reset(::signalfd(-1, &mask_, SFD_NONBLOCK | SFD_CLOEXEC));
     if (!fd_) {
       status_ =
           pike::Fail(pike::ErrorCode::kIoError,
@@ -528,13 +535,15 @@ class TerminalSignalWatcher {
             raw_fd, EPOLLIN,
             [raw_fd, on_resize = std::move(on_resize),
              on_suspend = std::move(on_suspend),
-             on_terminate = std::move(on_terminate)](std::uint32_t) mutable {
+             on_terminate = std::move(on_terminate),
+             editor_owns = editor_owns_keyboard_](std::uint32_t) mutable {
               bool winch = false, tstp = false;
               int term = 0;
+              const bool editor_kb = editor_owns && editor_owns();
               signalfd_siginfo info{};
               while (::read(raw_fd, &info, sizeof(info)) ==
                      static_cast<ssize_t>(sizeof(info))) {
-                if (IsTerminationSignalInfo(info)) {
+                if (IsTerminationSignalInfo(info, editor_kb)) {
                   if (term == 0) term = static_cast<int>(info.ssi_signo);
                 } else if (info.ssi_signo == SIGTSTP) {
                   tstp = true;
@@ -565,10 +574,11 @@ class TerminalSignalWatcher {
   [[nodiscard]] int DrainPending() const noexcept {
     if (!fd_) return 0;
     int term = 0;
+    const bool editor_kb = editor_owns_keyboard_ && editor_owns_keyboard_();
     signalfd_siginfo info{};
     while (::read(fd_.Get(), &info, sizeof(info)) ==
            static_cast<ssize_t>(sizeof(info))) {
-      if (IsTerminationSignalInfo(info) && term == 0) {
+      if (IsTerminationSignalInfo(info, editor_kb) && term == 0) {
         term = static_cast<int>(info.ssi_signo);
       }
     }
@@ -581,10 +591,113 @@ class TerminalSignalWatcher {
 
  private:
   pike::EventLoop& loop_;
-  ScopedTerminalSignalMask mask_{};
+  sigset_t mask_{};
+  std::function<bool()> editor_owns_keyboard_{};
   pike::UniqueFd fd_{};
   pike::Status status_{pike::Ok()};
 };
+
+// Terminates an editor child and its descendant tree. The editor shares
+// Pike's process group for native job control (like Pi's editor spawn,
+// ADR-0014), so group-wide kill cannot be used without killing Pike. Snapshot
+// the /proc child/pgid tree before killing the leader (so orphans cannot
+// reparent away from us mid-walk), then kill the leader and every descendant
+// pid plus any non-shared process groups (wrappers that spawn an editor child
+// without exec).
+void KillEditorProcessTree(pid_t root_pid) {
+  if (root_pid <= 1) return;
+  struct ProcInfo {
+    pid_t pid{0};
+    pid_t ppid{0};
+    pid_t pgrp{0};
+  };
+  auto next_token = [](std::string_view& rest, std::string_view& tok) {
+    while (!rest.empty() && rest.front() == ' ') rest.remove_prefix(1);
+    if (rest.empty()) return false;
+    const auto sp = rest.find(' ');
+    tok = rest.substr(0, sp);
+    rest =
+        sp == std::string_view::npos ? std::string_view{} : rest.substr(sp + 1);
+    return true;
+  };
+
+  std::vector<ProcInfo> procs;
+  {
+    std::unique_ptr<DIR, int (*)(DIR*)> dir{::opendir("/proc"), &::closedir};
+    if (dir) {
+      while (const dirent* ent = ::readdir(dir.get())) {
+        const std::string_view name{ent->d_name};
+        pid_t pid = 0;
+        const auto [ptr, ec] =
+            std::from_chars(name.data(), name.data() + name.size(), pid);
+        if (ec != std::errc{} || ptr != name.data() + name.size() || pid <= 1) {
+          continue;
+        }
+        auto stat =
+            pike::ReadFileToString("/proc/" + std::to_string(pid) + "/stat");
+        if (!stat.has_value()) continue;
+        const auto close_paren = stat->rfind(')');
+        if (close_paren == std::string::npos ||
+            close_paren + 2 >= stat->size()) {
+          continue;
+        }
+        std::string_view rest{stat->data() + close_paren + 1,
+                              stat->size() - (close_paren + 1)};
+        std::string_view state_tok, ppid_tok, pgrp_tok;
+        if (!next_token(rest, state_tok) || !next_token(rest, ppid_tok) ||
+            !next_token(rest, pgrp_tok)) {
+          continue;
+        }
+        ProcInfo info{};
+        info.pid = pid;
+        if (std::from_chars(ppid_tok.data(), ppid_tok.data() + ppid_tok.size(),
+                            info.ppid)
+                    .ec != std::errc{} ||
+            std::from_chars(pgrp_tok.data(), pgrp_tok.data() + pgrp_tok.size(),
+                            info.pgrp)
+                    .ec != std::errc{}) {
+          continue;
+        }
+        procs.push_back(info);
+      }
+    }
+  }
+
+  const pid_t self = ::getpid();
+  std::vector<pid_t> descendant_pids;
+  std::vector<pid_t> target_pgids;
+  for (const auto& p : procs) {
+    if (p.pid == root_pid) target_pgids.push_back(p.pgrp);
+  }
+  std::vector<pid_t> frontier{root_pid};
+  for (std::size_t head = 0; head < frontier.size(); ++head) {
+    const pid_t cur = frontier[head];
+    for (const auto& p : procs) {
+      if (p.ppid != cur || p.pid == self || p.pid == root_pid) continue;
+      bool seen = false;
+      for (const pid_t prev : frontier) {
+        if (prev == p.pid) {
+          seen = true;
+          break;
+        }
+      }
+      if (seen) continue;
+      frontier.push_back(p.pid);
+      descendant_pids.push_back(p.pid);
+      target_pgids.push_back(p.pgrp);
+    }
+  }
+
+  (void)::kill(root_pid, SIGKILL);
+  const pid_t my_pgid = ::getpgrp();
+  for (const pid_t pgid : target_pgids) {
+    // Never signal Pike's own group; only groups the editor created itself.
+    if (pgid > 1 && pgid != my_pgid) (void)::kill(-pgid, SIGKILL);
+  }
+  for (const pid_t pid : descendant_pids) {
+    if (pid > 1 && pid != self) (void)::kill(pid, SIGKILL);
+  }
+}
 
 // Runs one external editor child without blocking the EventLoop: reaps via
 // pidfd readiness (or a bounded timer poll when pidfd is unavailable), keeps
@@ -697,8 +810,7 @@ class ExternalEditorSession final
     }
     pidfd_.Reset();
     if (!reaped_ && pid_ > 0) {
-      (void)::kill(-pid_, SIGKILL);
-      (void)::kill(pid_, SIGKILL);
+      KillEditorProcessTree(pid_);
       int st = 0;
       (void)::waitpid(pid_, &st, WNOHANG);
     }
@@ -718,10 +830,7 @@ class ExternalEditorSession final
   void CancelForExit() {
     cancelled_ = true;
     on_done_ = nullptr;
-    if (!reaped_ && pid_ > 0) {
-      (void)::kill(-pid_, SIGKILL);
-      (void)::kill(pid_, SIGKILL);
-    }
+    if (!reaped_ && pid_ > 0) KillEditorProcessTree(pid_);
     ReapAndFinish();
   }
 
@@ -788,8 +897,10 @@ class ExternalEditorSession final
     pike::Result<std::string> result =
         pike::Fail(pike::ErrorCode::kCancelled, "external editor cancelled");
     if (!cancelled_) {
-      (void)raw_.Resume();
-      if (exit_status_ == 0) {
+      const pike::Status resumed = raw_.Resume();
+      if (!resumed) {
+        result = pike::Fail(resumed.error().code, resumed.error().message);
+      } else if (exit_status_ == 0) {
         if (auto c = pike::ReadFileToString(file_)) {
           if (c->ends_with('\n')) c->pop_back();
           result = std::move(*c);
@@ -1342,7 +1453,8 @@ int RunTuiChannelLoop(pike::frontend::SessionChannel& channel,
           const auto sz = QueryTerminalSize(STDOUT_FILENO);
           session.Resize(sz.columns, sz.rows);
         },
-        [&session]() { session.HandleSuspendSignal(); }, on_term};
+        [&session]() { session.HandleSuspendSignal(); }, on_term,
+        [&port]() { return port.ExternalEditorActive(); }};
     if (!watcher.status()) {
       std::fprintf(stderr, "%s\n",
                    pike::FormatError(watcher.status().error()).c_str());
@@ -1353,8 +1465,7 @@ int RunTuiChannelLoop(pike::frontend::SessionChannel& channel,
     if (active_session) *active_session = &session;
     if (auto reg = loop.RegisterFd(
             STDIN_FILENO, EPOLLIN,
-            [&loop, &session, &watcher, &port, &eof_timer,
-             on_term](std::uint32_t) {
+            [&loop, &session, &watcher, &port, &eof_timer](std::uint32_t) {
               if (port.ExternalEditorActive() || eof_timer.Active()) return;
               std::array<char, 4096> buf{};
               const ssize_t n = ::read(STDIN_FILENO, buf.data(), buf.size());
@@ -1365,7 +1476,7 @@ int RunTuiChannelLoop(pike::frontend::SessionChannel& channel,
                                     errno != EWOULDBLOCK)) {
                 if (const int drained_sig = watcher.DrainPending();
                     drained_sig != 0) {
-                  on_term(drained_sig);
+                  session.HandleTerminateSignal(drained_sig);
                 } else {
                   // PTY hangup can wake stdin with EOF/EIO a moment before
                   // its SIGHUP lands in signalfd. Pause stdin interest and

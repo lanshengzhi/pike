@@ -745,7 +745,9 @@ void TuiController::Stop() {
   last_left_click_.reset();
   left_press_.Reset();
   renderer_.Finish(base_.persisted ? base_.session_id : std::string_view{},
-                   exit_origin_ == ExitOrigin::kOperator && exit_code_ == 0);
+                   exit_origin_ == ExitOrigin::kOperator && exit_code_ == 0
+                       ? ExitTranscriptReplay::kAllow
+                       : ExitTranscriptReplay::kSuppress);
   input_parser_.SetKittyProtocolActive(renderer_.kitty_keyboard_active());
 }
 
