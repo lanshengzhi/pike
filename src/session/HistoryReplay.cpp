@@ -85,9 +85,14 @@ std::vector<pike::ai::ModelMessage> MissingToolResults(
   }
   for (const ToolCallRecord& call : assistant.tool_calls) {
     if (!answered.contains(call.id)) {
-      missing.push_back({.role = pike::ai::MessageRole::kTool,
-                         .content = "No result provided",
-                         .tool_call_id = call.id});
+      missing.push_back({
+          .role = pike::ai::MessageRole::kTool,
+          .content =
+              "Tool result missing; outcome unknown — the call may have taken "
+              "effect.",
+          .tool_call_id = call.id,
+          .tool_effect = pike::ai::ToolEffect::kUnknown,
+      });
     }
   }
   return missing;

@@ -875,7 +875,8 @@ ToolOutcome DeniedByPolicyOutcome(const ToolCallRequest& req,
   w.EndObject();
   ToolOutcome out = FailOutcome(
       req,
-      pike::MakeError(pike::ErrorCode::kPermissionDenied, std::move(message)));
+      pike::MakeError(pike::ErrorCode::kPermissionDenied, std::move(message)),
+      {}, pike::ai::ToolEffect::kNotStarted);
   out.structured_json = w.Finish();
   return out;
 }
@@ -894,7 +895,8 @@ ToolOutcome DeclinedByUserOutcome(const ToolCallRequest& req,
   w.EndObject();
   ToolOutcome out = FailOutcome(
       req,
-      pike::MakeError(pike::ErrorCode::kPermissionDenied, std::move(message)));
+      pike::MakeError(pike::ErrorCode::kPermissionDenied, std::move(message)),
+      {}, pike::ai::ToolEffect::kNotStarted);
   out.structured_json = w.Finish();
   return out;
 }
@@ -910,7 +912,8 @@ ToolOutcome SkippedAfterDeclineOutcome(const ToolCallRequest& req) {
   w.EndObject();
   ToolOutcome out = FailOutcome(
       req,
-      pike::MakeError(pike::ErrorCode::kPermissionDenied, std::move(message)));
+      pike::MakeError(pike::ErrorCode::kPermissionDenied, std::move(message)),
+      {}, pike::ai::ToolEffect::kNotStarted);
   out.structured_json = w.Finish();
   return out;
 }

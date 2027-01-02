@@ -72,6 +72,7 @@ struct NestedCallSummary {
   std::string args_preview{};
   bool read_only{false};
   NestedCallStatus status{NestedCallStatus::kRunning};
+  pike::ai::ToolEffect effect{pike::ai::ToolEffect::kUnknown};
   std::optional<std::uint64_t> duration_ms{};
   std::optional<std::string> error{};
 };
@@ -94,6 +95,7 @@ struct ScriptRunResult {
   std::vector<NestedCallSummary> calls{};
   std::map<std::string, std::optional<std::string>> store_writes{};
   bool declined_by_user{false};
+  bool spawn_failed{false};
 };
 
 struct RenderOptions {
@@ -955,10 +957,25 @@ ToolOutcome RenderScriptOutcome(const ToolCallRequest& request,
     }
   }
 
+  using pike::ai::ToolEffect;
+  ToolEffect script_effect =
+      result.spawn_failed
+          ? ToolEffect::kNotStarted
+          : (committed_store_writes.empty() ? ToolEffect::kDefinitelyNoEffect
+                                            : ToolEffect::kTookEffect);
+  for (const NestedCallSummary& c : result.calls) {
+    if (c.effect == ToolEffect::kUnknown) {
+      script_effect = c.effect;
+      break;
+    }
+    if (c.effect == ToolEffect::kTookEffect) script_effect = c.effect;
+  }
+
   return ToolOutcome{
       .tool_call_id = request.id,
       .name = request.name,
       .success = ok,
+      .effect = script_effect,
       .content = std::move(body),
       .content_blocks = std::move(content_blocks),
       .structured_json = std::move(details_json),
@@ -1175,6 +1192,7 @@ struct CodemodeExecutor::RunSession
         NestedCallSummary& s = result.calls[it->second];
         if (s.status != NestedCallStatus::kCancelled) {
           s.status = NestedCallStatus::kCancelled;
+          s.effect = pike::ai::ToolEffect::kNotStarted;
           if (!s.duration_ms.has_value()) s.duration_ms = 0U;
           changed = true;
         }
@@ -1311,6 +1329,7 @@ struct CodemodeExecutor::RunSession
              "Script execution timed out after " +
                  std::to_string(result.effective_timeout_ms) + "ms");
     } else if (outcome.reason == pike::ProcDriver::ExitReason::kSpawnFailed) {
+      result.spawn_failed = true;
       Finish(ScriptStop::kWorkerFailed,
              outcome.SpawnError("failed to spawn codemode worker").message);
     } else {
@@ -1539,6 +1558,7 @@ struct CodemodeExecutor::RunSession
       } else if (!s.duration_ms.has_value()) {
         s.duration_ms = 0U;
       }
+      s.effect = res.effect;
       if (res.ok) {
         s.status = NestedCallStatus::kOk;
       } else if (abort_nested_requested && (res.value == "Operation aborted" ||
@@ -2111,6 +2131,7 @@ pike::AsyncOp CodemodeExecutor::StartScript(const ToolCallRequest& request,
         });
 
     if (!spawned.has_value()) {
+      session->result.spawn_failed = true;
       session->Finish(
           ScriptStop::kWorkerFailed,
           "failed to spawn codemode worker: " + spawned.error().message);

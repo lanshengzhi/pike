@@ -284,6 +284,7 @@ struct ToolOutcome {
   std::string tool_call_id{};
   std::string name{};
   bool success{false};
+  pike::ai::ToolEffect effect{pike::ai::ToolEffect::kUnknown};
   std::string content{};  // Normalized result text (diagnostic detail on fail).
   std::vector<pike::ai::ContentBlock> content_blocks{};
   std::optional<std::string> resolved_arguments_json{};
@@ -305,6 +306,7 @@ struct DynamicToolResult {
   std::optional<std::string> structured_json{};
   std::optional<std::string> record_details_json{};
   bool is_error{false};
+  std::optional<pike::ai::ToolEffect> effect{};
 };
 
 struct DynamicTool {

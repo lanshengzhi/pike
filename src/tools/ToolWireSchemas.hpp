@@ -168,11 +168,12 @@ DefaultActiveToolNames() noexcept;
 [[nodiscard]] bool IsCoreBuiltinToolName(std::string_view name) noexcept;
 [[nodiscard]] bool IsMcpToolName(std::string_view name) noexcept;
 
-[[nodiscard]] ToolOutcome OkOutcome(const ToolCallRequest& request,
-                                    std::string content);
-[[nodiscard]] ToolOutcome FailOutcome(const ToolCallRequest& request,
-                                      pike::Error error,
-                                      std::string detail = {});
+[[nodiscard]] ToolOutcome OkOutcome(
+    const ToolCallRequest& request, std::string content,
+    pike::ai::ToolEffect effect = pike::ai::ToolEffect::kUnknown);
+[[nodiscard]] ToolOutcome FailOutcome(
+    const ToolCallRequest& request, pike::Error error, std::string detail = {},
+    pike::ai::ToolEffect effect = pike::ai::ToolEffect::kUnknown);
 
 struct BuiltinValidationOptions {
   bool allow_structured_read{false};

@@ -1043,6 +1043,7 @@ struct SessionCoordinator::Impl::PromptRun
           .arguments_json =
               outcome.resolved_arguments_json.value_or(batch[i].arguments),
           .success = outcome.success,
+          .effect = outcome.effect,
           .content = normalized,
           .content_blocks = outcome.content_blocks,
           .details_json = outcome.record_details_json
@@ -1089,6 +1090,7 @@ struct SessionCoordinator::Impl::PromptRun
           .tool_name = c.name,
           .arguments_json = c.arguments,
           .success = false,
+          .effect = pike::ai::ToolEffect::kNotStarted,
           .content = std::move(content),
           .error_code = code_name,
           .error_message = err_msg,

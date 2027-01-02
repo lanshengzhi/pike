@@ -139,6 +139,7 @@ struct ToolExecutionRecord {
   std::string tool_name{};
   std::string arguments_json{};
   bool success{true};
+  pike::ai::ToolEffect effect{pike::ai::ToolEffect::kUnknown};
   std::string content{};
   std::vector<pike::ai::ContentBlock> content_blocks{};
   std::string error_code{};

@@ -34,6 +34,7 @@ struct HostReply {
   // feedback, requiring the parent codemode script to terminate immediately
   // with kPermissionDenied without aborting the Prompt Run.
   bool terminate_script_declined{false};
+  pike::ai::ToolEffect effect{pike::ai::ToolEffect::kUnknown};
 };
 
 struct NestedCallHost {

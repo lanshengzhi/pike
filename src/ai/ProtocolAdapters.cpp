@@ -3467,6 +3467,9 @@ Result<void> WriteRequestCapture(const std::string& dir, std::size_t index,
     w.Field("role", ri < kRoles.size() ? kRoles[ri] : "user");
     w.Field("content", msg.content);
     w.Field("tool_call_id", msg.tool_call_id);
+    if (msg.tool_effect.has_value()) {
+      w.Field("tool_effect", ToolEffectName(*msg.tool_effect));
+    }
     w.BeginArray("content_blocks");
     for (const auto& blk : msg.content_blocks) {
       w.BeginObject();

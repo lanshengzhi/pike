@@ -309,6 +309,7 @@ pike::AsyncOp StartListFanOutTool(
     DynamicToolResult out{
         .content = std::string{empty_text},
         .structured_json = R"({")" + std::string{json_array_key} + R"(":[]})",
+        .effect = pike::ai::ToolEffect::kDefinitelyNoEffect,
     };
     FinishMcpResult(out, args->server.value_or(""), request.name,
                     artifacts_dir);
@@ -361,8 +362,11 @@ pike::AsyncOp StartListFanOutTool(
     else if (!next_cursor.empty())
       text += "\n\nNext cursor: " + next_cursor;
     for (const std::string& e : errors) text += "\n[error] " + e;
-    DynamicToolResult out{.content = std::move(text),
-                          .structured_json = w.Finish()};
+    DynamicToolResult out{
+        .content = std::move(text),
+        .structured_json = w.Finish(),
+        .effect = errors.empty() ? pike::ai::ToolEffect::kDefinitelyNoEffect
+                                 : pike::ai::ToolEffect::kUnknown};
     FinishMcpResult(out, for_server, for_tool, art_dir);
     co_return out;
   };
@@ -455,6 +459,7 @@ pike::AsyncOp StartReadResourceTool(
         w.EndArray();
         w.EndObject();
         out.structured_json = w.Finish();
+        out.effect = pike::ai::ToolEffect::kDefinitelyNoEffect;
         FinishMcpResult(out, server, tool, artifacts_dir);
         cb(std::move(out));
       });

@@ -33,13 +33,15 @@
 namespace pike::tools {
 namespace {
 
-using detail::CancelledOutcome;
+using detail::NotStartedCancelledOutcome;
 
 std::vector<ToolOutcome> CancelledOutcomes(
     std::span<const ToolCallRequest> calls) {
   std::vector<ToolOutcome> out;
   out.reserve(calls.size());
-  for (const ToolCallRequest& req : calls) out.push_back(CancelledOutcome(req));
+  for (const ToolCallRequest& req : calls) {
+    out.push_back(NotStartedCancelledOutcome(req));
+  }
   return out;
 }
 
@@ -370,7 +372,8 @@ pike::Task<std::vector<ToolOutcome>> ToolPipeline::Impl::RunBatchCore(
     }
     Impl* cur = owner.Get();
     if (cur == nullptr || token.IsCancelled()) {
-      SettleRemaining(calls, batch, outcomes, cursor, &CancelledOutcome);
+      SettleRemaining(calls, batch, outcomes, cursor,
+                      &NotStartedCancelledOutcome);
       break;
     }
     if (declined->Token().IsCancelled()) {

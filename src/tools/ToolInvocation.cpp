@@ -42,7 +42,9 @@ namespace {
 
 using SingleToolCallback = std::move_only_function<void(ToolOutcome)>;
 using detail::CancelledOutcome;
+using detail::NotStartedCancelledOutcome;
 using detail::RunMaybeOffloaded;
+using pike::ai::ToolEffect;
 
 struct NestedBashResultWire {
   std::string output{};
@@ -69,19 +71,28 @@ struct NestedBashResultWire {
 static_assert(pike::json::IsValidWireStruct<NestedBashResultWire>());
 
 ToolOutcome DynamicResultToOutcome(const ToolCallRequest& req,
-                                   pike::Result<DynamicToolResult> res) {
+                                   pike::Result<DynamicToolResult> res,
+                                   bool is_mcp_tool, bool is_read_only) {
   if (!res.has_value()) {
     return res.error().code == pike::ErrorCode::kCancelled
-               ? CancelledOutcome(req)
-               : detail::FailOutcome(req, std::move(res.error()));
+               ? CancelledOutcome(req, ToolEffect::kUnknown)
+               : detail::FailOutcome(req, std::move(res.error()), {},
+                                     ToolEffect::kUnknown);
   }
+  const ToolEffect eff = res->effect.value_or(
+      res->is_error
+          ? ToolEffect::kUnknown
+          : (is_mcp_tool ? (is_read_only ? ToolEffect::kUnknown
+                                         : ToolEffect::kTookEffect)
+                         : (is_read_only ? ToolEffect::kDefinitelyNoEffect
+                                         : ToolEffect::kTookEffect)));
   ToolOutcome out =
       res->is_error ? detail::FailOutcome(
                           req,
                           pike::MakeError(pike::ErrorCode::kToolExecutionFailed,
                                           res->content),
-                          res->content)
-                    : detail::OkOutcome(req, std::move(res->content));
+                          res->content, eff)
+                    : detail::OkOutcome(req, std::move(res->content), eff);
   out.content_blocks = std::move(res->content_blocks);
   out.structured_json = std::move(res->structured_json);
   out.record_details_json = std::move(res->record_details_json);
@@ -91,10 +102,13 @@ ToolOutcome DynamicResultToOutcome(const ToolCallRequest& req,
 template <typename StartFn>
 auto AwaitAsyncTool(
     ToolCallRequest request, StartFn&& start_fn, pike::CancelToken token,
-    pike::AsyncCancelMode cancel_mode = pike::AsyncCancelMode::kImmediate) {
+    pike::AsyncCancelMode cancel_mode = pike::AsyncCancelMode::kImmediate,
+    ToolEffect cancel_effect = ToolEffect::kUnknown) {
   return pike::AwaitAsyncOp<ToolOutcome>(
       std::forward<StartFn>(start_fn),
-      [request = std::move(request)]() { return CancelledOutcome(request); },
+      [request = std::move(request), cancel_effect]() {
+        return CancelledOutcome(request, cancel_effect);
+      },
       std::move(token), cancel_mode);
 }
 
@@ -102,10 +116,13 @@ template <typename OwnerT, typename StartFn>
 auto AwaitOwnedAsyncTool(
     pike::WeakHandle<OwnerT> owner, ToolCallRequest request, StartFn&& start_fn,
     pike::CancelToken token,
-    pike::AsyncCancelMode cancel_mode = pike::AsyncCancelMode::kImmediate) {
+    pike::AsyncCancelMode cancel_mode = pike::AsyncCancelMode::kImmediate,
+    ToolEffect cancel_effect = ToolEffect::kUnknown) {
   return pike::AwaitAsyncOp<ToolOutcome>(
       std::move(owner), std::forward<StartFn>(start_fn),
-      [request = std::move(request)]() { return CancelledOutcome(request); },
+      [request = std::move(request), cancel_effect]() {
+        return CancelledOutcome(request, cancel_effect);
+      },
       std::move(token), cancel_mode);
 }
 
@@ -184,7 +201,8 @@ ToolOutcome ExecuteToolSearch(ImplT& impl, const ToolCallRequest& request,
   const auto matches = detail::RankToolSearch(
       args.query, docs, static_cast<std::size_t>(args.limit));
   if (matches.empty()) {
-    return detail::OkOutcome(request, "No matching tools found.");
+    return detail::OkOutcome(request, "No matching tools found.",
+                             ToolEffect::kDefinitelyNoEffect);
   }
 
   pike::json::Writer w;
@@ -214,7 +232,8 @@ ToolOutcome ExecuteToolSearch(ImplT& impl, const ToolCallRequest& request,
               : "These tools are available directly on the next model turn.");
   w.EndObject();
   std::string body = w.Finish();
-  ToolOutcome out = detail::OkOutcome(request, body);
+  ToolOutcome out =
+      detail::OkOutcome(request, body, ToolEffect::kDefinitelyNoEffect);
   out.structured_json = std::move(body);
   return out;
 }
@@ -270,12 +289,14 @@ std::optional<std::string> ExtractReadImageJson(const ToolOutcome& outcome,
 ToolOutcome MapBashOutcomeForScript(
     const ToolCallRequest& req, pike::Result<bash_kernel::BashOutcome> res) {
   if (!res.has_value()) {
-    return detail::FailOutcome(req, std::move(res.error()));
+    return detail::FailOutcome(req, std::move(res.error()), {},
+                               ToolEffect::kNotStarted);
   }
   auto fail = [&](std::string message,
-                  pike::ErrorCode code =
-                      pike::ErrorCode::kToolExecutionFailed) {
-    return detail::FailOutcome(req, pike::MakeError(code, std::move(message)));
+                  pike::ErrorCode code = pike::ErrorCode::kToolExecutionFailed,
+                  ToolEffect effect = ToolEffect::kUnknown) {
+    return detail::FailOutcome(req, pike::MakeError(code, std::move(message)),
+                               {}, effect);
   };
   const bash_kernel::BashOutcome& outcome = *res;
   auto serialize_resolved = [&](int exit_code, std::string_view stop_name) {
@@ -290,9 +311,14 @@ ToolOutcome MapBashOutcomeForScript(
                           : std::nullopt,
         .wall_time_ms = outcome.wall_time_ms,
     };
+    const ToolEffect eff =
+        exit_code == 0 ? ToolEffect::kTookEffect : ToolEffect::kUnknown;
     std::string json = pike::json::ToJsonString(wire);
-    if (json.empty()) return fail("bash: failed to serialize script result");
-    ToolOutcome out = detail::OkOutcome(req, {});
+    if (json.empty()) {
+      return fail("bash: failed to serialize script result",
+                  pike::ErrorCode::kToolExecutionFailed, eff);
+    }
+    ToolOutcome out = detail::OkOutcome(req, {}, eff);
     out.structured_json = std::move(json);
     return out;
   };
@@ -313,19 +339,24 @@ ToolOutcome MapBashOutcomeForScript(
           if (!outcome.output.body.empty()) {
             msg += "\n" + outcome.output.body;
           }
-          return fail(std::move(msg));
+          return fail(std::move(msg), pike::ErrorCode::kToolExecutionFailed,
+                      ToolEffect::kUnknown);
         } else if constexpr (std::same_as<T, bash_kernel::Aborted>) {
-          return fail("Command aborted", pike::ErrorCode::kCancelled);
+          return fail("Command aborted", pike::ErrorCode::kCancelled,
+                      ToolEffect::kUnknown);
         } else if constexpr (std::same_as<T, bash_kernel::SpawnFailed>) {
-          return fail(s.detail.empty()
-                          ? std::string{"bash: failed to spawn subprocess"}
-                          : s.detail);
+          return fail(
+              s.detail.empty() ? std::string{"bash: failed to spawn subprocess"}
+                               : s.detail,
+              pike::ErrorCode::kToolExecutionFailed, ToolEffect::kNotStarted);
         } else if constexpr (std::same_as<T, bash_kernel::Signaled>) {
           const std::string sig_name = !s.signal_name.empty()
                                            ? s.signal_name
                                            : bash_kernel::SignalName(s.signal);
           return fail("Command terminated by signal " + sig_name + " (" +
-                      std::to_string(128 + s.signal) + ")");
+                          std::to_string(128 + s.signal) + ")",
+                      pike::ErrorCode::kToolExecutionFailed,
+                      ToolEffect::kUnknown);
         } else {
           static_assert(false, "unhandled ExecutionStop alternative");
         }
@@ -433,7 +464,8 @@ pike::Task<ToolOutcome> RunBashForScript(pike::WeakHandle<ImplT> owner,
             ImplT* cur = owner.Get();
             if (cur == nullptr) {
               if (done) {
-                done(bash_kernel::BashOutcome{.stop = bash_kernel::Aborted{}});
+                done(pike::Fail(pike::ErrorCode::kCancelled,
+                                "Operation aborted"));
               }
               return {};
             }
@@ -509,15 +541,17 @@ std::vector<detail::ApprovedTarget> RejectStaleTargets(
 template <typename ImplT, typename WorkFn>
 pike::Task<ToolOutcome> RunMultiFileWork(
     pike::WeakHandle<ImplT> owner, pike::OffloadPool* pool, ToolCallRequest req,
-    pike::CancelToken token, WorkFn work,
+    pike::CancelToken token, WorkFn work, bool is_read_only,
     std::vector<std::string>* deferred_observed = nullptr) {
   pike::Result<detail::MultiFileOutcome> done =
       pool == nullptr ? work()
                       : co_await pool->Run(std::move(work), std::move(token));
   if (!done.has_value()) {
     co_return detail::UnwrapOffloadedOutcome(
-        req, std::unexpected(std::move(done.error())));
+        req, std::unexpected(std::move(done.error())),
+        is_read_only ? ToolEffect::kDefinitelyNoEffect : ToolEffect::kUnknown);
   }
+  const bool had_observed = !done->observed_paths.empty();
   if (deferred_observed != nullptr) {
     *deferred_observed = std::move(done->observed_paths);
   } else if (auto* cur = owner.Get(); cur != nullptr) {
@@ -525,7 +559,14 @@ pike::Task<ToolOutcome> RunMultiFileWork(
       cur->RecordObservedFile(path);
     }
   }
-  co_return std::move(done->outcome);
+  ToolOutcome out = std::move(done->outcome);
+  if (is_read_only) {
+    out.effect = ToolEffect::kDefinitelyNoEffect;
+  } else {
+    out.effect = (out.success && had_observed) ? ToolEffect::kTookEffect
+                                               : ToolEffect::kUnknown;
+  }
+  co_return out;
 }
 
 template <typename ImplT>
@@ -631,14 +672,16 @@ ToolPipeline::Impl::PrepareTarget(ToolCallRequest request,
   }
   auto fail = [&](pike::Error error) {
     return std::unexpected(detail::PrepareFailure{
-        .outcome = detail::FailOutcome(request, std::move(error))});
+        .outcome = detail::FailOutcome(request, std::move(error), {},
+                                       ToolEffect::kNotStarted)});
   };
   auto fail_arguments = [&](pike::Error error, std::string_view schema) {
     return std::unexpected(detail::PrepareFailure{
         .outcome = detail::FailOutcome(
             request, std::move(error),
             schema.empty() ? std::string{}
-                           : "Expected inputSchema:\n" + std::string{schema}),
+                           : "Expected inputSchema:\n" + std::string{schema},
+            ToolEffect::kNotStarted),
         .invalid_arguments = true,
     });
   };
@@ -701,7 +744,8 @@ ToolPipeline::Impl::PrepareCall(const ToolCallRequest& request,
                                 bool declared) const {
   auto fail = [&](pike::Error error) {
     return std::unexpected(detail::PrepareFailure{
-        .outcome = detail::FailOutcome(request, std::move(error))});
+        .outcome = detail::FailOutcome(request, std::move(error), {},
+                                       ToolEffect::kNotStarted)});
   };
   if (config_error.has_value()) return fail(*config_error);
   if (result_for == detail::ResultFor::kScript) {
@@ -793,7 +837,7 @@ ToolPipeline::Impl::PrepareCallWhenReady(pike::WeakHandle<Impl> owner,
   }
   if (impl == nullptr || token.IsCancelled()) {
     co_return std::unexpected(
-        detail::PrepareFailure{.outcome = CancelledOutcome(request)});
+        detail::PrepareFailure{.outcome = NotStartedCancelledOutcome(request)});
   }
   co_return impl->PrepareCall(request, result_for, declared);
 }
@@ -988,7 +1032,7 @@ pike::Task<ToolOutcome> RunToolSearchBody(pike::WeakHandle<ImplT> owner,
                                           const detail::ValidatedCall& call,
                                           pike::CancelToken token) {
   ImplT* impl = owner.Get();
-  if (impl == nullptr) co_return CancelledOutcome(call.request);
+  if (impl == nullptr) co_return NotStartedCancelledOutcome(call.request);
   const auto& args = std::get<detail::ToolSearchArgs>(call.args);
   std::vector<std::string> pending;
   if (impl->pending_namespaces_provider && impl->namespace_ready_waiter) {
@@ -996,7 +1040,7 @@ pike::Task<ToolOutcome> RunToolSearchBody(pike::WeakHandle<ImplT> owner,
     pending = provider();
     impl = owner.Get();
     if (impl == nullptr || token.IsCancelled()) {
-      co_return CancelledOutcome(call.request);
+      co_return NotStartedCancelledOutcome(call.request);
     }
   }
   const auto wanted =
@@ -1012,7 +1056,7 @@ pike::Task<ToolOutcome> RunToolSearchBody(pike::WeakHandle<ImplT> owner,
         []() { return false; }, token);
     impl = owner.Get();
     if (impl == nullptr || token.IsCancelled()) {
-      co_return CancelledOutcome(call.request);
+      co_return NotStartedCancelledOutcome(call.request);
     }
   }
   co_return ExecuteToolSearch(*impl, call.request, args, wanted);
@@ -1027,7 +1071,7 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
   const bool for_script = ctx.result_for == detail::ResultFor::kScript;
   Impl* impl = owner.Get();
   if (impl == nullptr || token.IsCancelled()) {
-    co_return CancelledOutcome(call.request);
+    co_return NotStartedCancelledOutcome(call.request);
   }
   const auto route = RouteFor(call, ctx.result_for);
   if (call.dynamic &&
@@ -1036,15 +1080,19 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
         call.request,
         MakeError(ErrorCode::kToolValidationFailed,
                   "tool '" + call.request.name +
-                      "' changed during approval; retry the call"));
+                      "' changed during approval; retry the call"),
+        {}, ToolEffect::kNotStarted);
   }
   if (auto status = impl->CheckToolCallable(call.request.name, call.spec,
                                             call.dynamic.get(), route);
       !status) {
-    co_return detail::FailOutcome(call.request, std::move(status.error()));
+    co_return detail::FailOutcome(call.request, std::move(status.error()), {},
+                                  ToolEffect::kNotStarted);
   }
   if (call.dynamic) {
     const auto* dyn = call.dynamic.get();
+    const bool is_mcp_tool = dyn->mcp_server.has_value();
+    const bool is_read_only = dyn->read_only;
     auto start_fn = dyn->start;
     const ToolCallRequest req = call.request;
     const std::shared_ptr<void> watch =
@@ -1053,16 +1101,19 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
             : nullptr;
     co_return co_await AwaitAsyncTool(
         req,
-        [start_fn = std::move(start_fn),
-         req](SingleToolCallback done) mutable -> pike::AsyncOp {
-          return start_fn(req,
-                          [req, done = std::move(done)](
-                              pike::Result<DynamicToolResult> res) mutable {
-                            if (done)
-                              done(DynamicResultToOutcome(req, std::move(res)));
-                          });
+        [start_fn = std::move(start_fn), req, is_mcp_tool,
+         is_read_only](SingleToolCallback done) mutable -> pike::AsyncOp {
+          return start_fn(
+              req, [req, is_mcp_tool, is_read_only, done = std::move(done)](
+                       pike::Result<DynamicToolResult> res) mutable {
+                if (done) {
+                  done(DynamicResultToOutcome(req, std::move(res), is_mcp_tool,
+                                              is_read_only));
+                }
+              });
         },
-        std::move(token));
+        std::move(token), pike::AsyncCancelMode::kImmediate,
+        ToolEffect::kUnknown);
   }
 
   pike::OffloadPool* pool = impl->config.offload_pool;
@@ -1076,36 +1127,47 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
                for_script ? ScriptReadOptions(call) : ctx.read_options,
            stop = token]() -> pike::Result<ToolOutcome> {
             return detail::ExecuteRead(req, args, resolved, read_options, stop);
-          });
+          },
+          ToolEffect::kDefinitelyNoEffect);
+      out.effect = ToolEffect::kDefinitelyNoEffect;
       if (Impl* cur = owner.Get(); cur != nullptr && out.success) {
         cur->RecordObservedFile(call.resolved_path);
       }
       co_return out;
     }
-    case detail::ToolKind::kLs:
-      co_return co_await RunMaybeOffloaded(
+    case detail::ToolKind::kLs: {
+      ToolOutcome out = co_await RunMaybeOffloaded(
           pool, call.request, std::move(token),
           [req = call.request, resolved = call.resolved_path,
            limit = std::get<detail::LsParams>(call.args).limit]()
               -> pike::Result<ToolOutcome> {
             auto ls_res = detail::ExecuteLs(resolved, limit);
             return ls_res.has_value()
-                       ? detail::OkOutcome(req, std::move(*ls_res))
-                       : detail::FailOutcome(req, std::move(ls_res.error()));
-          });
+                       ? detail::OkOutcome(req, std::move(*ls_res),
+                                           ToolEffect::kDefinitelyNoEffect)
+                       : detail::FailOutcome(req, std::move(ls_res.error()), {},
+                                             ToolEffect::kDefinitelyNoEffect);
+          },
+          ToolEffect::kDefinitelyNoEffect);
+      out.effect = ToolEffect::kDefinitelyNoEffect;
+      co_return out;
+    }
     case detail::ToolKind::kWrite: {
       const auto& write_args = std::get<detail::WriteArgs>(call.args);
       if (const pike::Status stale = impl->CheckExternalModification(
               call.resolved_path, write_args.path, "overwriting");
           !stale.has_value()) {
-        co_return detail::FailOutcome(call.request, stale.error());
+        co_return detail::FailOutcome(call.request, stale.error(), {},
+                                      ToolEffect::kNotStarted);
       }
       ToolOutcome out = co_await RunMaybeOffloaded(
           pool, call.request, std::move(token),
           [req = call.request, args = write_args,
            target = call.approved_target]() -> pike::Result<ToolOutcome> {
             return detail::ExecuteWrite(req, args, target);
-          });
+          },
+          ToolEffect::kUnknown);
+      out.effect = out.success ? ToolEffect::kTookEffect : ToolEffect::kUnknown;
       RecordOrDeferWrittenFile(owner, call.resolved_path, out.success,
                                deferred_observed);
       co_return out;
@@ -1115,7 +1177,8 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
       if (const pike::Status stale = impl->CheckExternalModification(
               call.resolved_path, edit_args.path, "editing");
           !stale.has_value()) {
-        co_return detail::FailOutcome(call.request, stale.error());
+        co_return detail::FailOutcome(call.request, stale.error(), {},
+                                      ToolEffect::kNotStarted);
       }
       ToolOutcome out = co_await RunMaybeOffloaded(
           pool, call.request, std::move(token),
@@ -1123,7 +1186,14 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
            max_read =
                impl->config.max_read_bytes]() -> pike::Result<ToolOutcome> {
             return detail::ExecuteEdit(req, args, target, max_read);
-          });
+          },
+          ToolEffect::kUnknown);
+      out.effect = out.success
+                       ? ToolEffect::kTookEffect
+                       : ((out.error.code == pike::ErrorCode::kCancelled ||
+                           out.error.code == pike::ErrorCode::kIoError)
+                              ? ToolEffect::kUnknown
+                              : ToolEffect::kDefinitelyNoEffect);
       RecordOrDeferWrittenFile(owner, call.resolved_path, out.success,
                                deferred_observed);
       co_return out;
@@ -1134,7 +1204,8 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
       co_return detail::FailOutcome(
           call.request,
           pike::MakeError(pike::ErrorCode::kInternal,
-                          "tool_call must be unwrapped during validation"));
+                          "tool_call must be unwrapped during validation"),
+          {}, ToolEffect::kNotStarted);
     case detail::ToolKind::kCodemode:
       co_return co_await AwaitOwnedAsyncTool(
           std::move(owner), call.request,
@@ -1147,14 +1218,15 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
             auto host = cur.BuildCodemodeHost(parent_id, bash_env,
                                               std::move(initial_store));
             if (!weak.Alive()) {
-              done(CancelledOutcome(call.request));
+              done(NotStartedCancelledOutcome(call.request));
               return {};
             }
             return cur.codemode_executor.StartScript(
                 call.request, std::get<detail::CodemodeArgs>(call.args),
                 bash_env.session_id, std::move(host), std::move(done));
           },
-          std::move(token), pike::AsyncCancelMode::kGracefulSettle);
+          std::move(token), pike::AsyncCancelMode::kGracefulSettle,
+          ToolEffect::kUnknown);
     case detail::ToolKind::kGrep:
     case detail::ToolKind::kFind: {
       const bool is_grep = (call.spec->kind == detail::ToolKind::kGrep);
@@ -1170,11 +1242,13 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
                               pike::Result<std::string> res) mutable {
               if (!done) return;
               if (res.has_value()) {
-                done(detail::OkOutcome(req, std::move(*res)));
+                done(detail::OkOutcome(req, std::move(*res),
+                                       ToolEffect::kDefinitelyNoEffect));
               } else if (res.error().code == pike::ErrorCode::kCancelled) {
-                done(CancelledOutcome(req));
+                done(CancelledOutcome(req, ToolEffect::kDefinitelyNoEffect));
               } else {
-                done(detail::FailOutcome(req, std::move(res.error())));
+                done(detail::FailOutcome(req, std::move(res.error()), {},
+                                         ToolEffect::kDefinitelyNoEffect));
               }
             };
             return is_grep ? detail::StartGrep(
@@ -1190,7 +1264,9 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
                                  impl->config.offload_pool,
                                  impl->config.workspace_root);
           },
-          std::move(token));
+          std::move(token), pike::AsyncCancelMode::kImmediate,
+          ToolEffect::kDefinitelyNoEffect);
+      outcome.effect = ToolEffect::kDefinitelyNoEffect;
       if (Impl* cur = owner.Get();
           cur != nullptr && outcome.success && is_grep && !structured_grep) {
         bash_kernel::MaybeSpillToolOutput(outcome, outcome.content, cur->config,
@@ -1210,7 +1286,8 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
                 call.request, std::get<detail::BashArgs>(call.args),
                 ctx.bash_env, std::move(done), cur.IsActiveTool("read"));
           },
-          std::move(token), pike::AsyncCancelMode::kGracefulSettle);
+          std::move(token), pike::AsyncCancelMode::kGracefulSettle,
+          ToolEffect::kUnknown);
     case detail::ToolKind::kReadMany:
       co_return co_await RunMultiFileWork(
           std::move(owner), pool, call.request, token,
@@ -1218,7 +1295,8 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
            paths = call.read_many_paths,
            stop = token]() -> pike::Result<detail::MultiFileOutcome> {
             return detail::ExecuteReadMany(req, args, paths, stop);
-          });
+          },
+          /*is_read_only=*/true);
     case detail::ToolKind::kEditMany: {
       const auto& args = std::get<detail::EditManyArgs>(call.args);
       std::vector<detail::ApprovedTarget> targets =
@@ -1230,12 +1308,13 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
               -> pike::Result<detail::MultiFileOutcome> {
             return detail::ExecuteEditMany(req, args, targets, max_read);
           },
-          deferred_observed);
+          /*is_read_only=*/false, deferred_observed);
     }
   }
   co_return detail::FailOutcome(
       call.request,
-      pike::MakeError(pike::ErrorCode::kInternal, "unreachable tool kind"));
+      pike::MakeError(pike::ErrorCode::kInternal, "unreachable tool kind"), {},
+      ToolEffect::kNotStarted);
 }
 
 pike::Task<detail::CallResult> ToolPipeline::Impl::ExecuteCall(
@@ -1266,7 +1345,7 @@ pike::Task<detail::CallResult> ToolPipeline::Impl::ExecuteCall(
 
   Impl* impl = owner.Get();
   if (impl == nullptr || token.IsCancelled()) {
-    co_return finish(CancelledOutcome(call.request));
+    co_return finish(NotStartedCancelledOutcome(call.request));
   }
   const auto route = RouteFor(call, ctx.result_for);
   // A queued call has not been approved yet. Revalidate a refreshed definition
@@ -1279,19 +1358,21 @@ pike::Task<detail::CallResult> ToolPipeline::Impl::ExecuteCall(
       co_return finish(detail::FailOutcome(
           call.request,
           MakeError(ErrorCode::kToolValidationFailed,
-                    "tool is no longer read-only; retry the call")));
+                    "tool is no longer read-only; retry the call"),
+          {}, ToolEffect::kNotStarted));
     fresh->is_unwrapped_tool_call = call.is_unwrapped_tool_call;
     call = std::move(*fresh);
   } else if (auto status = impl->CheckToolCallable(call.request.name, call.spec,
                                                    call.dynamic.get(), route);
              !status) {
-    co_return finish(
-        detail::FailOutcome(call.request, std::move(status.error())));
+    co_return finish(detail::FailOutcome(
+        call.request, std::move(status.error()), {}, ToolEffect::kNotStarted));
   }
   if (pike::Status resolved = impl->ResolveCallTargets(call);
       !resolved.has_value()) {
-    co_return finish(
-        detail::FailOutcome(call.request, std::move(resolved.error())));
+    co_return finish(detail::FailOutcome(call.request,
+                                         std::move(resolved.error()), {},
+                                         ToolEffect::kNotStarted));
   }
   if (ctx.skip_unstarted.IsCancelled()) {
     co_return finish(detail::SkippedAfterDeclineOutcome(call.request));
@@ -1309,7 +1390,7 @@ pike::Task<detail::CallResult> ToolPipeline::Impl::ExecuteCall(
         owner, call, ctx, route, std::move(hook_gate.approval_request), token);
     impl = owner.Get();
     if (impl == nullptr || token.IsCancelled()) {
-      co_return finish(CancelledOutcome(call.request));
+      co_return finish(NotStartedCancelledOutcome(call.request));
     }
     if (hook_gate.arguments_rewritten) {
       call = std::move(hook_gate.call);
@@ -1325,7 +1406,7 @@ pike::Task<detail::CallResult> ToolPipeline::Impl::ExecuteCall(
   impl = owner.Get();
   if (impl == nullptr || token.IsCancelled()) {
     notify(ExecutionPhase::kFinished);
-    co_return finish(CancelledOutcome(call.request));
+    co_return finish(NotStartedCancelledOutcome(call.request));
   }
 
   // Either token ends the wait for approval; only `token` ends a running call.
@@ -1361,7 +1442,7 @@ pike::Task<detail::CallResult> ToolPipeline::Impl::ExecuteCall(
         outcome = detail::SkippedAfterDeclineOutcome(call.request);
       } else if (!owner.Alive() || token.IsCancelled() ||
                  gate.kind == GateOutcomeKind::kCancelled) {
-        outcome = CancelledOutcome(call.request);
+        outcome = NotStartedCancelledOutcome(call.request);
       } else {
         detail::CallResult body_res =
             co_await RunBodyAndPostToolHooks(owner, call, ctx, token);

@@ -422,7 +422,7 @@ struct JsonStruct<pike::session::ToolExecutionRecord> {
         Field("tool_call_id", &T::tool_call_id),
         Field("tool_name", &T::tool_name),
         Field("arguments_json", &T::arguments_json, {.omit_empty = true}),
-        Field("success", &T::success),
+        Field("success", &T::success), Field("effect", &T::effect),
         Field("content", &T::content, {.omit_empty = true}),
         Field("content_blocks", &T::content_blocks, {.omit_empty = true}),
         Field("error_code", &T::error_code, {.omit_empty = true}),
