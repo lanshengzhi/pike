@@ -602,14 +602,10 @@ TEST_CASE("Project Trust: hierarchy, overrides, lock contention, malformed") {
     ResolveProjectTrustOptions opts;
     bool exp;
   };
+  CHECK_FALSE(ParseDefaultProjectTrust("always").has_value());
   for (const auto& tc : {TC{"headless",
                             {.cwd = proj, .config_dir = cdir, .has_ui = false},
                             false},
-                         TC{"always",
-                            {.cwd = proj,
-                             .config_dir = cdir,
-                             .default_project_trust = DPT::kAlways},
-                            true},
                          TC{"ov true",
                             {.cwd = proj,
                              .config_dir = cdir,
@@ -620,7 +616,7 @@ TEST_CASE("Project Trust: hierarchy, overrides, lock contention, malformed") {
                             {.cwd = proj,
                              .config_dir = cdir,
                              .trust_override = false,
-                             .default_project_trust = DPT::kAlways},
+                             .default_project_trust = DPT::kAsk},
                             false}}) {
     CAPTURE(tc.lbl);
     CHECK(ResolveProjectTrust(tc.opts).trusted == tc.exp);
@@ -633,10 +629,10 @@ TEST_CASE("Project Trust: hierarchy, overrides, lock contention, malformed") {
                              .default_project_trust = DPT::kNever})
             .trusted);
   REQUIRE(store.Set(proj, TrustDecision::kUntrusted).has_value());
-  CHECK_FALSE(ResolveProjectTrust({.cwd = proj,
-                                   .config_dir = cdir,
-                                   .default_project_trust = DPT::kAlways})
-                  .trusted);
+  CHECK_FALSE(
+      ResolveProjectTrust(
+          {.cwd = proj, .config_dir = cdir, .default_project_trust = DPT::kAsk})
+          .trusted);
   REQUIRE(store.Set(proj, TrustDecision::kUndecided).has_value());
   CHECK(ResolveProjectTrust({.cwd = proj, .config_dir = cdir}).trusted);
   CheckDirectoryHasPersistedFileWithoutTempArtifacts(cdir, store.path());
@@ -666,6 +662,7 @@ TEST_CASE("Context, Skills, Prompts, Themes, and ResourceLoader discovery") {
   const std::string cdir = env.ConfigDir(), repo = env.Root() + "/repo",
                     sub = repo + "/pkg";
   CreateDirectories(repo + "/.git");
+  env.TrustProject(TrustDecision::kTrusted, repo);
 
   SUBCASE("Context Files nearest overrides and system prompt section diff") {
     WriteFileWithParents(cdir + "/AGENTS.md", "global");
@@ -977,6 +974,7 @@ TEST_CASE("Context, Skills, Prompts, Themes, and ResourceLoader discovery") {
     env.WriteUserConfig(R"({"skill_dirs":["extra-skills"]})");
     env.WriteProjectConfig(
         R"({"default_model":"proj-m","skill_dirs":["extra-skills"]})", sub);
+    env.TrustProject(TrustDecision::kUndecided, repo);
     ResourceLoader loader({.cwd = sub, .config_dir = cdir});
     auto s1 = loader.Reload();
     REQUIRE(s1.has_value());

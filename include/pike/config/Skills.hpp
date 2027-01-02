@@ -60,8 +60,8 @@ struct LoadSkillsResult {
 
 // Discovers and validates SKILL.md bundles from:
 //   - trusted `<cwd>/.pike/skills`
-//   - trusted ancestor `<dir>/.agents/skills` (up to git repo root or `/`,
-//     excluding `$HOME/.agents/skills`)
+//   - `.agents/skills` from cwd through the continuously trusted range,
+//     excluding `$HOME/.agents/skills`
 //   - `<agent-dir>/skills`
 //   - `$HOME/.agents/skills`
 //   - settings `skills` paths

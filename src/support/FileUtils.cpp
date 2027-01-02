@@ -13,6 +13,9 @@
 #include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
+#include <filesystem>
+#include <linux/openat2.h>
+#include <sys/syscall.h>
 #include <string>
 #include <string_view>
 #include <sys/stat.h>
@@ -397,6 +400,67 @@ Status VerifySecureRegularFile(const std::string& path,
         .WithSysOrHttpCode(saved);
   }
   return CheckStatSecurity(path, lst, label);
+}
+
+namespace {
+namespace fs = std::filesystem;
+
+Result<std::string> ReadError(const std::string& path, int error) {
+  return Fail(
+      error == ENOENT ? ErrorCode::kNotFound : ErrorCode::kIoError,
+      "cannot read '" + path + "': " + std::generic_category().message(error));
+}
+
+}  // namespace
+
+Result<std::string> ReadFileWithin(const std::string& root,
+                                   const std::string& path, std::size_t limit,
+                                   bool allow_alias) {
+  const UniqueFd dir{::open(root.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC)};
+  if (!dir) return ReadError(root, errno);
+  auto relative = fs::path{path}.lexically_relative(root);
+  if (allow_alias) {
+    std::error_code ec;
+    const auto target = fs::canonical(path, ec);
+    if (ec) return ReadError(path, ec.value());
+    relative = target.lexically_relative(fs::canonical(root, ec));
+    if (ec) return ReadError(root, ec.value());
+  }
+  if (relative.empty())
+    return Fail(ErrorCode::kPermissionDenied,
+                "outside resource scope: " + path);
+  const open_how how{.flags = O_PATH | O_CLOEXEC,
+                     .mode = 0,
+                     .resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS};
+  const UniqueFd target{static_cast<int>(
+      ::syscall(SYS_openat2, dir.Get(), relative.c_str(), &how, sizeof(how)))};
+  if (!target) return ReadError(path, errno);
+  struct stat info{};
+  if (::fstat(target.Get(), &info) != 0) return ReadError(path, errno);
+  if (!S_ISREG(info.st_mode) || info.st_nlink != 1) {
+    return Fail(ErrorCode::kPermissionDenied,
+                "expected a singly linked regular file: " + path);
+  }
+  // Reopen the checked inode, even if the original name was replaced.
+  const auto descriptor = "/proc/self/fd/" + std::to_string(target.Get());
+  const UniqueFd file{
+      ::open(descriptor.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK)};
+  if (!file) return ReadError(path, errno);
+  std::string content;
+  std::array<char, 8192> buffer{};
+  while (true) {
+    const auto size = ::read(file.Get(), buffer.data(), buffer.size());
+    if (size == 0) return content;
+    if (size < 0) {
+      if (errno == EINTR) continue;
+      return ReadError(path, errno);
+    }
+    if (static_cast<std::size_t>(size) > limit - content.size()) {
+      return Fail(ErrorCode::kInvalidArgument,
+                  "resource exceeds size limit: " + path);
+    }
+    content.append(buffer.data(), static_cast<std::size_t>(size));
+  }
 }
 
 Result<std::string> ReadSecureRegularFile(const std::string& path,

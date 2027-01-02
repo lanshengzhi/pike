@@ -21,11 +21,10 @@ struct ContextFile {
 // Discovers Context Files:
 //   - Per directory precedence: AGENTS.override.md > AGENTS.md > AGENTS.MD >
 //     CLAUDE.md > CLAUDE.MD (first regular file wins for that directory).
-//   - Order: `<config_dir>` first, then filesystem root down to `cwd`.
-//   - Deduplicates by path and skips main-repo files shadowed by a nested
-//     linked git worktree's own context file.
-// Always runs regardless of Project Trust (caller skips when
-// `--no-context-files` / `-nc` is set).
+//   - Order: `<config_dir>` first, then the authorized worktree range down to
+//     `cwd`. Outside Git, only the trusted cwd is eligible.
+//   - Deduplicates by path. The caller skips discovery for
+//   `--no-context-files`.
 [[nodiscard]] std::vector<ContextFile> DiscoverContextFiles(
     std::string_view cwd, std::string_view config_dir);
 

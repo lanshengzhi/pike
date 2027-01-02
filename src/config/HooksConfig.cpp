@@ -1,6 +1,7 @@
 #include "pike/config/HooksConfig.hpp"
 
 #include "pike/config/AgentPaths.hpp"
+#include "pike/support/FileUtils.hpp"
 #include "pike/support/Json.hpp"
 #include "pike/support/JsonCodec.hpp"
 #include "pike/support/Regex.hpp"
@@ -297,7 +298,13 @@ pike::Result<HooksFileLoad> ReadHooksFile(
     return HooksFileLoad{};
   }
 
-  auto raw = pike::ReadFileToString(path);
+  auto raw = source == HookSource::kProject
+                 ? pike::ReadFileWithin(std::filesystem::path{path}
+                                            .parent_path()
+                                            .parent_path()
+                                            .string(),
+                                        path, 1024U * 1024U)
+                 : pike::ReadFileToString(path);
   if (!raw.has_value()) {
     return RejectFile(fail_fast, pike::ErrorCode::kNotFound, path,
                       "failed to read hooks file: " + raw.error().message,

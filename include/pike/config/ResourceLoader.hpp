@@ -47,6 +47,7 @@ class GitIgnoreStack {
     std::vector<Rule> rules{};
   };
 
+  std::string project_root_{};
   std::vector<Layer> layers_{};
 };
 
@@ -165,8 +166,8 @@ class ResourceLoader {
   pike::Result<ResourceSnapshot> Reload();
 
   void SetSessionTrustOverride(std::optional<bool> trusted);
-  // Clears any CLI `--approve` / `--no-approve` override so an explicit
-  // `/trust` decision persists and takes effect on subsequent reloads.
+  // Clear an affirmative CLI override after a saved decision. A launch
+  // refusal remains in effect for the lifetime of the process.
   void ClearCliTrustOverride();
   void SetDisabledSkills(std::vector<std::string> disabled_skills);
   [[nodiscard]] const ResourceSnapshot& snapshot() const noexcept {

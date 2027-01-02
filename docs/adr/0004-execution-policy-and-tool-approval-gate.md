@@ -2,7 +2,7 @@
 
 - Status: accepted
 
-Project Trust controls whether Pike loads project resources. Even full tool access leaves that choice with the operator because loading a project can itself start local programs. An undecided headless workspace stays untrusted. Conversely, trusting the project grants no Tool Approval. The operator’s startup [tool exclusions](../tools.md) constrain Tool Selection even when an External Host changes Execution Policy during the session.
+[Project Trust](../configuration.md) controls automatic project resources, including Context Files and shared Skills. Discovery follows the continuous trusted range within the Git worktree. An undecided headless workspace stays untrusted. A launch refusal limits subsequent Session decisions. These rules implement L4 Q10–14 and Q601–605 and L6 Q19. Trusting a project grants no Tool Approval. The operator’s startup [tool exclusions](../tools.md) constrain Tool Selection even when an External Host changes Execution Policy during the session.
 
 ## Authorizing the operation
 

@@ -194,11 +194,10 @@ std::vector<ArgSpec> BuildPikeSpecs(RawCliOptions* o) {
         o ? &o->use_theme_arg : nullptr),
       b("--no-themes", "", "Disable theme discovery and loading",
         sp ? &sp->no_themes : nullptr),
-      ArgSpec::FlagCb(
-          "--approve", trust(true), "-a",
-          "Trust project-local configuration and resources for this run"),
+      ArgSpec::FlagCb("--approve", trust(true), "-a",
+                      "Trust the current directory for this run"),
       ArgSpec::FlagCb("--no-approve", trust(false), "-na",
-                      "Ignore project-local files for this run"),
+                      "Block project resources for this run, including /trust"),
       ArgSpec{
           .long_name = "--daemon",
           .value_name = "auto|on|off",

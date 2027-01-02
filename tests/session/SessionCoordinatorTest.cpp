@@ -628,6 +628,9 @@ TEST_CASE(
   for (const std::string* repo : {&repo_a, &repo_b}) {
     CreateDirectories(*repo + "/.git");
     CreateDirectories(*repo + "/packages/app");
+    REQUIRE(config::ProjectTrustStore{config_dir}
+                .Set(*repo, config::TrustDecision::kTrusted)
+                .has_value());
     WriteFileWithParents(*repo + "/AGENTS.md", "SHARED_PROJECT_RULES\n");
     WriteFileWithParents(
         *repo + "/.agents/skills/shared/SKILL.md",
@@ -640,15 +643,13 @@ TEST_CASE(
 
   auto run = [&](ToolPipeline& pipe, const std::string& cwd,
                  const char* session_id) {
-    auto session =
-        OpenInMemorySession(loop, models, pipe, session_id,
-                            {.model = "mock-model",
-                             .resources = config::ResourceLoaderOptions{
-                                 .cwd = cwd,
-                                 .config_dir = config_dir,
-                                 .project_trust_override = true,
-                                 .no_prompt_templates = true,
-                                 .no_themes = true}});
+    auto session = OpenInMemorySession(
+        loop, models, pipe, session_id,
+        {.model = "mock-model",
+         .resources = config::ResourceLoaderOptions{.cwd = cwd,
+                                                    .config_dir = config_dir,
+                                                    .no_prompt_templates = true,
+                                                    .no_themes = true}});
     REQUIRE(PromptSync(loop, *session, "hello").has_value());
   };
   run(pipe_a, cwd_a, "cwd-prefix-a");
@@ -1141,10 +1142,8 @@ TEST_CASE("SessionCoordinator: settings and async resource interrupts") {
     auto c = OpenInMemorySession(
         loop, rt, pipe, "s-offload",
         {.model = "mock-model",
-         .resources =
-             config::ResourceLoaderOptions{.cwd = ws.Path(),
-                                           .config_dir = cd.Path(),
-                                           .project_trust_override = false},
+         .resources = config::ResourceLoaderOptions{.cwd = ws.Path(),
+                                                    .config_dir = cd.Path()},
          .offload_pool = pool->get()});
     REQUIRE(
         SubmitAndWaitPatch<ResourcesReloaded>(

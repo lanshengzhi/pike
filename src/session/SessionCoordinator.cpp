@@ -287,6 +287,8 @@ ReadModelBase BuildInitialReadModel(
   if (config.resources) {
     pike::config::ResourceLoaderOptions opts = *config.resources;
     if (!history.cwd().empty() && opts.cwd != history.cwd()) {
+      if (opts.project_trust_override == true)
+        opts.project_trust_override.reset();
       opts.cwd = std::string{history.cwd()};
     }
     ApplyHooksToResourceOptions(config, opts);
@@ -2387,6 +2389,10 @@ void SessionCoordinator::Impl::PublishSessionReplaced(
     if (!next_cwd.empty() && (resource_loader || config.resources)) {
       auto opts =
           resource_loader ? resource_loader->options() : *config.resources;
+      if (opts.project_trust_override == true) {
+        opts.project_trust_override.reset();
+        if (config.resources) config.resources->project_trust_override.reset();
+      }
       opts.cwd = std::string{next_cwd};
       if (config.resources) {
         config.resources->cwd = opts.cwd;
@@ -3484,6 +3490,13 @@ Result<void> SessionCoordinator::Impl::SubmitSwitchBranch(
 Result<void> SessionCoordinator::Impl::SubmitSetProjectTrust(
     const SetProjectTrust& command) {
   EnsureResourceLoader();
+  if (resource_loader->options().project_trust_override == false &&
+      (command.action == ProjectTrustAction::kTrust ||
+       command.action == ProjectTrustAction::kTrustParent ||
+       command.action == ProjectTrustAction::kTrustSessionOnly)) {
+    return Fail(ErrorCode::kPermissionDenied,
+                "Project Trust is disabled by the launch options");
+  }
   const std::string cwd = pike::config::ResolvePath(
       !resource_loader->options().cwd.empty() ? resource_loader->options().cwd
                                               : broker.State().cwd);

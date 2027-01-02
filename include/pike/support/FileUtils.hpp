@@ -90,6 +90,14 @@ struct ExclusivePrivateFile {
     const std::string& path, std::string_view label = "file",
     std::size_t max_bytes = std::numeric_limits<std::size_t>::max());
 
+// Open a singly linked regular file below root, enforcing the limit during
+// reads. Aliases may resolve inside root only. Private inputs require a direct
+// name without symlinks beneath root.
+[[nodiscard]] Result<std::string> ReadFileWithin(const std::string& root,
+                                                 const std::string& path,
+                                                 std::size_t limit,
+                                                 bool allow_alias = true);
+
 struct WorkspaceSnapshot {
   bool readable{false};
   bool is_git_repo{false};

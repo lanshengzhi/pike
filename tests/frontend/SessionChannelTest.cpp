@@ -271,12 +271,11 @@ TEST_CASE("SessionChannel: Project Trust, /trust, /reload, replay, cwd") {
   MockProviderEnvironment env{ws, agent};
   ScopedEnv eh{"HOME", dir.Path() + "/home"},
       es{"PIKE_SESSION_DIR", dir.Path() + "/sessions"};
-  auto ch = OpenCh({.spec = {.session_mode = SessionOpenSpec::Mode::kNew,
-                             .project_trust_override = false}});
+  auto ch = OpenCh({.spec = {.session_mode = SessionOpenSpec::Mode::kNew}});
   const auto base = ch->Snapshot();
   CHECK_FALSE(base.resources.project_trusted);
   CHECK(base.resources.has_trust_requiring_resources);
-  CHECK(base.resources.context_files.size() == 1);
+  CHECK(base.resources.context_files.empty());
   CHECK(base.resources.skills.empty());
   CHECK(TotalMcpTools(base) == 0);
 
@@ -294,8 +293,7 @@ TEST_CASE("SessionChannel: Project Trust, /trust, /reload, replay, cwd") {
 
   auto fresh =
       OpenCh({.spec = {.session_mode = SessionOpenSpec::Mode::kInMemory,
-                       .no_mcp = true,
-                       .project_trust_override = false}});
+                       .no_mcp = true}});
   CHECK(fresh->Snapshot().thinking_level == "off");
   REQUIRE(fresh
               ->Submit(session::SetProjectTrust{
@@ -316,6 +314,7 @@ TEST_CASE("SessionChannel: Project Trust, /trust, /reload, replay, cwd") {
             .has_value());
   const auto live = ch->Snapshot();
   CHECK(live.resources.project_trusted);
+  CHECK(live.resources.context_files.size() == 1);
   CHECK(live.resources.skills.size() == 1);
   CHECK(TotalMcpTools(live) == 2);
   auto replayed = session::ApplyReadModelPatches(pre, patches);
