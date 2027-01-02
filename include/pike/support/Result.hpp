@@ -96,7 +96,13 @@ struct ErrorFrame {
 };
 
 struct Error {
+  // Generate uses this optional input kind to choose its existing fallback
+  // after a rejected request. Unknown means no specific input was identified.
+  // The value is internal to retry decisions and is never rendered as text.
+  enum class RejectedInput { kUnknown, kMedia, kSchema };
+
   ErrorCode code{ErrorCode::kUnknown};
+  RejectedInput rejected_input{RejectedInput::kUnknown};
   std::int64_t sys_or_http_code{0};
   std::uint64_t retry_after_ms{0};
   bool partial_output_emitted{false};

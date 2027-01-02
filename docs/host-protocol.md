@@ -58,6 +58,8 @@ Match responses by `id`. Events and replies can interleave. A successful request
 
 Send only documented fields. Pike rejects unknown envelope fields and may ignore unknown command parameters. A malformed envelope can produce a `parse` response without an `id`. Handle `protocol_error` for handshake errors, `invalid_argument` for unsupported commands or invalid parameters, `busy` for contention and `not_found` for missing targets. Inspect `error` for details. An idle-only command during active work can also return `invalid_argument`. Preserve unfamiliar error codes. Run errors have their own spelling, for example `Cancelled`.
 
+For Gateway failures, use `error_code` for the category and `error` or `error_message` for the failed step and available HTTP status, recognized code and retry delay. These diagnostics follow the same [Gateway error rules](usage.md#gateway-errors) as the CLI and TUI.
+
 ## Initialization
 
 **Stdio.** Start `pike --mode host` with the desired workspace, model, resources and persistence options. The process opens the session before reading input. Broken `mcp.json` content fails this startup with exit `2` before any frame is written (see [MCP](#mcp)). Send `initialize` first. Its `params` accept `protocol_version`, `history_projection` and optional `client_name` and `client_version` strings. Sending a `session_spec` to `initialize` has no effect. The first successful response is followed by a `snapshot` event.

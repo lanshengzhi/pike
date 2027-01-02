@@ -1,5 +1,6 @@
 #include "ActiveHttpStreams.hpp"
 #include "AiInternal.hpp"
+#include "GatewayErrors.hpp"
 #include "pike/support/Json.hpp"
 #include "pike/support/JsonCodec.hpp"
 #include "pike/support/LifetimeGuard.hpp"
@@ -10,7 +11,6 @@
 
 #include <algorithm>
 #include <array>
-#include <charconv>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -204,134 +204,6 @@ void WriteToolContentField(pike::json::Writer& w, std::string_view key,
   w.EndArray();
 }
 
-// ---- Error classification, pricing, and HTTP SSE lifecycle ----
-
-constexpr std::string_view kContextLengthExceeded = "context_length_exceeded";
-
-bool IsContextOverflow(pike::json::View error) {
-  if (error.GetString("code") != kContextLengthExceeded) return false;
-  // A generic invalid request can carry a specific context error. A different
-  // failure category makes the evidence ambiguous, so do not resend.
-  for (const auto field : {"type", "status"}) {
-    const auto category = error.GetString(field).value_or("");
-    if (!category.empty() && category != kContextLengthExceeded &&
-        category != "invalid_request_error" && category != "invalid_request" &&
-        category != "bad_request" && category != "INVALID_ARGUMENT") {
-      return false;
-    }
-  }
-  return true;
-}
-
-std::uint64_t ParseRetryAfterMs(
-    std::span<const pike::HttpHeader> headers) noexcept {
-  if (const auto ms_hdr = pike::FindHttpHeader(headers, "retry-after-ms")) {
-    const auto t = TrimAscii(*ms_hdr);
-    std::uint64_t ms = 0;
-    const auto [ptr, ec] = std::from_chars(t.data(), t.data() + t.size(), ms);
-    if (ec == std::errc{} && ptr == t.data() + t.size()) return ms;
-  }
-  if (const auto sec_hdr = pike::FindHttpHeader(headers, "retry-after")) {
-    const auto t = TrimAscii(*sec_hdr);
-    double secs = 0.0;
-    const auto [ptr, ec] = std::from_chars(t.data(), t.data() + t.size(), secs);
-    if (ec == std::errc{} && ptr == t.data() + t.size() && secs > 0.0 &&
-        std::isfinite(secs)) {
-      return static_cast<std::uint64_t>(std::ceil(secs * 1000.0));
-    }
-  }
-  return 0;
-}
-
-pike::Error ClassifyStreamErrorFields(pike::json::View error,
-                                      std::string_view fallback_message,
-                                      std::string_view provider_name) {
-  const auto type_or_code =
-      FirstNonEmptyStr(error, {"code", "type", "status"}).value_or("");
-  const auto message = error.GetString("message").value_or(fallback_message);
-  const std::string lt = ToLowerAscii(type_or_code);
-  pike::ErrorCode code = pike::ErrorCode::kUpstreamServerError;
-  if (IsContextOverflow(error)) {
-    code = pike::ErrorCode::kContextLengthExceeded;
-  } else if (lt.find("rate_limit") != std::string::npos ||
-             lt.find("overloaded") != std::string::npos ||
-             lt.find("resource_exhausted") != std::string::npos ||
-             lt.find("too_many_requests") != std::string::npos) {
-    code = pike::ErrorCode::kRateLimited;
-  } else if (lt.find("auth") != std::string::npos ||
-             lt.find("permission") != std::string::npos ||
-             lt.find("api_key") != std::string::npos ||
-             lt.find("unauthenticated") != std::string::npos) {
-    code = pike::ErrorCode::kAuthError;
-  } else if (lt.find("invalid_request") != std::string::npos ||
-             lt.find("invalid_argument") != std::string::npos ||
-             lt.find("bad_request") != std::string::npos) {
-    code = pike::ErrorCode::kInvalidArgument;
-  }
-  std::string msg = std::string{provider_name} + " error";
-  if (!type_or_code.empty()) msg += " (" + std::string{type_or_code} + ")";
-  if (!message.empty()) msg += ": " + std::string{message};
-  return pike::MakeError(code, std::move(msg));
-}
-
-pike::Error ClassifyProviderError(long http_status, std::string_view body,
-                                  std::uint64_t retry_after_ms,
-                                  std::string_view provider_name) {
-  std::string err_type, err_msg;
-  bool context_overflow = false;
-  if (const auto parsed = pike::json::ParseDoc(TrimAscii(body))) {
-    const auto root = parsed->Root();
-    pike::json::View err_obj{};
-    if (root.IsObject()) {
-      err_obj = FindObj(root, "error");
-      if (!err_obj) err_obj = root;
-    } else if (root.IsArray() && root.Size() > 0 && root.At(0).IsObject()) {
-      err_obj = FindObj(root.At(0), "error");
-    }
-    if (err_obj) {
-      context_overflow = IsContextOverflow(err_obj);
-      err_msg = FindStr(err_obj, "message").value_or("");
-      if (const auto s =
-              FirstNonEmptyStr(err_obj, {"code", "type", "status"})) {
-        err_type = std::string{*s};
-      }
-    }
-  }
-  const std::string lt = ToLowerAscii(err_type);
-  pike::ErrorCode code = pike::ErrorCode::kUnknown;
-  if (http_status == 413 && !context_overflow) {
-    code = pike::ErrorCode::kUpstreamBadRequest;
-  } else if (http_status == 401 || http_status == 403 ||
-             lt.find("auth") != std::string::npos ||
-             lt.find("api_key") != std::string::npos ||
-             lt == "permission_denied") {
-    code = pike::ErrorCode::kAuthError;
-  } else if (http_status == 429 || http_status == 529 ||
-             lt.find("rate_limit") != std::string::npos ||
-             lt.find("overloaded") != std::string::npos ||
-             lt == "resource_exhausted") {
-    code = pike::ErrorCode::kRateLimited;
-  } else if (http_status >= 400 && http_status < 500 && context_overflow) {
-    code = pike::ErrorCode::kContextLengthExceeded;
-  } else if (http_status >= 500) {
-    code = pike::ErrorCode::kUpstreamServerError;
-  } else if (http_status >= 400 && http_status < 500) {
-    code = pike::ErrorCode::kInvalidArgument;
-  }
-  std::string msg =
-      std::string{provider_name} + " HTTP " + std::to_string(http_status);
-  if (!err_type.empty()) msg += " (" + err_type + ")";
-  const std::string_view detail_txt =
-      !err_msg.empty() ? std::string_view{err_msg} : TrimAscii(body);
-  if (!detail_txt.empty()) {
-    msg += ": ";
-    msg.append(detail_txt.substr(0, 512));
-  }
-  return pike::MakeError(code, std::move(msg))
-      .WithSysOrHttpCode(http_status)
-      .WithRetryAfterMs(retry_after_ms);
-}
-
 void ApplyPricingFallback(TokenUsage& usage,
                           const std::optional<ModelPricing>& pricing) noexcept {
   auto nn = [](std::int64_t v) { return std::max<std::int64_t>(0, v); };
@@ -502,11 +374,8 @@ class StreamingProtocolAdapter final : public detail::InternalProviderAdapter {
 
     auto dec = std::make_shared<typename Traits::Decoder>(
         std::move(on_event), config_.pricing, config_.max_sse_buffer_bytes);
-    const std::string label = !spec.display_name.empty()
-                                  ? std::string{spec.display_name}
-                                  : config_.provider_name;
     return streams_.StartSseStream(
-        std::move(req), label,
+        std::move(req), GatewayStage::kInference,
         [dec](const pike::SseParser::Event& ev) {
           return dec->FeedSseEvent(ev);
         },
@@ -657,8 +526,13 @@ class OpenAiChatDecoder {
                                  : doc.error().message));
     }
     const auto root = doc->Root();
-    if (const auto err = FindObj(root, "error")) {
-      return std::unexpected(MapStreamError(err));
+    const auto error = root.Find("error");
+    if ((error && !error.IsNull()) || event.name == "error" ||
+        root.GetString("type") == "error") {
+      const auto err = FindObj(root, "error");
+      return std::unexpected(
+          GatewayStreamError(err ? err : root, ErrorCode::kUpstreamBadRequest)
+              .WithPartialOutputEmitted(emitted_any_));
     }
     if (const auto rm = root.GetString("model"); rm && !rm->empty()) {
       response_model_ = std::string{*rm};
@@ -699,35 +573,13 @@ class OpenAiChatDecoder {
     std::string id{}, name{}, arguments{};
   };
 
-  [[nodiscard]] pike::Error MapStreamError(pike::json::View err) const {
-    const std::string_view code = err.GetString("code").value_or("");
-    const std::string_view type = err.GetString("type").value_or("");
-    ErrorCode mapped = type == "server_error" ? ErrorCode::kUpstreamServerError
-                                              : ErrorCode::kUpstreamBadRequest;
-    constexpr std::array<std::pair<std::string_view, ErrorCode>, 5> kErrs = {{
-        {"invalid_api_key", ErrorCode::kAuthError},
-        {"rate_limit_exceeded", ErrorCode::kRateLimited},
-        {"slow_down", ErrorCode::kRateLimited},
-        {"insufficient_quota", ErrorCode::kUpstreamBadRequest},
-        {"credit_balance_exhausted", ErrorCode::kUpstreamBadRequest},
-    }};
-    if (IsContextOverflow(err)) mapped = ErrorCode::kContextLengthExceeded;
-    for (const auto& [k, v] : kErrs) {
-      if (code == k) mapped = v;
-    }
-    return pike::MakeError(mapped,
-                           FindStr(err, "message").value_or("upstream error"))
-        .WithPartialOutputEmitted(emitted_any_);
-  }
-
   static pike::Result<FinishReason> ParseFinishReason(std::string_view fr) {
     if (fr == "stop") return FinishReason::kStop;
     if (fr == "length") return FinishReason::kLength;
     if (fr == "tool_calls") return FinishReason::kToolCalls;
     if (fr == "content_filter") return FinishReason::kContentFilter;
-    return pike::Fail(
-        pike::ErrorCode::kProtocolError,
-        "Unknown OpenAI finish_reason: '" + std::string{fr} + "'");
+    return pike::Fail(pike::ErrorCode::kProtocolError,
+                      "Unknown OpenAI finish_reason");
   }
 
   pike::Status ApplyDelta(pike::json::View d) {
@@ -972,9 +824,9 @@ class OpenAiChatDecoder {
       if (reason == FinishReason::kLength) continue;
       if (p.arguments.empty()) p.arguments = "{}";
       if (!pike::json::ParseDoc(p.arguments)) {
-        return pike::Fail(pike::ErrorCode::kParseError,
-                          "Tool call '" + p.name +
-                              "' arguments are not valid JSON: " + p.arguments)
+        return pike::Fail(
+                   pike::ErrorCode::kParseError,
+                   "OpenAI stream tool call arguments are not valid JSON")
             .WithPartialOutputEmitted(true);
       }
     }
@@ -1068,7 +920,7 @@ class AnthropicDecoder final : public StreamDecoderBase {
     if (type == "error") {
       const auto e = FindObj(obj, "error");
       return std::unexpected(
-          ClassifyStreamErrorFields(e, "Anthropic stream error", "Anthropic")
+          GatewayStreamError(e, ErrorCode::kUpstreamServerError)
               .WithPartialOutputEmitted(emitted_any_));
     }
     if (type == "message_start") {
@@ -1808,7 +1660,8 @@ class OpenAiResponsesDecoder final : public StreamDecoderBase {
     PIKE_ASSIGN_OR_RETURN(auto doc, ParseSseJson(sse.data, "OpenAI Responses"));
     const auto obj = doc.Root();
     const std::string type = FindStr(obj, "type").value_or(sse.name);
-    if (type == "error") {
+    const auto error = obj.Find("error");
+    if (type == "error" || sse.name == "error" || (error && !error.IsNull())) {
       const auto e = FindObj(obj, "error");
       return FailInner(e ? e : obj);
     }
@@ -1816,9 +1669,7 @@ class OpenAiResponsesDecoder final : public StreamDecoderBase {
       if (const auto r = FindObj(obj, "response")) {
         if (const auto e = FindObj(r, "error")) return FailInner(e);
       }
-      return pike::Fail(pike::ErrorCode::kUpstreamServerError,
-                        "OpenAI response failed")
-          .WithPartialOutputEmitted(emitted_any_);
+      return FailInner({});
     }
     if (type == "response.output_text.delta") {
       if (const auto p = FindStr(obj, "delta"); p && !p->empty()) {
@@ -1884,7 +1735,7 @@ class OpenAiResponsesDecoder final : public StreamDecoderBase {
 
   pike::Status FailInner(pike::json::View e) const {
     return std::unexpected(
-        ClassifyStreamErrorFields(e, "OpenAI Responses stream error", "OpenAI")
+        GatewayStreamError(e, ErrorCode::kUpstreamServerError)
             .WithPartialOutputEmitted(emitted_any_));
   }
 
@@ -2054,8 +1905,7 @@ class OpenAiResponsesDecoder final : public StreamDecoderBase {
     if (const auto status = r.GetString("status");
         status && *status != (incomplete ? "incomplete" : "completed")) {
       return pike::Fail(pike::ErrorCode::kProtocolError,
-                        "OpenAI terminal event reported unexpected status: " +
-                            std::string{*status});
+                        "OpenAI terminal event reported unexpected status");
     }
     const auto inc = FindObj(r, "incomplete_details");
     if (!incomplete) {
@@ -2546,7 +2396,7 @@ class GeminiDecoder final : public StreamDecoderBase {
     const auto obj = doc.Root();
     if (const auto e = FindObj(obj, "error")) {
       return std::unexpected(
-          ClassifyStreamErrorFields(e, "Gemini stream error", "Gemini")
+          GatewayStreamError(e, ErrorCode::kUpstreamServerError)
               .WithPartialOutputEmitted(emitted_any_));
     }
     if (const auto mv = obj.GetString("modelVersion"); mv && !mv->empty()) {

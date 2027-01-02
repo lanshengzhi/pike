@@ -118,12 +118,9 @@ pike::Result<OAuthCredentialData> ParseOAuthRefreshResponse(
     std::string_view provider_name, const OAuthCredentialData& prev,
     const pike::HttpResponse& resp, std::int64_t now_unix_sec) {
   if (resp.http_status < 200 || resp.http_status >= 300) {
-    const std::string_view excerpt = pike::TrimAscii(resp.body).substr(0, 256);
-    std::string message =
-        "OAuth token refresh failed for provider '" +
-        std::string{provider_name} + "' (HTTP " +
-        std::to_string(resp.http_status) + ")" +
-        (excerpt.empty() ? std::string{} : (": " + std::string{excerpt}));
+    std::string message = "OAuth token refresh failed for provider '" +
+                          std::string{provider_name} + "' (HTTP " +
+                          std::to_string(resp.http_status) + ")";
     if (resp.http_status == 400 || resp.http_status == 401 ||
         resp.http_status == 403) {
       message = pike::StrCat({message, ". Sign in again with 'pike provider ",

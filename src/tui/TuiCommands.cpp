@@ -1509,24 +1509,29 @@ void TuiController::RefreshModelsAsync() {
       },
       [in_sync](TuiController& self,
                 pike::Result<pike::ai::CatalogRefreshReport> res) {
+        std::string warning;
         if (!res) {
-          self.SetPersistentStatus("model refresh failed: " +
-                                   res.error().message);
+          warning = res.error().message;
+        } else {
+          for (const auto& provider : res->providers) {
+            if (provider.outcome != pike::ai::ProviderRefreshOutcome::kFailed)
+              continue;
+            if (!warning.empty()) warning += " | ";
+            warning += provider.provider + " " + provider.error_message;
+          }
         }
+        if (!warning.empty()) self.SetPersistentStatus(warning);
         if (*in_sync) return;
         auto avail = self.BuildAvailableModelsList();
+        const bool success = warning.empty();
         if (self.overlays_.ActiveKind() == OverlayKind::kModel) {
-          self.overlays_.RefreshModel(
-              std::move(avail), self.ScopedModelInfos(), "", res.has_value(),
-              res ? ""
-                  : ("Could not refresh model catalogs: " +
-                     res.error().message));
+          self.overlays_.RefreshModel(std::move(avail), self.ScopedModelInfos(),
+                                      "", success, std::move(warning));
           self.Render();
         } else if (self.overlays_.ActiveKind() == OverlayKind::kScopedModels) {
           self.overlays_.RefreshScopedModels(
-              std::move(avail),
-              res ? "" : "Model refresh failed; showing cached models.",
-              res ? ThemeToken::kSuccess : ThemeToken::kWarning);
+              std::move(avail), std::move(warning),
+              success ? ThemeToken::kSuccess : ThemeToken::kWarning);
           self.Render();
         }
       });

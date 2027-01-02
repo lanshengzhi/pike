@@ -6,6 +6,8 @@ The Model Catalog gives operators a usable view even when a provider is unreacha
 
 A provider can be ready locally and still refuse a request. Catalog entries carry Metadata Provenance because a declared limit, a discovered value and a family estimate warrant different confidence. An unknown capability leaves support unresolved. Credential selection follows [ADR-0015](0015-provider-credential-order.md).
 
+Gateway errors can echo credentials and prompts. AI classifies failures before publishing them to discovery, inference and summary callers. Only recognized codes, validated status and retry facts, and Pike's own description of the failed step and category are diagnostic inputs. See [AI Q122](https://github.com/lanshengzhi/pike/issues/225#issuecomment-8209233929) and [L6 Q48–Q51](https://github.com/lanshengzhi/pike/issues/229#issuecomment-8253595416).
+
 ## Model identity and delivery
 
 Different providers can offer the same model ID with different capabilities and prices. Pike qualifies catalog identities by provider, even though the CLI accepts shorthand and partial matches. The selected route and model describe what Pike requests. A model name reported in a response is separate evidence. Neither establishes which upstream deployment handled the request.

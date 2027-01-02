@@ -1,4 +1,5 @@
 #include "AiInternal.hpp"
+#include "GatewayErrors.hpp"
 #include "pike/support/FileUtils.hpp"
 #include "pike/support/Json.hpp"
 #include "pike/support/JsonCodec.hpp"
@@ -311,10 +312,7 @@ bool GeminiSupportsGenerateContent(pike::json::View obj) {
 
 std::optional<std::vector<ParsedCatalogEntry>> ParseRemoteCatalogPayload(
     std::string_view provider_name, ProviderProtocol protocol,
-    std::string_view body) {
-  const auto parsed = pike::json::ParseDoc(body);
-  if (!parsed) return std::nullopt;
-  const auto root = parsed->Root();
+    pike::json::View root) {
   pike::json::View arr{};
   if (root.IsArray()) {
     arr = root;
@@ -1034,7 +1032,7 @@ bool CatalogEngine::ApplyRefreshResponse(
     slot.error_message = std::move(msg);
     return false;
   };
-  if (!resp) return fail(resp.error().message);
+  if (!resp) return fail("Gateway Model Discovery " + resp.error().message);
   slot.http_status = resp->http_status;
   if (resp->http_status == 304) {
     auto it = remote_by_provider_.find(prov_name);
@@ -1052,9 +1050,17 @@ bool CatalogEngine::ApplyRefreshResponse(
     slot.model_count = AssembleProviderModels(prov_name, route).size();
     return true;
   }
-  if (resp->http_status < 200 || resp->http_status >= 300) {
-    return fail("remote /models returned HTTP " +
-                std::to_string(resp->http_status));
+  const auto doc = pike::json::ParseDoc(resp->body);
+  const auto root = doc ? doc->Root() : pike::json::View{};
+  const auto error = root.Find("error");
+  if (resp->http_status < 200 || resp->http_status >= 300 ||
+      (error && !error.IsNull())) {
+    auto failure = proto_detail::GatewayHttpError(
+        proto_detail::GatewayStage::kDiscovery, resp->http_status, root);
+    proto_detail::AddGatewayResponseFacts(
+        failure, resp->http_status,
+        proto_detail::ParseRetryAfterMs(resp->headers));
+    return fail(std::move(failure.message));
   }
   if (resp->truncated) {
     return fail("remote /models response exceeded maximum buffer size");
@@ -1064,9 +1070,9 @@ bool CatalogEngine::ApplyRefreshResponse(
                 "' for provider '" + prov_name + "'");
   }
   auto parsed = catalog_detail::ParseRemoteCatalogPayload(
-      prov_name, *route.protocol, resp->body);
+      prov_name, *route.protocol, root);
   if (!parsed) {
-    return fail("remote /models response is not a valid model list JSON");
+    return fail("Gateway Model Discovery returned an invalid /models response");
   }
   ProviderRemoteState next{
       .endpoint_url = endpoint_url,

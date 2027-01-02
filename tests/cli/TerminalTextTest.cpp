@@ -186,16 +186,29 @@ TEST_CASE("Terminal text: daemon attachment flushes the last partial line") {
 TEST_CASE("Terminal text: Gateway errors follow the stderr destination") {
   TerminalFixture cli;
   const auto env = cli.Script("");
-  WriteFile(cli.Root() + "/reply.sse", "data: {\"error\":{\"message\":\"start" +
-                                           std::string{kJsonCodes} +
-                                           "end\"}}\n\n");
+  WriteFile(
+      cli.Root() + "/reply.sse",
+      "data: {\"error\":{\"code\":\"invalid_api_key\",\"message\":\"start" +
+          std::string{kJsonCodes} + "end\"}}\n\n");
   const std::vector<std::string> args{"-p", "hi"};
   const auto pipe = RunPike(args, env, cli.Root());
   CHECK(pipe.exit_code == 1);
-  CHECK(pipe.stderr_text.contains("start" + kCodes + "end"));
+  CHECK(pipe.stderr_text.contains("invalid_api_key"));
+  CHECK_FALSE(pipe.stderr_text.contains("start"));
   const auto bytes = cli.Run(args, env, 1);
   CheckCliBytes(bytes);
-  CHECK(bytes.contains("startend"));
+  CHECK(bytes.contains("invalid_api_key"));
+  CHECK_FALSE(bytes.contains("startend"));
+  for (const auto* mode : {"fullscreen", "regular"}) {
+    CAPTURE(mode);
+    auto p = OpenPtySession({"--tui-mode", mode}, env, cli.Root());
+    REQUIRE(p.WaitFor("type a prompt", 5000));
+    REQUIRE(p.Write("hi\r"));
+    REQUIRE(p.WaitFor("invalid_api_key", 5000));
+    FinishScreen(p);
+    CheckOutsideCodes(p.output());
+    CHECK_FALSE(p.output().contains("startend"));
+  }
 }
 
 TEST_CASE("Terminal text: both screens clean model answers before Markdown") {

@@ -70,7 +70,7 @@ std::string RedactErrorMessage(const pike::Error& err) {
       break;
     }
   }
-  // Redact obvious credential prefixes if echoed in a gateway message.
+  // Local diagnostics can still contain credentials supplied by the caller.
   for (std::string_view prefix :
        {std::string_view{"sk-"}, std::string_view{"Bearer "},
         std::string_view{"AIza"}}) {
@@ -320,29 +320,6 @@ bool IsHttp400OrBadRequest(const pike::Error& err) noexcept {
   return err.sys_or_http_code == 400 ||
          (err.sys_or_http_code == 0 &&
           err.code == pike::ErrorCode::kUpstreamBadRequest);
-}
-
-bool LooksLikeMediaRejection(const pike::Error& err) {
-  const std::string lower = pike::ToLowerAscii(err.message);
-  constexpr std::array<std::string_view, 12> kMediaHints = {
-      "image",      "vision",      "pdf",        "document",
-      "input_file", "file_data",   "image_url",  "multimodal",
-      "media_type", "inline_data", "inlinedata", "unsupported content"};
-  return std::ranges::any_of(kMediaHints, [&](std::string_view hint) {
-    return lower.find(hint) != std::string::npos;
-  });
-}
-
-bool LooksLikeSchemaRejection(const pike::Error& err) {
-  const std::string lower = pike::ToLowerAscii(err.message);
-  constexpr std::array<std::string_view, 10> kSchemaHints = {
-      "response_format",    "json_schema",      "output_config",
-      "responsejsonschema", "responsemimetype", "text.format",
-      "structured output",  "schema",           "unsupported parameter",
-      "unknown field"};
-  return std::ranges::any_of(kSchemaHints, [&](std::string_view hint) {
-    return lower.find(hint) != std::string::npos;
-  });
 }
 
 std::string BuildPromptEnforcedSchemaInstruction(
@@ -738,8 +715,9 @@ pike::Task<pike::Result<GenerateTextResponse>> RunSingleShotWithRuntime(
                                     IsHttp400OrBadRequest(err);
 
       if (can_retry_media &&
-          (LooksLikeMediaRejection(err) ||
-           (!can_retry_schema && !LooksLikeSchemaRejection(err)))) {
+          (err.rejected_input == pike::Error::RejectedInput::kMedia ||
+           (!can_retry_schema &&
+            err.rejected_input != pike::Error::RejectedInput::kSchema))) {
         force_text_only = true;
         retry_warnings.push_back(
             "Upstream rejected media attachments; retried text-only");
@@ -1359,7 +1337,10 @@ std::string FormatGenerateHelp() {
       "the value in \"json\";\n"
       "  validate full schema conformance yourself. Without \"output_schema\", "
       "--json only selects the\n"
-      "  JSON output envelope and does not require model text to be JSON.\n";
+      "  JSON output envelope and does not require model text to be JSON.\n"
+      "\nGateway errors show the failed step and category, with HTTP status,\n"
+      "recognized codes and retry delay when available. Pike omits error "
+      "bodies.\n";
   return out;
 }
 
