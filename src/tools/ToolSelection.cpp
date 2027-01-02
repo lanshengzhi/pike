@@ -62,10 +62,10 @@ bool Contains(const Names& names, std::string_view name) {
   return std::ranges::find(names, name) != names.end();
 }
 bool IsServicePattern(std::string_view pattern) {
-  constexpr std::string_view prefix = "mcp__";
-  constexpr std::string_view suffix = "__*";
-  return pattern.starts_with(prefix) && pattern.ends_with(suffix) &&
-         pattern.size() > prefix.size() + suffix.size() &&
+  constexpr std::string_view kPrefix = "mcp__";
+  constexpr std::string_view kSuffix = "__*";
+  return pattern.starts_with(kPrefix) && pattern.ends_with(kSuffix) &&
+         pattern.size() > kPrefix.size() + kSuffix.size() &&
          pattern.find('*') == pattern.size() - 1;
 }
 bool MatchesAny(const Names& patterns, std::string_view name,
