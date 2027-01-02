@@ -16,11 +16,14 @@
 #include "pike/tools/CodemodeWorker.hpp"
 #include "pike/tui/TuiApp.hpp"
 
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <sys/prctl.h>
 #include <unistd.h>
 #include <utility>
 #include <vector>
@@ -122,11 +125,37 @@ void ApplyUserHttpProxy() {
   if (user.http_proxy) ::setenv("ALL_PROXY", user.http_proxy->c_str(), 1);
 }
 
+// Marks Pike's own process as not dumpable before any file, thread or model
+// work so same-user processes (including model commands) cannot read its
+// environment or memory (L5 Q322, #259). Only an explicit CMake build option
+// leaves it dumpable for local debugging, never an environment variable.
+int ProtectOwnProcessAtStartup() {
+#if defined(PIKE_PROCESS_DUMPABLE) && PIKE_PROCESS_DUMPABLE
+  return 0;
+#else
+  if (::prctl(PR_SET_DUMPABLE, 0UL, 0UL, 0UL, 0UL) == 0) {
+    return 0;
+  }
+  const int err = errno;
+  std::fprintf(
+      stderr,
+      "Error: cannot disable process dumping to protect Pike's memory and "
+      "environment (prctl(PR_SET_DUMPABLE, 0) failed: %s); refusing to start. "
+      "Build with -DPIKE_PROCESS_DUMPABLE=ON only for local debugging.\n",
+      std::strerror(err));
+  return 2;
+#endif
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   if (pike::tools::IsCodemodeWorkerInvocation(argc, argv)) {
     return pike::tools::RunCodemodeWorkerProcess();
+  }
+
+  if (const int protect_rc = ProtectOwnProcessAtStartup(); protect_rc != 0) {
+    return protect_rc;
   }
 
   ::setenv("AI_AGENT", "pike", 1);

@@ -43,6 +43,8 @@ python3 scripts/bench/run_bench.py --suite tools --work-repo /path/to/workspace 
 
 ## Interpret a comparison
 
+By default, `pike` disables process dumping at startup so other same-user processes cannot read its memory. External process samplers therefore cannot read `/proc/<pid>/smaps_rollup` or list `/proc/<pid>/fd` for a protected `pike`: PSS samples report `None` and FD counts report `0` (CPU from `stat` and RSS from `status` still work). When PSS or FD-count metrics matter, pass `--pike-bin` a binary configured with `-DPIKE_PROCESS_DUMPABLE=ON` (see [process memory and environment](../../docs/usage.md#process-memory-and-environment)).
+
 `--compare` compares shared numeric metrics against a baseline, treating smaller values as better. A result above both `--threshold-pct` and `--threshold-abs` prints `REGRESSION` and exits 1. No shared metrics exits 2. A reported incomplete run exits 3. Harness failures propagate their own exit status.
 
 Use an idle machine and match the kernel, workload, build and provider settings. Timing and proportional set size depend on the host and its load. Check which metrics overlap before drawing conclusions from an older baseline.
