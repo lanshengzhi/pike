@@ -1839,8 +1839,13 @@ class OpenAiResponsesDecoder final : public StreamDecoderBase {
       }
     } else if (type == "response.completed" || type == "response.incomplete") {
       terminal_.Emit(type == "response.completed" ? "completed" : "incomplete");
-      if (const auto r = FindObj(obj, "response")) ApplyCompletedResponse(r);
-      return Finalize();
+      if (const auto r = FindObj(obj, "response")) {
+        PIKE_TRY(ApplyCompletedResponse(type, r));
+      } else if (type == "response.incomplete") {
+        return pike::Fail(pike::ErrorCode::kProtocolError,
+                          "OpenAI response.incomplete missing response object");
+      }
+      return CompleteTerminal();
     }
     return pike::Ok();
   }
@@ -1848,11 +1853,12 @@ class OpenAiResponsesDecoder final : public StreamDecoderBase {
   pike::Status Finalize() {
     if (finished_) return pike::Ok();
     finished_ = true;
-    for (auto& [_, fc] : calls_) {
-      completed_tools_.push_back(FinalizePendingCall(fc));
-    }
-    calls_.clear();
-    return FinalizeCommon();
+    // Unterminated HTTP EOF (no response.completed / response.incomplete) is
+    // abnormal termination; never synthesize a default stop or flush partial
+    // tool calls on it (L3a Q54, L1 §3).
+    return pike::Fail(pike::ErrorCode::kProtocolError,
+                      "OpenAI Responses stream ended without a terminal "
+                      "response event");
   }
 
  private:
@@ -2013,7 +2019,18 @@ class OpenAiResponsesDecoder final : public StreamDecoderBase {
     return pike::Ok();
   }
 
-  void ApplyCompletedResponse(pike::json::View r) {
+  pike::Status CompleteTerminal() {
+    if (finished_) return pike::Ok();
+    finished_ = true;
+    for (auto& [_, fc] : calls_) {
+      completed_tools_.push_back(FinalizePendingCall(fc));
+    }
+    calls_.clear();
+    return FinalizeCommon();
+  }
+
+  pike::Status ApplyCompletedResponse(std::string_view type,
+                                      pike::json::View r) {
     if (const auto rm = r.GetString("model"); rm && !rm->empty()) {
       response_model_ = std::string{*rm};
     }
@@ -2032,13 +2049,39 @@ class OpenAiResponsesDecoder final : public StreamDecoderBase {
       usage_.input = std::max<std::int64_t>(0, total_in - cached);
       if (auto cost = ParseUsageCost(u)) usage_.cost = std::move(cost);
     }
-    if (const auto inc = FindObj(r, "incomplete_details")) {
-      const auto reason = inc.GetString("reason").value_or("");
-      if (reason == "max_output_tokens")
-        finish_reason_ = FinishReason::kLength;
-      else if (reason == "content_filter")
-        finish_reason_ = FinishReason::kContentFilter;
+    if (const auto status = r.GetString("status")) {
+      const std::string_view expected =
+          type == "response.completed" ? "completed" : "incomplete";
+      if (*status != expected) {
+        return pike::Fail(
+            pike::ErrorCode::kProtocolError,
+            "OpenAI " + std::string{type} +
+                " event reported unexpected status: " + std::string{*status});
+      }
     }
+    const auto inc = FindObj(r, "incomplete_details");
+    if (type == "response.incomplete") {
+      if (!inc) {
+        return pike::Fail(
+            pike::ErrorCode::kProtocolError,
+            "OpenAI response.incomplete missing incomplete_details");
+      }
+      const auto reason = inc.GetString("reason").value_or("");
+      if (reason == "max_output_tokens") {
+        finish_reason_ = FinishReason::kLength;
+      } else if (reason == "content_filter") {
+        finish_reason_ = FinishReason::kContentFilter;
+      } else {
+        return pike::Fail(
+            pike::ErrorCode::kProtocolError,
+            "OpenAI response.incomplete has missing or unknown reason");
+      }
+    } else if (inc) {
+      return pike::Fail(
+          pike::ErrorCode::kProtocolError,
+          "OpenAI response.completed reported incomplete_details");
+    }
+    return pike::Ok();
   }
 
   std::map<std::size_t, PendingCall> calls_{};

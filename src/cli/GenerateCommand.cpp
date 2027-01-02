@@ -770,6 +770,7 @@ struct InvestigateRunOutcome {
   bool cancelled{false};
   bool hit_turn_limit{false};
   pike::session::RunOutcome outcome{pike::session::RunOutcome::kCompleted};
+  pike::ai::FinishReason finish_reason{pike::ai::FinishReason::kStop};
   std::string error_code{};
   std::string error_message{};
   std::string final_text{};
@@ -874,6 +875,7 @@ void HandleInvestigateEvent(InvestigateBridgeState& bridge,
           [&](const pike::session::RunFinished& fin) {
             bridge.result.finished = true;
             bridge.result.outcome = fin.outcome;
+            bridge.result.finish_reason = fin.finish_reason;
             bridge.result.error_code = fin.error_code;
             bridge.result.error_message = fin.error_message;
             auto cb = std::exchange(bridge.on_complete, {});
@@ -1054,6 +1056,23 @@ pike::Task<pike::Result<GenerateTextResponse>> RunInvestigateCoroutine(
       run_out.outcome == pike::session::RunOutcome::kAborted) {
     co_return pike::Fail(pike::ErrorCode::kCancelled,
                          "generate_text investigation aborted");
+  }
+  // Session RunOutcome stays kCompleted on length truncation or content
+  // filtering; check the final turn's finish reason so a parseable prefix of
+  // an incomplete or filtered reply cannot report success (L1 §3, #349).
+  if (!run_out.hit_turn_limit &&
+      run_out.finish_reason == pike::ai::FinishReason::kLength) {
+    co_return pike::Fail(
+        pike::ErrorCode::kProtocolError,
+        "generate_text investigation reply is incomplete: generation hit "
+        "the output token limit (finish reason: length)");
+  }
+  if (!run_out.hit_turn_limit &&
+      run_out.finish_reason == pike::ai::FinishReason::kContentFilter) {
+    co_return pike::Fail(
+        pike::ErrorCode::kProtocolError,
+        "generate_text investigation reply was refused or filtered "
+        "(finish reason: content_filter)");
   }
 
   const auto& snap = channel->Snapshot();
@@ -1290,7 +1309,7 @@ std::string FormatGenerateHelp() {
                         "deadline; gateway idle/transfer limits still apply)");
   detail::AppendHelpRow(out, "    --offline", "Disable catalog network calls");
   out +=
-      "\nStructured output:\n"
+      "\nStructured results:\n"
       "  With \"output_schema\" in a JSON request, the schema is forwarded "
       "natively and the reply must\n"
       "  be one complete JSON value (any JSON type) with only JSON whitespace "
