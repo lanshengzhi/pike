@@ -410,7 +410,7 @@ TEST_CASE(
   using namespace pike::session;
 
   SUBCASE(
-      "manual matcher vs proactive vs regex and operator instructions "
+      "manual matcher vs proactive vs alternation and operator instructions "
       "ordering across compact commands") {
     hook_pc_test::Env env;
     const std::string in_manual = env.root.Path() + "/m.jsonl";
@@ -425,7 +425,7 @@ TEST_CASE(
             hook_pc_test::ContextStdout("ONLY_PROACTIVE_CTX"), "proactive"),
         hook_pc_test::CaptureHookJson(
             "re-mo", env.root.Path(), "r.sh", in_re,
-            hook_pc_test::ContextStdout("REGEX_MO_CTX"), "^(manual|overflow)$"),
+            hook_pc_test::ContextStdout("REGEX_MO_CTX"), "manual|overflow"),
     });
     env.Open(
         {.turns = {TextTurn("a1"), TextTurn("a2"), TextTurn("S1"),
@@ -523,7 +523,7 @@ TEST_CASE(
     }
   }
 
-  SUBCASE("proactive excludes manual-only and regex ^(manual|overflow)$") {
+  SUBCASE("proactive excludes manual-only and alternation manual|overflow") {
     hook_pc_test::Env env;
     const std::string in_manual = env.root.Path() + "/m2.jsonl";
     const std::string in_pro = env.root.Path() + "/p2.jsonl";
@@ -537,7 +537,7 @@ TEST_CASE(
             hook_pc_test::ContextStdout("ONLY_PROACTIVE_CTX"), "proactive"),
         hook_pc_test::CaptureHookJson(
             "re-mo", env.root.Path(), "r2.sh", in_re,
-            hook_pc_test::ContextStdout("REGEX_MO_CTX"), "^(manual|overflow)$"),
+            hook_pc_test::ContextStdout("REGEX_MO_CTX"), "manual|overflow"),
     });
     env.Open({.turns = {UsageTurn("r1", {.input = 5000,
                                          .output = 1000,
@@ -633,11 +633,13 @@ TEST_CASE(
        .script_body =
            "printf '%s' '{\"decision\":\"deny\",\"reason\":\"please do "
            "not compact\"}'\n",
-       .warning_needle = "please do not compact"},
+       .expect_failed_status = true,
+       .warning_needle = "unsupported hook output"},
       {.name = "json_deny_with_ctx",
        .script_body = "printf '%s' '{\"decision\":\"deny\",\"reason\":\"stop\","
                       "\"additional_context\":\"CTX_FROM_DENIED_HOOK\"}'\n",
-       .warning_needle = "deny is not supported"},
+       .expect_failed_status = true,
+       .warning_needle = "unsupported hook output"},
       {.name = "exit2_stderr",
        .script_body = "echo 'exit2 compact block' >&2\nexit 2\n",
        .warning_needle = "exit2 compact block"},
@@ -649,11 +651,6 @@ TEST_CASE(
        .script_body = "printf 'this is not json'\n",
        .expect_failed_status = true,
        .warning_needle = "invalid hook stdout"},
-      {.name = "on_error_deny_downgraded",
-       .script_body = "echo 'on error deny still open' >&2\nexit 1\n",
-       .extra_fields_json = "{\"on_error\":\"deny\"}",
-       .expect_failed_status = true,
-       .warning_needle = "hook exited with code 1"},
   };
 
   for (const auto& c : cases) {
@@ -690,14 +687,6 @@ TEST_CASE(
                                    c.warning_needle));
     CHECK_FALSE(pike::test::HookAnyEntryKind(completed[0].entries, "error"));
     CHECK_FALSE(pike::test::HookAnyEntryKind(completed[0].entries, "feedback"));
-
-    if (c.name == "on_error_deny_downgraded") {
-      const auto& diags = env.C().Snapshot().resources.diagnostics;
-      CHECK(std::ranges::any_of(diags, [](const auto& d) {
-        return d.scope == "hooks" &&
-               d.message.find("downgraded to 'warn'") != std::string::npos;
-      }));
-    }
 
     const auto instrs = hook_pc_test::SummaryCustomInstructions(
         env.models->Inference().RecordedRequests(), req0);
@@ -1032,7 +1021,7 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "HookPreCompact: applies sandbox defaults, Execution Policy writable "
+    "HookPreCompact: applies explicit sandbox paths, Execution Policy writable "
     "roots, and live preset label") {
   using namespace pike::session;
   using pike::tools::ExecutionPolicy;
@@ -1051,10 +1040,12 @@ TEST_CASE(
   const std::string hook_entry = pike::test::BuildHookJsonConfig(
       "pc-sandbox", script, "manual", "",
       {{"EXTRA_DIR", extra_dir}, {"HOOK_IN", in_file}, {"HOOK_OUT", out_file}});
-  WriteFileWithParents(env.cdir + "/hooks.json",
-                       "{\"sandbox\":{\"enabled\":true,\"allow_tmp\":false},"
-                       "\"hooks\":{\"pre_compact\":[" +
-                           hook_entry + "]}}");
+  WriteFileWithParents(
+      env.cdir + "/hooks.json",
+      "{\"hooks\":{\"pre_compact\":[" +
+          hook_entry.substr(0, hook_entry.size() - 1) +
+          ",\"sandbox\":{\"enabled\":true,\"writable_paths\":[\"" + extra_dir +
+          "\"]}}]}}");
 
   SessionCoordinator::Config cfg{.model = "mock-model", .provider = "mock"};
   cfg.execution_policy = ExecutionPolicy::FullAccess({extra_dir});

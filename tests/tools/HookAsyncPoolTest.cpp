@@ -222,11 +222,6 @@ TEST_CASE(
   auto ex2 = MakeAsyncHook(ex2_script, "exit-two");
   auto w = MakeAsyncHook(fail_script, "err-warn");
   w.on_error = HookErrorPolicy::kWarn;
-  auto ig = MakeAsyncHook(fail_script, "err-ignore");
-  ig.on_error = HookErrorPolicy::kIgnore;
-  auto dn = MakeAsyncHook(fail_script, "err-deny");
-  dn.on_error = HookErrorPolicy::kDeny;
-
   HookRunner runner(loop);
   std::vector<HookStarted> started;
   std::vector<HookCompleted> completed;
@@ -234,7 +229,7 @@ TEST_CASE(
                       [&](const HookCompleted& c) { completed.push_back(c); });
 
   pike::CancelSource turn_cancel{};
-  HookRunRequest req = MakeRequest({slow, ex2, w, ig, dn}, root.Path());
+  HookRunRequest req = MakeRequest({slow, ex2, w}, root.Path());
   req.cancel_token = turn_cancel.Token();
 
   const HookRunSummary summary =
@@ -247,21 +242,16 @@ TEST_CASE(
   // already-scheduled async hooks.
   turn_cancel.Cancel();
 
-  REQUIRE(PumpUntil(loop, [&] { return completed.size() == 5U; }, 8s));
+  REQUIRE(PumpUntil(loop, [&] { return completed.size() == 3U; }, 8s));
   CHECK(pike::test::HookFileExists(marker));
-  CHECK(started.size() == 5U);
+  CHECK(started.size() == 3U);
 
   const HookCompleted* cs = FindCompletedByName(completed, "slow-notify");
   const HookCompleted* ce = FindCompletedByName(completed, "exit-two");
   const HookCompleted* cw = FindCompletedByName(completed, "err-warn");
-  const HookCompleted* ci = FindCompletedByName(completed, "err-ignore");
-  const HookCompleted* cd = FindCompletedByName(completed, "err-deny");
   REQUIRE(cs != nullptr);
   REQUIRE(ce != nullptr);
   REQUIRE(cw != nullptr);
-  REQUIRE(ci != nullptr);
-  REQUIRE(cd != nullptr);
-
   CHECK(cs->status == "completed");
   CHECK(ce->status == "completed");
   CHECK(ce->entries.empty());
@@ -269,13 +259,6 @@ TEST_CASE(
   CHECK(cw->status == "failed");
   CHECK(pike::test::HookHasEntry(cw->entries, "warning"));
   CHECK_FALSE(pike::test::HookAnyEntryKind(cw->entries, "error"));
-
-  CHECK(ci->status == "failed");
-  CHECK(ci->entries.empty());
-
-  CHECK(cd->status == "failed");
-  CHECK(pike::test::HookHasEntry(cd->entries, "error"));
-  CHECK_FALSE(pike::test::HookAnyEntryKind(cd->entries, "feedback"));
 
   // 1:1 hook_run_id pairing between HookStarted and HookCompleted.
   std::set<std::string> started_ids;

@@ -603,7 +603,7 @@ TEST_CASE(
   }
 
   SUBCASE("non-object updated_arguments is hook_error governed by on_error") {
-    // on_error default warn -> pass -> original command runs.
+    // A malformed rewrite blocks the original command.
     {
       RewriteEnv env;
       const std::string s = pike::test::WriteHookTestScript(
@@ -618,8 +618,8 @@ TEST_CASE(
       REQUIRE(env.SubmitSettled());
       const auto* r = pike::test::MustHookToolRecord(env.C().Snapshot(), "b_w");
       if (r != nullptr) {
-        CHECK(r->success);
-        CHECK(r->content.find("NONOBJ_ORIG") != std::string::npos);
+        CHECK_FALSE(r->success);
+        CHECK(r->error_code == "PermissionDenied");
       }
     }
     // on_error deny -> blocks call fail-closed.

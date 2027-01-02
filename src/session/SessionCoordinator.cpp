@@ -149,7 +149,8 @@ void ApplyHooksToResourceOptions(const SessionCoordinator::Config& config,
 }
 
 pike::Result<pike::config::LoadedHooksConfig> LoadCoordinatorInitialHooks(
-    std::string_view cwd, const SessionCoordinator::Config& config) {
+    std::string_view cwd, const SessionCoordinator::Config& config,
+    std::span<const std::string> registered) {
   const std::string resolved_cwd =
       cwd.empty() ? pike::config::ResolvePath(".") : std::string{cwd};
   std::string cfg_dir;
@@ -170,22 +171,8 @@ pike::Result<pike::config::LoadedHooksConfig> LoadCoordinatorInitialHooks(
       .project_trusted = trust.trusted,
       .no_hooks = config.no_hooks,
       .explicit_path = config.hooks_config_path,
+      .registered_tool_names = registered,
   });
-}
-
-// Hook-only open-time load for direct `SessionCoordinator::Open` callers that
-// leave `config.resources` unset. Only touches `ReadResources.diagnostics`
-// (never other default fields), and appends nothing when no hooks exist.
-std::vector<pike::config::ResourceDiagnostic> LoadInitialHookDiagnostics(
-    std::string_view cwd, const SessionCoordinator::Config& config) {
-  auto loaded = LoadCoordinatorInitialHooks(cwd, config);
-  if (!loaded.has_value()) {
-    return {{.severity = pike::config::DiagnosticSeverity::kError,
-             .scope = "hooks",
-             .path = config.hooks_config_path,
-             .message = loaded.error().message}};
-  }
-  return std::move(loaded->diagnostics);
 }
 
 ReadResources ProjectResources(
@@ -282,7 +269,8 @@ ReadModelBase BuildInitialReadModel(
     const JsonlSessionStore* store,
     std::unique_ptr<pike::config::ResourceLoader>& resource_loader,
     std::optional<pike::config::ResourceSnapshot>& current_resources,
-    SessionSettings& settings, PromptPrefix& prefix) {
+    SessionSettings& settings, PromptPrefix& prefix,
+    pike::config::LoadedHooksConfig& initial_hooks) {
   prefix.SyncBranch(history.ActiveRecordRefs(), pipeline, false);
   if (config.resources) {
     pike::config::ResourceLoaderOptions opts = *config.resources;
@@ -292,18 +280,9 @@ ReadModelBase BuildInitialReadModel(
     ApplyHooksToResourceOptions(config, opts);
     *config.resources = opts;
     resource_loader = std::make_unique<pike::config::ResourceLoader>(opts);
-    std::optional<pike::config::ResourceSnapshot> snapshot;
-    if (!opts.no_hooks && opts.hooks_config_path.empty() &&
-        config.initial_resources && config.initial_resources->cwd == opts.cwd) {
-      snapshot = std::move(*config.initial_resources);
-    } else if (auto loaded = resource_loader->Reload()) {
-      snapshot = std::move(*loaded);
-    }
-    config.initial_resources.reset();
-    if (snapshot) {
-      (void)settings.Apply(ConfigLoaded{.merged = snapshot->settings.merged});
-      current_resources = std::move(*snapshot);
-    }
+    current_resources = std::move(config.initial_resources);
+    (void)settings.Apply(
+        ConfigLoaded{.merged = current_resources->settings.merged});
   }
 
   (void)settings.Apply(
@@ -350,11 +329,7 @@ ReadModelBase BuildInitialReadModel(
     base.resources.disabled_skills = initial_disabled_skills;
     base.resources.slash_commands =
         pike::config::BuildSlashCommandRegistry({}, {}).commands;
-    auto hook_diags = LoadInitialHookDiagnostics(base.cwd, config);
-    base.resources.diagnostics.insert(
-        base.resources.diagnostics.end(),
-        std::make_move_iterator(hook_diags.begin()),
-        std::make_move_iterator(hook_diags.end()));
+    base.resources.diagnostics = std::move(initial_hooks.diagnostics);
   }
   SyncUnknownContextWindowDiagnostic(base.resources, now);
   base.execution_policy = config.execution_policy;
@@ -1310,7 +1285,7 @@ SessionCoordinator::Impl::Impl(pike::EventLoop& loop_ref,
       mcp(std::make_unique<McpRuntime>(*this)),
       broker(coord_detail::BuildInitialReadModel(
           history, models, pipeline, config, owned->store, resource_loader,
-          current_resources, settings, prefix)) {
+          current_resources, settings, prefix, owned->initial_hooks)) {
   FinishConstruction();
 }
 
@@ -1738,6 +1713,7 @@ void SessionCoordinator::Impl::EnsureResourceLoader() {
     opts.cwd = broker.State().cwd;
   }
   coord_detail::ApplyHooksToResourceOptions(config, opts);
+  opts.registered_tool_names = pipeline.AllToolNames();
   resource_loader = std::make_unique<pike::config::ResourceLoader>(opts);
 }
 
@@ -1762,28 +1738,11 @@ pike::tools::HookCommonContext SessionCoordinator::Impl::BuildHookCommonContext(
   return ctx;
 }
 
-std::vector<std::string>
-SessionCoordinator::Impl::BuildHookSandboxWritableRoots(
-    std::string_view cwd) const {
-  std::vector<std::string> roots{};
-  roots.reserve(1U + config.execution_policy.extra_roots.size());
-  if (!cwd.empty()) {
-    roots.push_back(pike::config::ResolvePath(cwd));
-  }
-  for (const auto& root : config.execution_policy.extra_roots) {
-    if (root.empty()) continue;
-    roots.push_back(pike::config::ResolvePath(root, cwd));
-  }
-  return roots;
-}
-
 void SessionCoordinator::Impl::PopulateCompactionHooks(
     CompactionRunSpec& spec, std::string_view turn_id) const {
   spec.hook_runner = hook_runner;
   spec.active_hooks = active_hooks;
   spec.hook_context = BuildHookCommonContext(turn_id);
-  spec.hook_sandbox_writable_roots =
-      BuildHookSandboxWritableRoots(spec.hook_context.cwd);
   spec.hook_artifacts_dir = pipeline.ArtifactsDir();
 }
 
@@ -1798,9 +1757,7 @@ void SessionCoordinator::Impl::SyncHooksToPipeline() {
       if (!ep.api_key_env.empty()) extra_env_unset.push_back(ep.api_key_env);
     }
   } else {
-    auto loaded =
-        coord_detail::LoadCoordinatorInitialHooks(broker.State().cwd, config);
-    if (loaded.has_value()) *next_hooks = std::move(loaded->config);
+    *next_hooks = std::move(owned->initial_hooks.config);
   }
   active_hooks = std::move(next_hooks);
   pipeline.SetHooksConfig(active_hooks);
@@ -2183,6 +2140,10 @@ void SessionCoordinator::Impl::CancelInFlightMcpWork() {
     return;
   }
   active_reload.Cancel();
+  if (!weak.Alive()) return;
+  if (auto reply = std::exchange(reload_response, {})) {
+    reply(Fail(ErrorCode::kCancelled, "resource reload cancelled"));
+  }
   if (weak.Alive()) {
     active_mcp.Cancel();
   }
@@ -3530,16 +3491,31 @@ Result<void> SessionCoordinator::Impl::SubmitSetProjectTrust(
       clear_overrides();
       break;
   }
+  if (command.action == ProjectTrustAction::kUntrust ||
+      command.action == ProjectTrustAction::kUntrustSessionOnly ||
+      command.action == ProjectTrustAction::kClear) {
+    auto retained = std::make_shared<pike::config::HooksConfig>(*active_hooks);
+    for (const auto& slot : pike::config::HookEventSlots()) {
+      std::erase_if(retained.get()->*slot.member, [](const auto& def) {
+        return def.source == pike::config::HookSource::kProject;
+      });
+    }
+    active_hooks = std::move(retained);
+    pipeline.SetHooksConfig(active_hooks);
+  }
   return SubmitReloadResources({});
 }
 
 Result<void> SessionCoordinator::Impl::SubmitReloadResources(
-    const ReloadResources& /*command*/) {
+    const ReloadResources& command) {
+  const auto weak = lifetime.Weak();
   CancelInFlightMcpWork();
+  if (!weak.Alive())
+    return Fail(ErrorCode::kCancelled, "session closed during reload");
   EnsureResourceLoader();
   if (config.offload_pool != nullptr && !config.offload_pool->IsInline()) {
-    const auto weak = lifetime.Weak();
     auto opts = resource_loader->options();
+    reload_response = command.on_validated;
     (void)active_reload.Start(
         loop,
         [this, opts = std::move(opts)](pike::CancelToken token) mutable {
@@ -3552,7 +3528,17 @@ Result<void> SessionCoordinator::Impl::SubmitReloadResources(
           if (!self) {
             return;
           }
+          auto reply = std::exchange(self->reload_response, {});
+          if (loaded) {
+            if (auto status =
+                    pike::tools::HookRunner::CheckRecursion(loaded->hooks);
+                !status) {
+              loaded = std::unexpected(status.error());
+            }
+          }
           if (!loaded) {
+            if (reply) reply(std::unexpected(loaded.error()));
+            if (!weak.Alive()) return;
             if (loaded.error().code != ErrorCode::kCancelled) {
               self->last_run_error = loaded.error();
             }
@@ -3560,11 +3546,15 @@ Result<void> SessionCoordinator::Impl::SubmitReloadResources(
             return;
           }
           self->FinishReloadWithSnapshot(std::move(*loaded));
+          if (reply) reply(Ok());
         });
     return Ok();
   }
   PIKE_ASSIGN_OR_RETURN(auto next, resource_loader->Reload());
+  PIKE_TRY(pike::tools::HookRunner::CheckRecursion(next.hooks));
+  auto reply = command.on_validated;
   FinishReloadWithSnapshot(std::move(next));
+  if (reply) reply(Ok());
   return Ok();
 }
 
@@ -3879,16 +3869,27 @@ Result<std::unique_ptr<SessionCoordinator>> SessionCoordinator::Open(
         "Session id must be non-empty, contain only alphanumeric characters, "
         "'-', '_', and '.', and start and end with an alphanumeric character");
   }
-  if (!config.no_hooks && !config.hooks_config_path.empty()) {
-    auto hooks_check = pike::config::LoadHooksConfig({
-        .cwd = spec.cwd,
-        .explicit_path = config.hooks_config_path,
-    });
-    if (!hooks_check.has_value()) {
-      return pike::Fail(hooks_check.error().code, hooks_check.error().message);
-    }
-  }
   auto owned = std::make_unique<Impl::Owned>();
+  if (config.resources) {
+    auto& opts = *config.resources;
+    coord_detail::ApplyHooksToResourceOptions(config, opts);
+    opts.registered_tool_names = pipeline.AllToolNames();
+    if (!spec.cwd.empty()) opts.cwd = spec.cwd;
+    if (!config.initial_resources ||
+        config.initial_resources->cwd != opts.cwd || opts.no_hooks ||
+        !opts.hooks_config_path.empty()) {
+      pike::config::ResourceLoader loader{opts};
+      PIKE_ASSIGN_OR_RETURN(config.initial_resources, loader.Reload());
+    }
+    PIKE_TRY(pike::tools::HookRunner::CheckRecursion(
+        config.initial_resources->hooks));
+  } else {
+    PIKE_ASSIGN_OR_RETURN(owned->initial_hooks,
+                          coord_detail::LoadCoordinatorInitialHooks(
+                              spec.cwd, config, pipeline.AllToolNames()));
+    PIKE_TRY(
+        pike::tools::HookRunner::CheckRecursion(owned->initial_hooks.config));
+  }
   if (spec.mode == SessionOpenSpec::Mode::kInMemory) {
     owned->owned_store.emplace(JsonlSessionStore::InMemory(spec.cwd));
     // optional::emplace returns the contained reference, so no optional

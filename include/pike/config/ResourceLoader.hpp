@@ -131,6 +131,7 @@ struct ResourceLoaderOptions {
   // explicit override file replacing discovery (fail-fast on error).
   bool no_hooks{false};
   std::string hooks_config_path{};
+  std::vector<std::string> registered_tool_names{};
 };
 
 struct ResourceSnapshot {

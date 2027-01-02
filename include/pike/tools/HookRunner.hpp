@@ -155,6 +155,8 @@ struct HookRunRequest {
   HookEventKind event_kind{HookEventKind::kPreToolUse};
   std::vector<config::HookDefinition> hooks{};
   std::string matcher_subject{};
+  // Constituent operations of a validated batch. Match each Hook once.
+  std::vector<std::string_view> batch_operations{};
   HookCommonContext context{};
   // Tool-call correlation; also projected into HookStarted/HookCompleted.
   std::optional<std::string> tool_call_id{};
@@ -176,19 +178,6 @@ struct HookRunRequest {
   // Optional per-hook early-stop predicate (e.g. `pre_tool_use` stops on
   // `kDeny` so later hooks never spawn). Cancelled runs always stop.
   std::function<bool(const HookRunOutcome&)> stop_when{};
-  // Optional top-level default sandbox settings (`HooksConfig::sandbox`)
-  // applied to hooks whose per-hook `sandbox` is unset. `pike_session`
-  // callers should copy `hooks_config.sandbox` here.
-  std::optional<config::HookSandboxConfig> default_sandbox{};
-  // Active Execution Policy writable roots `[cwd, ...extra_roots]` (or just
-  // writable `extra_roots`, never `extra_read_roots`). Used together with
-  // `context.cwd` as default writable roots when an enabled sandbox has an
-  // empty `writable_paths` list (`HookRunner` always ensures `context.cwd` is
-  // included, resolves relative entries against `context.cwd`, and
-  // de-duplicates). Fill per run from current policy roots (e.g.
-  // `impl->canonical_roots` in `ToolPipeline` or coordinator policy
-  // `extra_roots`) so mid-session `SetExecutionPolicy` never goes stale.
-  std::vector<std::string> sandbox_writable_roots{};
 };
 
 // Synchronous out-of-process Lifecycle Hook executor built on `EventLoop`,
@@ -228,10 +217,9 @@ class HookRunner {
   // Cancels in-flight hook subprocesses without disabling future runs.
   void CancelAll() noexcept;
 
-  // True when inherited `PIKE_HOOK_DEPTH` parses to an integer >= 1 (or any
-  // positive prefix), meaning hook execution must be skipped to avoid
-  // recursive Lifecycle Hook loops.
-  [[nodiscard]] static bool HooksDisabledByDepth() noexcept;
+  // Reject recursive execution when the effective plan contains Hooks.
+  [[nodiscard]] static pike::Status CheckRecursion(
+      const config::HooksConfig& hooks);
 
   // Runs matching synchronous (`is_async == false`) hooks sequentially on
   // `loop` and schedules matching `is_async` hooks fire-and-forget on the

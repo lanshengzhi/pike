@@ -128,17 +128,6 @@ with open(os.environ["PROBE_OUT"], "w") as f:
     json.dump(out, f)
 )PY";
 
-constexpr std::string_view kLimitsProbePy = R"PY(
-import json, os, resource
-
-out = {
-    "as_soft": resource.getrlimit(resource.RLIMIT_AS)[0],
-    "nproc_soft": resource.getrlimit(resource.RLIMIT_NPROC)[0],
-}
-with open(os.environ["PROBE_OUT"], "w") as f:
-    json.dump(out, f)
-)PY";
-
 struct ProbeResult {
   std::map<std::string, bool> booleans{};
   std::map<std::string, std::int64_t> ints{};
@@ -271,9 +260,7 @@ TEST_CASE("HookSandbox: default and disabled sandbox run hooks unsandboxed") {
         {"T_OUTSIDE", outside_target},
     };
     const std::string sb_json =
-        explicit_disabled
-            ? R"({"enabled":false,"max_memory_bytes":805306368,"max_processes":10})"
-            : std::string{};
+        explicit_disabled ? R"({"enabled":false})" : std::string{};
     rig.WriteUserHooksRaw(HooksFileBody(
         "pre_tool_use", {HookEntryJson("unsb", script, env_map, sb_json)}, ""));
 
@@ -290,108 +277,22 @@ TEST_CASE("HookSandbox: default and disabled sandbox run hooks unsandboxed") {
   }
 }
 
-TEST_CASE(
-    "HookSandbox: top-level sandbox confines writes to cwd and active "
-    "Execution Policy extra_roots") {
+TEST_CASE("HookSandbox: unavailable isolation blocks the guarded operation") {
   using namespace hook_sandbox_sess_test;
-  const bool ll = pike::test::HookLandlockAbiSupported();
-  INFO("Landlock ABI supported: ", ll);
-
-  SUBCASE(
-      "writable empty roots allow cwd + extra_roots, deny outside and /tmp") {
-    HookSandboxRig rig;
-    TempDir extra_rw{"/var/tmp/pike-hook-sb-rw-XXXXXX"};
-    TempDir extra_ro{"/var/tmp/pike-hook-sb-ro-XXXXXX"};
-    REQUIRE(!extra_rw.Path().empty());
-    REQUIRE(!extra_ro.Path().empty());
-    const std::string ro_file = extra_ro.Path() + "/secret.txt";
-    WriteFile(ro_file, "readable-secret");
-
-    const std::string tmp_probe =
-        "/tmp/pike-hook-sb-deny-" +
-        std::to_string(static_cast<long long>(::getpid())) + "/t.txt";
-    const std::string probe_out = rig.ws + "/top_probe.json";
-    const std::string script =
-        WritePyHook(rig.root.Path(), "probe.py", kWriteProbePy);
-    std::map<std::string, std::string> env_map{
-        {"PROBE_OUT", probe_out},
-        {"T_CWD", rig.ws + "/in/sub/cwd_ok.txt"},
-        {"T_OUTSIDE", rig.outside_dir.Path() + "/denied.txt"},
-        {"T_EXTRA_RW", extra_rw.Path() + "/sub/rw_ok.txt"},
-        {"T_EXTRA_RO", extra_ro.Path() + "/ro_denied.txt"},
-        {"T_TMP", tmp_probe},
-        {"READ_TARGET", ro_file},
-    };
-    rig.WriteUserHooksRaw(HooksFileBody(
-        "pre_tool_use", {HookEntryJson("top-sb", script, env_map)},
-        R"({"enabled":true,"allow_tmp":false})"));
-
-    rig.Open(OneBashTurn(),
-             FullAccessWithRoots({extra_rw.Path()}, {extra_ro.Path()}));
-    REQUIRE(rig.SubmitAndSettle());
-    CHECK(rig.coord->Snapshot().last_outcome == RunOutcome::kCompleted);
-
-    const ProbeResult r = ReadProbeJson(probe_out);
-    CHECK(r.Bool("cwd"));
-    CHECK(r.Bool("extra_rw"));
-    CHECK(r.Bool("read_ok"));
-    CHECK(pike::test::HookFileExists(rig.ws + "/in/sub/cwd_ok.txt"));
-    CHECK(pike::test::HookFileExists(extra_rw.Path() + "/sub/rw_ok.txt"));
-    if (ll) {
-      CHECK_FALSE(r.Bool("outside"));
-      CHECK_FALSE(r.Bool("extra_ro"));
-      CHECK_FALSE(r.Bool("tmp"));
-      CHECK_FALSE(
-          pike::test::HookFileExists(rig.outside_dir.Path() + "/denied.txt"));
-      CHECK_FALSE(
-          pike::test::HookFileExists(extra_ro.Path() + "/ro_denied.txt"));
-    } else {
-      MESSAGE("Landlock unsupported on host: write-denial assertions skipped");
-    }
-    rig.Close();
-  }
-
-  SUBCASE(
-      "mid-session SetExecutionPolicy updates writable roots without "
-      "staleness") {
-    HookSandboxRig rig;
-    TempDir extra_a{"/var/tmp/pike-hook-sb-a-XXXXXX"};
-    TempDir extra_b{"/var/tmp/pike-hook-sb-b-XXXXXX"};
-    REQUIRE(!extra_a.Path().empty());
-    REQUIRE(!extra_b.Path().empty());
-
-    const std::string probe_out = rig.ws + "/policy_switch_probe.json";
-    const std::string script =
-        WritePyHook(rig.root.Path(), "probe.py", kWriteProbePy);
-    std::map<std::string, std::string> env_map{
-        {"PROBE_OUT", probe_out},
-        {"T_EXTRA_RW", extra_b.Path() + "/b_ok.txt"},
-        {"T_OUTSIDE", extra_a.Path() + "/a_now_outside.txt"},
-    };
-    rig.WriteUserHooksRaw(HooksFileBody(
-        "pre_tool_use", {HookEntryJson("policy-sb", script, env_map)},
-        R"({"enabled":true,"allow_tmp":false})"));
-
-    // Initial policy allows extra_a; hook would succeed on extra_a before
-    // switch.
-    rig.Open(OneBashTurn(), FullAccessWithRoots({extra_a.Path()}));
-    ExecutionPolicy switched = FullAccessWithRoots({extra_b.Path()});
-    REQUIRE(
-        rig.coord->Submit(SetExecutionPolicy{.policy = switched}).has_value());
-
-    REQUIRE(rig.SubmitAndSettle());
-    const ProbeResult r = ReadProbeJson(probe_out);
-    CHECK(r.Bool("extra_rw"));
-    CHECK(pike::test::HookFileExists(extra_b.Path() + "/b_ok.txt"));
-    if (ll) {
-      CHECK_FALSE(r.Bool("outside"));
-      CHECK_FALSE(
-          pike::test::HookFileExists(extra_a.Path() + "/a_now_outside.txt"));
-    } else {
-      MESSAGE("Landlock unsupported on host: write-denial assertions skipped");
-    }
-    rig.Close();
-  }
+  HookSandboxRig rig;
+  const auto marker = rig.ws + "/ran";
+  const auto script =
+      WritePyHook(rig.root.Path(), "probe.py", "open('ran','w').close()\n");
+  rig.WriteUserHooksRaw(HooksFileBody(
+      "pre_tool_use",
+      {HookEntryJson("guard", script, {},
+                     R"({"enabled":true,"writable_paths":["missing"]})")}));
+  rig.Open(OneBashTurn("touch out"), FullAccessWithRoots());
+  REQUIRE(rig.SubmitAndSettle());
+  CHECK_FALSE(pike::test::HookFileExists(marker));
+  CHECK_FALSE(pike::test::HookFileExists(rig.ws + "/out"));
+  CHECK_FALSE(
+      pike::test::MustHookToolRecord(rig.coord->Snapshot(), "b_sb_1")->success);
 }
 
 TEST_CASE(
@@ -400,50 +301,6 @@ TEST_CASE(
   using namespace hook_sandbox_sess_test;
   const bool ll = pike::test::HookLandlockAbiSupported();
   INFO("Landlock ABI supported: ", ll);
-
-  SUBCASE("per-hook sandbox enabled:false overrides enabled top-level") {
-    HookSandboxRig rig;
-    const std::string script =
-        WritePyHook(rig.root.Path(), "probe.py", kWriteProbePy);
-    const std::string ov_out = rig.ws + "/override_probe.json";
-    const std::string inh_out = rig.ws + "/inherit_probe.json";
-    const std::string ov_target =
-        rig.outside_dir.Path() + "/override_outside.txt";
-    const std::string inh_target =
-        rig.outside_dir.Path() + "/inherit_outside.txt";
-
-    std::map<std::string, std::string> ov_env{{"PROBE_OUT", ov_out},
-                                              {"T_OUTSIDE", ov_target}};
-    std::map<std::string, std::string> inh_env{
-        {"PROBE_OUT", inh_out},
-        {"T_OUTSIDE", inh_target},
-        {"T_CWD", rig.ws + "/inh_cwd.txt"},
-    };
-    rig.WriteUserHooksRaw(HooksFileBody(
-        "pre_tool_use",
-        {HookEntryJson("ov", script, ov_env, R"({"enabled":false})"),
-         HookEntryJson("inh", script, inh_env)},
-        R"({"enabled":true})"));
-
-    rig.Open(OneBashTurn(), FullAccessWithRoots());
-    REQUIRE(rig.SubmitAndSettle());
-
-    const ProbeResult ov = ReadProbeJson(ov_out);
-    const ProbeResult inh = ReadProbeJson(inh_out);
-    // Override hook is unsandboxed -> outside write always succeeds.
-    CHECK(ov.Bool("outside"));
-    CHECK(pike::test::HookFileExists(ov_target));
-    CHECK(inh.Bool("cwd"));
-    if (ll) {
-      // Top-level enabled:true defaults allow_tmp:true (allows /tmp, not
-      // /var/tmp).
-      CHECK_FALSE(inh.Bool("outside"));
-      CHECK_FALSE(pike::test::HookFileExists(inh_target));
-    } else {
-      MESSAGE("Landlock unsupported on host: write-denial assertions skipped");
-    }
-    rig.Close();
-  }
 
   SUBCASE(
       "explicit writable_paths omit cwd and deny /tmp when allow_tmp false") {
@@ -536,64 +393,6 @@ TEST_CASE(
   }
 }
 
-TEST_CASE("HookSandbox: rlimits propagate only when sandbox enabled") {
-  using namespace hook_sandbox_sess_test;
-
-  constexpr std::uint64_t kMemBytes = 768ULL * 1024ULL * 1024ULL;  // 805306368
-  constexpr std::uint64_t kMaxProcs = 12345ULL;
-  const std::string sb_json =
-      std::string{"{\"enabled\":true,\"max_memory_bytes\":"} +
-      std::to_string(kMemBytes) +
-      ",\"max_processes\":" + std::to_string(kMaxProcs) + "}";
-
-  SUBCASE("enabled sandbox sets exact RLIMIT_AS and RLIMIT_NPROC") {
-    HookSandboxRig rig;
-    const std::string probe_out = rig.ws + "/limits_on.json";
-    const std::string script =
-        WritePyHook(rig.root.Path(), "lim.py", kLimitsProbePy);
-    std::map<std::string, std::string> env_map{{"PROBE_OUT", probe_out}};
-    rig.WriteUserHooksRaw(HooksFileBody(
-        "pre_tool_use", {HookEntryJson("lim-on", script, env_map, sb_json)}));
-
-    rig.Open(OneBashTurn(), FullAccessWithRoots());
-    REQUIRE(rig.SubmitAndSettle());
-
-    const ProbeResult r = ReadProbeJson(probe_out);
-    if (r.ints.count("as_soft") != 1U || r.ints.count("nproc_soft") != 1U) {
-      FAIL("missing rlimit numbers in hook probe output");
-      rig.Close();
-      return;
-    }
-    CHECK(r.ints.at("as_soft") == static_cast<std::int64_t>(kMemBytes));
-    CHECK(r.ints.at("nproc_soft") == static_cast<std::int64_t>(kMaxProcs));
-    rig.Close();
-  }
-
-  SUBCASE("disabled sandbox ignores non-default memory and process limits") {
-    HookSandboxRig rig;
-    const std::string probe_out = rig.ws + "/limits_off.json";
-    const std::string script =
-        WritePyHook(rig.root.Path(), "lim.py", kLimitsProbePy);
-    std::map<std::string, std::string> env_map{{"PROBE_OUT", probe_out}};
-    std::string off_json = sb_json;
-    off_json.replace(off_json.find("true"), 4, "false");
-    rig.WriteUserHooksRaw(HooksFileBody(
-        "pre_tool_use", {HookEntryJson("lim-off", script, env_map, off_json)}));
-
-    rig.Open(OneBashTurn(), FullAccessWithRoots());
-    REQUIRE(rig.SubmitAndSettle());
-
-    const ProbeResult r = ReadProbeJson(probe_out);
-    if (r.ints.count("as_soft") != 1U) {
-      FAIL("missing rlimit numbers in hook probe output");
-      rig.Close();
-      return;
-    }
-    CHECK(r.ints.at("as_soft") != static_cast<std::int64_t>(kMemBytes));
-    rig.Close();
-  }
-}
-
 TEST_CASE("HookSandbox: user and trusted project sources both apply sandbox") {
   using namespace hook_sandbox_sess_test;
   const bool ll = pike::test::HookLandlockAbiSupported();
@@ -607,22 +406,20 @@ TEST_CASE("HookSandbox: user and trusted project sources both apply sandbox") {
   const std::string u_target = rig.outside_dir.Path() + "/u_escape.txt";
   const std::string p_target = rig.outside_dir.Path() + "/p_escape.txt";
 
-  // User hook inherits user top-level sandbox; project hook uses its own
-  // per-hook sandbox (project file has no top-level sandbox).
-  rig.WriteUserHooksRaw(
-      HooksFileBody("pre_tool_use",
-                    {HookEntryJson("u-guard", script,
-                                   {{"PROBE_OUT", u_out},
-                                    {"T_CWD", rig.ws + "/u_in.txt"},
-                                    {"T_OUTSIDE", u_target}})},
-                    R"({"enabled":true,"allow_tmp":false})"));
-  rig.WriteProjectHooksRaw(
-      HooksFileBody("pre_tool_use",
-                    {HookEntryJson("p-guard", script,
-                                   {{"PROBE_OUT", p_out},
-                                    {"T_CWD", rig.ws + "/p_in.txt"},
-                                    {"T_OUTSIDE", p_target}},
-                                   R"({"enabled":true,"allow_tmp":false})")}));
+  rig.WriteUserHooksRaw(HooksFileBody(
+      "pre_tool_use",
+      {HookEntryJson("u-guard", script,
+                     {{"PROBE_OUT", u_out},
+                      {"T_CWD", rig.ws + "/u_in.txt"},
+                      {"T_OUTSIDE", u_target}},
+                     R"({"enabled":true,"writable_paths":["."]})")}));
+  rig.WriteProjectHooksRaw(HooksFileBody(
+      "pre_tool_use",
+      {HookEntryJson("p-guard", script,
+                     {{"PROBE_OUT", p_out},
+                      {"T_CWD", rig.ws + "/p_in.txt"},
+                      {"T_OUTSIDE", p_target}},
+                     R"({"enabled":true,"writable_paths":["."]})")}));
 
   rig.Open(OneBashTurn(), FullAccessWithRoots(), /*project_trust=*/true);
   REQUIRE(rig.SubmitAndSettle());

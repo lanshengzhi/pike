@@ -9,6 +9,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -27,13 +28,11 @@ enum class HookSource : std::uint8_t {
 
 [[nodiscard]] std::string_view HookSourceName(HookSource source) noexcept;
 
-// Error policy when a hook fails to run or returns a hook error:
-// `warn` (default fail-open with warning), `deny` (opt-in fail-closed on
-// blocking events), or `ignore` (silent pass).
+// Required checks deny on failure. Advisory checks warn.
 enum class HookErrorPolicy : std::uint8_t {
   kWarn = 0,
   kDeny,
-  kIgnore,
+  kDefault,
 };
 
 [[nodiscard]] std::string_view HookErrorPolicyName(
@@ -41,11 +40,7 @@ enum class HookErrorPolicy : std::uint8_t {
 [[nodiscard]] std::optional<HookErrorPolicy> ParseHookErrorPolicy(
     std::string_view value) noexcept;
 
-// Three-tier Lifecycle Hook matcher compiled once at config load time:
-//   1. Omitted, `""`, or `"*"` -> matches every target.
-//   2. Pure `[A-Za-z0-9_|]+` -> exact full-string match against `|`-separated
-//      literals (`"edit"` never matches `"edit_many"`).
-//   3. Any other pattern -> PCRE2 unanchored search (`pike::Regex`).
+// Exact tool names, MCP service groups, or a catch-all.
 class HookMatcher {
  public:
   // Default-constructed matcher matches everything (tier 1).
@@ -65,27 +60,11 @@ class HookMatcher {
   std::shared_ptr<const Impl> impl_{};
 };
 
-// Opt-in Landlock write-allowlist and rlimit sandbox settings for Lifecycle
-// Hooks (`sandbox` object in `hooks.json`, top-level or per hook).
-//   - `enabled` (default `false`): master switch. When `false`, hooks run
-//     unsandboxed and `max_memory_bytes`/`max_processes` are not applied.
-//   - `allow_tmp` (default `true`): when `enabled` is `true`, also allow
-//     writes under `/tmp` (in addition to `writable_paths` or default roots).
-//   - `writable_paths` (default `{}`): explicit Landlock write allowlist.
-//     Relative entries are resolved against the hook event `cwd` at run time.
-//     When empty and `enabled` is `true`, default roots `[cwd, ...extra_roots]`
-//     from the active Execution Policy are used. When non-empty, `cwd` is not
-//     implicitly added unless listed.
-//   - `max_memory_bytes` / `max_processes` (default `0` = unlimited): passed to
-//     `ProcDriver`'s `RLIMIT_AS` / `RLIMIT_NPROC` sandbox limits (`0` disables
-//     that limit). Only applied when `enabled` is `true`.
+// An explicitly enabled Landlock write allowlist. Empty paths allow no writes.
 struct HookSandboxConfig {
   bool enabled{false};
-  bool allow_tmp{true};
+  bool allow_tmp{false};
   std::vector<std::string> writable_paths{};
-  std::uint64_t max_memory_bytes{0};
-  std::uint64_t max_processes{0};
-
   static constexpr auto JsonFields() noexcept {
     using pike::json::Field;
     using T = HookSandboxConfig;
@@ -93,8 +72,6 @@ struct HookSandboxConfig {
         Field("enabled", &T::enabled),
         Field("allow_tmp", &T::allow_tmp),
         Field("writable_paths", &T::writable_paths),
-        Field("max_memory_bytes", &T::max_memory_bytes),
-        Field("max_processes", &T::max_processes),
     };
   }
 
@@ -113,19 +90,16 @@ struct HookSandboxConfig {
 //   - `command[0]`: relative paths containing `/` resolved against the owning
 //     `hooks.json` directory; bare names kept for `PATH`; absolute unchanged
 //   - `timeout_ms`: per-event default when omitted (positive when explicit)
-//   - `on_error`: downgraded from `deny` to `warn` on
-//   `post_tool_use`/`pre_compact`
-//   - `sandbox`: kept raw (`std::optional`); resolve effective settings via
-//     `EffectiveHookSandbox(def, cfg.sandbox)`
+//   - `on_error`: resolved from the event and whether the hook is async
 //   - `source` and `source_path`: owning file scope and path
-//   - `compiled_matcher`: precompiled three-tier matcher (`Matches(target)`)
+//   - `compiled_matcher`: precompiled matcher (`Matches(target)`)
 struct HookDefinition {
   std::string name{};
   std::string matcher{};
   std::vector<std::string> command{};
   std::map<std::string, std::string> env{};
   std::uint64_t timeout_ms{2000};
-  HookErrorPolicy on_error{HookErrorPolicy::kWarn};
+  HookErrorPolicy on_error{HookErrorPolicy::kDefault};
   std::string status_message{};
   bool is_async{false};
   std::optional<HookSandboxConfig> sandbox{};
@@ -162,12 +136,7 @@ struct HookDefinition {
 // Resolved Lifecycle Hook configuration across the five v1 events in canonical
 // execution order. `LoadHooksConfig` fills each event vector in `user`-then-
 // `project` order (or solely `explicit` entries in explicit override mode).
-// `sandbox` holds the optional top-level default sandbox settings; a later
-// merged file that sets top-level `sandbox` replaces the earlier file's
-// top-level `sandbox` object.
-// This is also a Wire Struct for the flat resolved model (`pre_tool_use`, ...,
-// `max_stop_continuations`, `sandbox`); on-disk `hooks.json` nests event arrays
-// under the top-level `"hooks"` object, which `LoadHooksConfig` reads.
+// On disk, event arrays are nested under the top-level "hooks" object.
 struct HooksConfig {
   std::vector<HookDefinition> pre_tool_use{};
   std::vector<HookDefinition> post_tool_use{};
@@ -175,8 +144,6 @@ struct HooksConfig {
   std::vector<HookDefinition> pre_compact{};
   std::vector<HookDefinition> stop{};
   std::uint64_t max_stop_continuations{3};
-  std::optional<HookSandboxConfig> sandbox{};
-
   static constexpr auto JsonFields() noexcept {
     using pike::json::Field;
     using T = HooksConfig;
@@ -188,7 +155,6 @@ struct HooksConfig {
         Field("pre_compact", &T::pre_compact, {.omit_empty = true}),
         Field("stop", &T::stop, {.omit_empty = true}),
         Field("max_stop_continuations", &T::max_stop_continuations),
-        Field("sandbox", &T::sandbox),
     };
   }
 
@@ -211,18 +177,6 @@ struct HookEventSlot {
 [[nodiscard]] const HookEventSlot* FindHookEventSlot(
     std::string_view name) noexcept;
 
-// Effective sandbox settings for one hook:
-//   1. `def.sandbox` when present (per-hook object overrides top-level as a
-//      whole unit; omitted fields inside it use `HookSandboxConfig` defaults,
-//      not top-level values).
-//   2. Otherwise `top_default` (`HooksConfig::sandbox`) when present.
-//   3. Otherwise `HookSandboxConfig{}` (`enabled: false, allow_tmp: true`).
-// `writable_paths` entries are returned as configured (relative entries are
-// resolved against the hook run's `cwd` by the runner at spawn time).
-[[nodiscard]] HookSandboxConfig EffectiveHookSandbox(
-    const HookDefinition& def,
-    const std::optional<HookSandboxConfig>& top_default = std::nullopt);
-
 struct LoadedHooksConfig {
   HooksConfig config{};
   std::vector<ResourceDiagnostic> diagnostics{};
@@ -242,14 +196,15 @@ struct LoadHooksConfigOptions {
   // Optional explicit hooks.json path: replaces user/project discovery and
   // fails fast (`Result` error) on missing/unreadable or invalid content.
   std::string explicit_path{};
+  // Dynamic tools registered by the embedding application.
+  std::span<const std::string> registered_tool_names{};
 };
 
 // Loads, merges, and normalizes Lifecycle Hook configuration.
 // Default discovery loads `<config_dir>/hooks.json` (`user`), then (only when
 // `project_trusted` is true) `<cwd>/.pike/hooks.json` (`project`). Untrusted
 // existing `.pike/hooks.json` is skipped with a `ResourceDiagnostic`.
-// Under default discovery, malformed files or invalid entries emit
-// `ResourceDiagnostic`s and are skipped individually; absent files emit none.
+// Any invalid applicable file fails the entire load. Absent files are optional.
 [[nodiscard]] pike::Result<LoadedHooksConfig> LoadHooksConfig(
     const LoadHooksConfigOptions& options = {});
 

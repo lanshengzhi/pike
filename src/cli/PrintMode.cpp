@@ -224,7 +224,7 @@ int RunPrintMode(const PrintOptions& options) {
   for (const auto& d : channel.StartupDiagnostics())
     detail::EmitErr("Warning: " + d);
   for (const auto& d : channel.Snapshot().resources.diagnostics) {
-    if (d.scope == "compaction" && !d.message.empty()) {
+    if ((d.scope == "compaction" || d.scope == "hooks") && !d.message.empty()) {
       detail::EmitErr("Warning: " + d.message);
     }
   }
@@ -275,6 +275,15 @@ int RunPrintMode(const PrintOptions& options) {
                             std::get_if<pike::session::AssistantTurnRecord>(
                                 &p.record)) {
                       current.final_text = a->text;
+                    }
+                  },
+                  [&](const pike::session::HookCompleted& p) {
+                    if (json_mode) return;
+                    for (const auto& entry : p.entries) {
+                      if (entry.kind == "warning" || entry.kind == "error" ||
+                          entry.kind == "system_message") {
+                        detail::EmitErr(entry.text);
+                      }
                     }
                   },
                   [&](const pike::session::RunFinished& p) {

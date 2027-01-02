@@ -528,7 +528,6 @@ struct CompactionRunSpec {
   std::shared_ptr<pike::tools::HookRunner> hook_runner{};
   std::shared_ptr<const pike::config::HooksConfig> active_hooks{};
   pike::tools::HookCommonContext hook_context{};
-  std::vector<std::string> hook_sandbox_writable_roots{};
   std::string hook_artifacts_dir{};
 };
 
@@ -582,6 +581,7 @@ class ReadModelBroker {
 
 struct SessionCoordinator::Impl {
   struct Owned {
+    pike::config::LoadedHooksConfig initial_hooks{};
     std::optional<JsonlSessionStore> owned_store{};
     std::unique_ptr<JsonlSessionStore> external_store{};
     JsonlSessionStore* store{nullptr};
@@ -665,8 +665,6 @@ struct SessionCoordinator::Impl {
   void SyncHooksToPipeline();
   [[nodiscard]] pike::tools::HookCommonContext BuildHookCommonContext(
       std::string_view turn_id = {}) const;
-  [[nodiscard]] std::vector<std::string> BuildHookSandboxWritableRoots(
-      std::string_view cwd) const;
   void PopulateCompactionHooks(CompactionRunSpec& spec,
                                std::string_view turn_id) const;
   [[nodiscard]] RetryPolicySource LiveRetryPolicy() const;
@@ -797,6 +795,7 @@ struct SessionCoordinator::Impl {
   // Cancels a running branch summary and publishes its end.
   void AbortBranchSummary();
   pike::ActiveTaskSlot active_reload{};
+  std::function<void(pike::Status)> reload_response{};
   pike::ActiveTaskSlot active_mcp{};
   pike::ActiveTaskSlot active_reconcile{};
   std::deque<ReconcileMcpServers> pending_reconciles{};

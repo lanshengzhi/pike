@@ -294,9 +294,28 @@ TEST_CASE(
     }
   }
 
-  SUBCASE(
-      "matcher 'edit' matches unwrapped edit via tool_call but never "
-      "edit_many or codemode") {
+  SUBCASE("a mixed batch runs each matching write guard once") {
+    HookEnv env;
+    const std::string marker = env.root.Path() + "/guarded";
+    const auto script = pike::test::WriteHookTestScript(
+        env.root.Path(), "write-guard.sh",
+        "echo hit >> '" + marker + "'\nexit 1\n");
+    env.WriteUserHooks({pike::test::BuildHookJsonConfig(
+        "mixed-batch", script, "edit|write|edit_many")});
+    WriteFile(env.ws + "/existing", "before\n");
+    const std::string code =
+        "await tools.edit_many({files:[{path:'new',content:'created'},"
+        "{path:'existing',edits:[{old_text:'before',new_text:'after'}]}]});";
+    env.Open({.turns = {pike::test::ToolTurn({CodemodeCall("mixed", code)}),
+                        pike::test::TextTurn("done")}},
+             ExecutionPolicy::FullAccess(), true, false);
+    REQUIRE(env.SubmitAndSettle());
+    CHECK(ReadFileOrEmpty(marker) == "hit\n");
+    CHECK_FALSE(pike::test::HookFileExists(env.ws + "/new"));
+    CHECK(ReadFileOrEmpty(env.ws + "/existing") == "before\n");
+  }
+
+  SUBCASE("matcher 'edit' matches the partial batch and unwrapped tool_call") {
     HookEnv env;
     const std::string mark = env.root.Path() + "/edit-hook-ran";
     const std::string py_script = pike::test::WriteHookTestScript(
@@ -331,7 +350,8 @@ TEST_CASE(
         ExecutionPolicy::FullAccess(), true, true);
 
     REQUIRE(env.SubmitAndSettle("edit calls"));
-    CHECK(ReadFileOrEmpty(mark) == "edit:tool_call:false\n");
+    CHECK(ReadFileOrEmpty(mark) ==
+          "edit_many:script:false\nedit:tool_call:false\n");
     const auto* r_cm =
         pike::test::MustHookToolRecord(env.C().Snapshot(), "cm_many");
     const auto* r_edit =

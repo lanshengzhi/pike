@@ -92,11 +92,6 @@ bool IsDenyBlockingEvent(HookEventKind kind) noexcept {
          kind == HookEventKind::kStop;
 }
 
-bool IsNonBlockingOnErrorDowngrade(HookEventKind kind) noexcept {
-  const auto* slot = pike::config::FindHookEventSlot(HookEventKindName(kind));
-  return slot != nullptr && !slot->allow_deny_on_error;
-}
-
 bool IsValidHookEnvKey(std::string_view key) noexcept {
   return !key.empty() && key.find('=') == std::string_view::npos &&
          key.find('\0') == std::string_view::npos;
@@ -152,11 +147,7 @@ std::vector<HookEntry> BuildHookCompletedEntries(const HookRunOutcome& o,
   return entries;
 }
 
-// Async hooks only surface user-only `system_message` and hook-error
-// visibility entries (`warning` for `warn`, `error` for `deny` on a failed
-// hook, nothing for `ignore`). Reuses the shared entries builder with
-// `include_context=false` and defensively strips `context`/`feedback` kinds
-// so async hooks never project blocking or model-visible context patches.
+// Async hooks project system messages and warnings without control effects.
 std::vector<HookEntry> BuildAsyncHookCompletedEntries(const HookRunOutcome& o) {
   std::vector<HookEntry> entries =
       BuildHookCompletedEntries(o, /*include_context=*/false);
@@ -221,7 +212,8 @@ pike::Result<std::string> ReadOptionalHookString(pike::json::View root,
   return std::string{*s};
 }
 
-pike::Result<ParsedHookStdout> ParseHookStdout(std::string_view raw) {
+pike::Result<ParsedHookStdout> ParseHookStdout(std::string_view raw,
+                                               HookEventKind event) {
   PIKE_ASSIGN_OR_RETURN(auto doc, pike::json::ParseDoc(raw));
   const pike::json::View root = doc.Root();
   if (!root.IsObject()) {
@@ -234,6 +226,14 @@ pike::Result<ParsedHookStdout> ParseHookStdout(std::string_view raw) {
                       unknown.error().message);
   }
 
+  std::vector<std::string_view> keys;
+  for (auto it = root.ObjectIter(); it.Next();) {
+    if (std::ranges::contains(keys, it.Key())) {
+      return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                        "duplicate hook output field");
+    }
+    keys.push_back(it.Key());
+  }
   ParsedHookStdout parsed{};
   const pike::json::View dec = root.Find("decision");
   if (dec) {
@@ -280,6 +280,19 @@ pike::Result<ParsedHookStdout> ParseHookStdout(std::string_view raw) {
                         "JSON object");
     }
     parsed.updated_arguments_json = updated_args.AsRawJson();
+  }
+  const bool pre = event == HookEventKind::kPreToolUse;
+  const bool post = event == HookEventKind::kPostToolUse;
+  const bool stop = event == HookEventKind::kStop;
+  if ((!pre && (parsed.decision == HookDecision::kAllow ||
+                parsed.decision == HookDecision::kAsk || updated_args)) ||
+      (!post && updated_out) ||
+      (!IsDenyBlockingEvent(event) && parsed.decision == HookDecision::kDeny) ||
+      (stop && parsed.decision == HookDecision::kPass &&
+       root.Contains("additional_context"))) {
+    return pike::Fail(
+        pike::ErrorCode::kInvalidArgument,
+        "unsupported hook output for " + std::string{HookEventKindName(event)});
   }
   return parsed;
 }
@@ -468,33 +481,15 @@ std::string ResolveSandboxPath(std::string_view raw, std::string_view cwd) {
 void ApplyHookSandboxToSpawnConfig(
     const config::HookDefinition& def, const HookRunRequest& request,
     pike::ProcDriver::SpawnConfig::SandboxConfig& sandbox) {
-  const config::HookSandboxConfig effective =
-      config::EffectiveHookSandbox(def, request.default_sandbox);
-  if (!effective.enabled) {
-    return;
-  }
+  if (!def.sandbox || !def.sandbox->enabled) return;
   sandbox.enabled = true;
-  sandbox.max_memory_bytes = effective.max_memory_bytes;
-  sandbox.max_processes = effective.max_processes;
-
-  const std::string& cwd = request.context.cwd;
-  if (!effective.writable_paths.empty()) {
-    // Explicit writable_paths replace default roots (cwd is not implicitly
-    // added); relative entries resolve against the hook event cwd.
-    for (const std::string& raw : effective.writable_paths) {
-      AddUniqueSandboxPath(sandbox.writable_paths,
-                           ResolveSandboxPath(raw, cwd));
-    }
-  } else {
-    AddUniqueSandboxPath(sandbox.writable_paths, ResolveSandboxPath(cwd, cwd));
-    for (const std::string& raw : request.sandbox_writable_roots) {
-      AddUniqueSandboxPath(sandbox.writable_paths,
-                           ResolveSandboxPath(raw, cwd));
-    }
+  sandbox.require_enforcement = true;
+  for (const auto& raw : def.sandbox->writable_paths) {
+    AddUniqueSandboxPath(sandbox.writable_paths,
+                         ResolveSandboxPath(raw, request.context.cwd));
   }
-  if (effective.allow_tmp) {
+  if (def.sandbox->allow_tmp)
     AddUniqueSandboxPath(sandbox.writable_paths, "/tmp");
-  }
 }
 
 pike::ProcDriver::SpawnConfig BuildHookSpawnConfig(
@@ -508,7 +503,7 @@ pike::ProcDriver::SpawnConfig BuildHookSpawnConfig(
   env_map["PIKE_TURN_ID"] = context.turn_id;
   env_map["PIKE_CWD"] = context.cwd;
   env_map["PIKE_HOOK_SOURCE"] = std::string{config::HookSourceName(def.source)};
-  env_map["PIKE_HOOK_DEPTH"] = std::to_string(InheritedHookDepth() + 1U);
+  env_map["PIKE_HOOK_DEPTH"] = "1";
   if (IsToolHookEvent(event_kind)) {
     env_map["PIKE_TOOL_NAME"] = request.matcher_subject;
   }
@@ -560,9 +555,6 @@ HookRunOutcome ClassifyHookSubprocess(const config::HookDefinition& def,
   out.source = def.source;
   out.duration_ms = duration_ms;
 
-  if (proc.incomplete_output) {
-    out.warning_message = "Hook output may be incomplete";
-  }
   std::string error_detail;
   if (proc.timed_out || proc.reason == pike::ProcDriver::ExitReason::kTimeout) {
     error_detail =
@@ -582,6 +574,8 @@ HookRunOutcome ClassifyHookSubprocess(const config::HookDefinition& def,
         "hook terminated by signal " + std::to_string(proc.term_signal);
   } else if (proc.reason != pike::ProcDriver::ExitReason::kExited) {
     error_detail = "hook subprocess terminated abnormally";
+  } else if (proc.incomplete_output) {
+    error_detail = "hook output was incomplete";
   } else if (proc.exit_code == 0) {
     if (proc.stdout_overflow) {
       error_detail = "hook stdout exceeded 1 MiB capture limit";
@@ -589,7 +583,7 @@ HookRunOutcome ClassifyHookSubprocess(const config::HookDefinition& def,
       out.decision = HookDecision::kPass;
       return out;
     } else {
-      auto parsed = ParseHookStdout(proc.stdout_data);
+      auto parsed = ParseHookStdout(proc.stdout_data, event_kind);
       if (!parsed.has_value()) {
         error_detail = "invalid hook stdout: " + parsed.error().message;
       } else {
@@ -603,19 +597,6 @@ HookRunOutcome ClassifyHookSubprocess(const config::HookDefinition& def,
             def.source == HookSource::kProject &&
             out.decision == HookDecision::kAllow) {
           out.decision = HookDecision::kPass;
-        }
-        if (event_kind == HookEventKind::kPreCompact &&
-            out.decision == HookDecision::kDeny) {
-          // `deny` is unsupported on `pre_compact`: normalize to a non-blocking
-          // warning and drop context from the rejected directive.
-          out.warning_message =
-              "pre_compact hook deny is not supported; ignoring decision";
-          if (!out.reason.empty()) out.warning_message += ": " + out.reason;
-          out.decision = HookDecision::kPass;
-          out.reason.clear();
-          out.additional_context.clear();
-          out.updated_arguments_json.reset();
-          out.updated_output.reset();
         }
         return out;
       }
@@ -646,33 +627,23 @@ HookRunOutcome ClassifyHookSubprocess(const config::HookDefinition& def,
   }
 
   out.hook_error = true;
-  out.error_detail = error_detail;
-  // A lost pre-tool status is a failed check (L5 Q321).
-  HookErrorPolicy policy =
-      proc.reason == pike::ProcDriver::ExitReason::kUnknown &&
-              event_kind == HookEventKind::kPreToolUse
-          ? HookErrorPolicy::kDeny
-          : def.on_error;
-  if (IsNonBlockingOnErrorDowngrade(event_kind) &&
-      policy == HookErrorPolicy::kDeny) {
-    policy = HookErrorPolicy::kWarn;
-  }
-  switch (policy) {
-    case HookErrorPolicy::kIgnore:
-      out.decision = HookDecision::kPass;
-      out.error_warned = false;
-      break;
-    case HookErrorPolicy::kWarn:
-      out.decision = HookDecision::kPass;
-      out.error_warned = true;
-      break;
-    case HookErrorPolicy::kDeny:
-      out.decision = HookDecision::kDeny;
-      out.error_warned = false;
-      out.reason = "hook '" + out.name + "' error: " + error_detail;
-      break;
-  }
+  out.error_detail = std::move(error_detail);
   return out;
+}
+
+void ApplyHookFailurePolicy(const config::HookDefinition& def,
+                            HookEventKind event_kind, HookRunOutcome& out) {
+  if (!out.hook_error) return;
+  const bool required = !def.is_async && IsDenyBlockingEvent(event_kind) &&
+                        (event_kind == HookEventKind::kPreToolUse ||
+                         def.on_error != HookErrorPolicy::kWarn);
+  if (required) {
+    out.decision = HookDecision::kDeny;
+    out.reason = "hook '" + out.name + "' error: " + out.error_detail;
+  } else {
+    out.decision = HookDecision::kPass;
+    out.error_warned = true;
+  }
 }
 
 }  // namespace
@@ -729,8 +700,17 @@ void HookRunner::Shutdown() noexcept { impl_->Stop(); }
 
 void HookRunner::CancelAll() noexcept { (void)impl_->procs.CancelAll(); }
 
-bool HookRunner::HooksDisabledByDepth() noexcept {
-  return InheritedHookDepth() >= 1U;
+pike::Status HookRunner::CheckRecursion(const config::HooksConfig& hooks) {
+  if (InheritedHookDepth() > 0) {
+    for (const auto& slot : config::HookEventSlots()) {
+      if (!(hooks.*slot.member).empty()) {
+        return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                          "PIKE_HOOK_DEPTH set with active Hooks. Use "
+                          "--no-hooks for recursive Pike runs");
+      }
+    }
+  }
+  return pike::Ok();
 }
 
 pike::Task<HookRunOutcome> HookRunner::RunOneHookTask(
@@ -882,8 +862,10 @@ pike::Task<HookRunOutcome> HookRunner::RunOneHookTask(
     co_return MakeCancelledHookOutcome(def, std::move(hook_run_id),
                                        duration_ms);
   }
-  co_return ClassifyHookSubprocess(def, event_kind, std::move(hook_run_id), sub,
-                                   duration_ms);
+  auto outcome = ClassifyHookSubprocess(def, event_kind, std::move(hook_run_id),
+                                        sub, duration_ms);
+  ApplyHookFailurePolicy(def, event_kind, outcome);
+  co_return outcome;
 }
 
 // Self-contained input for one background (`async: true`) Lifecycle Hook run.
@@ -938,9 +920,6 @@ pike::Task<void> HookRunner::RunAsyncHookTask(pike::WeakHandle<Impl> owner,
 pike::Task<HookRunSummary> HookRunner::RunSyncTask(pike::WeakHandle<Impl> owner,
                                                    HookRunRequest request) {
   HookRunSummary summary{};
-  if (HooksDisabledByDepth()) {
-    co_return summary;
-  }
   Impl* impl = owner.Get();
   if (impl == nullptr || impl->shutdown) {
     summary.cancelled = true;
@@ -950,7 +929,10 @@ pike::Task<HookRunSummary> HookRunner::RunSyncTask(pike::WeakHandle<Impl> owner,
   std::vector<config::HookDefinition> matching;
   std::vector<config::HookDefinition> async_defs;
   for (const auto& def : request.hooks) {
-    if (!def.Matches(request.matcher_subject)) continue;
+    if (!def.Matches(request.matcher_subject) &&
+        !std::ranges::any_of(request.batch_operations,
+                             [&](auto name) { return def.Matches(name); }))
+      continue;
     if (def.is_async) {
       async_defs.push_back(def);
     } else {
@@ -958,6 +940,16 @@ pike::Task<HookRunSummary> HookRunner::RunSyncTask(pike::WeakHandle<Impl> owner,
     }
   }
   if (matching.empty() && async_defs.empty()) co_return summary;
+  if (InheritedHookDepth() > 0) {
+    for (const auto& def : matching) {
+      summary.outcomes.push_back(
+          {.name = def.name,
+           .decision = HookDecision::kDeny,
+           .reason = "recursive Hook execution requires --no-hooks",
+           .hook_error = true});
+    }
+    co_return summary;
+  }
 
   std::vector<std::string> extra_env_unset = impl->extra_env_unset;
   for (const auto& key : request.extra_env_unset) {

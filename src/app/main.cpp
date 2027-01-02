@@ -17,6 +17,7 @@
 
 #include <cerrno>
 #include <cstdio>
+#include <csignal>
 #include <cstdlib>
 #include <cstring>
 #include <optional>
@@ -157,6 +158,16 @@ int main(int argc, char** argv) {
     return protect_rc;
   }
 
+  struct sigaction child_action{};
+  child_action.sa_handler = SIG_DFL;
+  sigset_t empty_mask{};
+  if (::sigemptyset(&empty_mask) != 0 ||
+      ::sigaction(SIGCHLD, &child_action, nullptr) != 0 ||
+      ::sigprocmask(SIG_SETMASK, &empty_mask, nullptr) != 0) {
+    std::fprintf(stderr, "Error: cannot restore child wait status: %s\n",
+                 std::strerror(errno));
+    return 2;
+  }
   ::setenv("AI_AGENT", "pike", 1);
   ::setenv("PIKE_CODING_AGENT", "true", 1);
 

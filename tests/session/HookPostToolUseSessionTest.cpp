@@ -235,8 +235,8 @@ struct PostToolEnv {
 }  // namespace hook_post_tool_test
 
 TEST_CASE(
-    "Hook post_tool_use: config defaults 5000ms warn and on_error deny "
-    "downgrade") {
+    "Hook post_tool_use: config defaults 5000ms warn and rejects on_error deny "
+    "on advisory events") {
   using namespace hook_post_tool_test;
   TempDir dir;
   const std::string ws = dir.Path() + "/ws";
@@ -253,14 +253,16 @@ TEST_CASE(
   opts.config_dir = cfg;
   opts.project_trusted = false;
   auto loaded = pike::config::LoadHooksConfig(opts);
+  CHECK_FALSE(loaded.has_value());
+  WriteFileWithParents(
+      cfg + "/hooks.json",
+      R"({"hooks":{"post_tool_use":[{"command":["fmt-cmd"]}]}})");
+  loaded = pike::config::LoadHooksConfig(opts);
   REQUIRE(loaded.has_value());
-  REQUIRE(loaded->config.post_tool_use.size() == 2U);
+  REQUIRE(loaded->config.post_tool_use.size() == 1U);
   CHECK(loaded->config.post_tool_use[0].timeout_ms == 5000U);
   CHECK(loaded->config.post_tool_use[0].on_error ==
         pike::config::HookErrorPolicy::kWarn);
-  CHECK(loaded->config.post_tool_use[1].on_error ==
-        pike::config::HookErrorPolicy::kWarn);
-  CHECK_FALSE(loaded->diagnostics.empty());
 }
 
 TEST_CASE(
@@ -1563,8 +1565,8 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "Hook post_tool_use: failing hooks follow on_error warn/ignore without "
-    "corrupting tool outcome and deny downgrades to warn") {
+    "Hook post_tool_use: failing hooks warn without "
+    "corrupting tool outcome") {
   using namespace hook_post_tool_test;
   PostToolEnv env;
 
@@ -1581,13 +1583,6 @@ TEST_CASE(
                                       "sys.stderr.write('silent_fail_detail')\n"
                                       "sys.exit(1)\n",
                                       true);
-  const std::string exit1_deny_py = pike::test::WriteHookTestScript(
-      env.root.Path(), "exit1_deny_cfg.py",
-      "import sys\n"
-      "sys.stdin.read()\n"
-      "sys.stderr.write('deny_cfg_fail_detail')\n"
-      "sys.exit(1)\n",
-      true);
   const std::string good_py = pike::test::WriteHookTestScript(
       env.root.Path(), "good_after_err.py",
       "import json, sys\n"
@@ -1597,10 +1592,7 @@ TEST_CASE(
 
   env.WritePostHooks({
       pike::test::BuildHookJsonConfig("h-warn-badjson", bad_json_py, "bash"),
-      pike::test::BuildHookJsonConfig("h-ignore-exit1", exit1_ignore_py, "bash",
-                                      R"({"on_error":"ignore"})"),
-      pike::test::BuildHookJsonConfig("h-deny-cfg", exit1_deny_py, "bash",
-                                      R"({"on_error":"deny"})"),
+      pike::test::BuildHookJsonConfig("h-exit1", exit1_ignore_py, "bash"),
       pike::test::BuildHookJsonConfig("h-good", good_py, "bash"),
   });
 
@@ -1620,12 +1612,10 @@ TEST_CASE(
         "SURVIVED_HOOK_ERRORS");
 
   const auto* cw = FindCompletedByName(completed, "h-warn-badjson");
-  const auto* ci = FindCompletedByName(completed, "h-ignore-exit1");
-  const auto* cd = FindCompletedByName(completed, "h-deny-cfg");
+  const auto* ci = FindCompletedByName(completed, "h-exit1");
   const auto* cg = FindCompletedByName(completed, "h-good");
   REQUIRE(cw != nullptr);
   REQUIRE(ci != nullptr);
-  REQUIRE(cd != nullptr);
   REQUIRE(cg != nullptr);
   if (cw != nullptr) {
     CHECK(cw->status == "failed");
@@ -1634,12 +1624,7 @@ TEST_CASE(
   }
   if (ci != nullptr) {
     CHECK(ci->status == "failed");
-    CHECK(ci->entries.empty());
-  }
-  if (cd != nullptr) {
-    CHECK(cd->status == "failed");
-    CHECK(HasEntryText(*cd, "warning", "deny_cfg_fail_detail"));
-    CHECK_FALSE(HasEntryText(*cd, "error", "deny_cfg_fail_detail"));
+    CHECK(HasEntryText(*ci, "warning", "exited with code 1"));
   }
   if (cg != nullptr) CHECK(cg->status == "completed");
 }

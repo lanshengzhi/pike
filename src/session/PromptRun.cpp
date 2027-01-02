@@ -710,9 +710,6 @@ struct SessionCoordinator::Impl::PromptRun
     req.hooks = host->active_hooks->user_prompt_submit;
     req.matcher_subject = "";
     req.context = host->BuildHookCommonContext(turn_id);
-    req.default_sandbox = host->active_hooks->sandbox;
-    req.sandbox_writable_roots =
-        host->BuildHookSandboxWritableRoots(req.context.cwd);
     req.cancel_token =
         cancel_token.CanBeCancelled() ? cancel_token : run_cancel.Token();
     req.write_event_fields = [fields](pike::json::Writer& w) {
@@ -1361,9 +1358,6 @@ struct SessionCoordinator::Impl::PromptRun
     input.last_assistant_message = LastCommittedAssistantText(*host);
     input.stop_hook_active = stop_hook_active;
     input.stop_continuations_used = stop_continuations_used;
-    input.default_sandbox = host->active_hooks->sandbox;
-    input.sandbox_writable_roots =
-        host->BuildHookSandboxWritableRoots(input.common.cwd);
     input.artifacts_dir = host->pipeline.ArtifactsDir();
     input.cancel_token = run_cancel.Token();
     co_return co_await stop_hook_detail::RunStopHookGate(std::move(input));
@@ -1383,6 +1377,11 @@ struct SessionCoordinator::Impl::PromptRun
     if (stop_res.cancelled) {
       Finish(*host,
              pike::Fail(pike::ErrorCode::kCancelled, "prompt run interrupted"));
+      co_return false;
+    }
+    if (!stop_res.check_failure.empty()) {
+      Finish(*host, pike::Fail(pike::ErrorCode::kPermissionDenied,
+                               std::move(stop_res.check_failure)));
       co_return false;
     }
     if (!stop_res.cap_warning.empty()) {

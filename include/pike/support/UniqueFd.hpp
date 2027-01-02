@@ -3,6 +3,7 @@
 #include "pike/support/Result.hpp"
 
 #include <cstdio>
+#include <limits>
 #include <memory>
 #include <string>
 #include <unistd.h>
@@ -88,6 +89,8 @@ using UniqueFile = std::unique_ptr<std::FILE, FileCloser>;
 // Returns ErrorCode::kNotFound when `path` does not exist (ENOENT) and
 // ErrorCode::kIoError for other open/read failures, with errno in
 // `sys_or_http_code` and `std::strerror(errno)` in `message`.
-[[nodiscard]] Result<std::string> ReadFileToString(const std::string& path);
+[[nodiscard]] Result<std::string> ReadFileToString(
+    const std::string& path,
+    std::size_t max_bytes = std::numeric_limits<std::size_t>::max());
 
 }  // namespace pike

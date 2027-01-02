@@ -428,7 +428,7 @@ TEST_CASE(
   CHECK(StopGenesisRecords(snap).size() == 1U);
 }
 
-TEST_CASE("Hook stop: on_error deny blocks and default warn fails open") {
+TEST_CASE("Hook stop: failed checks end the run and advisory failures warn") {
   using namespace hook_stop_test;
 
   SUBCASE("hook_error with opt-in on_error deny blocks with error reason") {
@@ -445,31 +445,26 @@ TEST_CASE("Hook stop: on_error deny blocks and default warn fails open") {
     auto& coord = rig.C();
     StreamRecorder rec{coord};
 
-    CHECK(PromptSync(rig.loop, coord, "run strict").has_value());
-    CHECK(rig.models->Inference().RecordedRequests().size() == 2U);
+    CHECK_FALSE(PromptSync(rig.loop, coord, "run strict").has_value());
+    CHECK(rig.models->Inference().RecordedRequests().size() == 1U);
     const auto& snap = coord.Snapshot();
-    CHECK(snap.last_outcome == RunOutcome::kCompleted);
-    const auto deltas = StopDeltaRecords(snap);
-    REQUIRE(deltas.size() == 1U);
-    if (deltas[0] != nullptr && deltas[0]->record) {
-      CHECK(std::get<RuntimeContextDeltaRecord>(*(*deltas[0]).record)
-                .content.find("boom failure") != std::string::npos);
-    }
+    CHECK(snap.last_outcome == RunOutcome::kError);
+    CHECK(StopDeltaRecords(snap).empty());
     const auto completed =
         StopCompletedPatches(VerifyPatchesMatchSnapshot(rec, snap));
-    REQUIRE(completed.size() == 2U);
+    REQUIRE(completed.size() == 1U);
     CHECK(completed[0].status == "failed");
-    CHECK(completed[1].status == "completed");
   }
 
-  SUBCASE("default on_error warn emits HookCompleted warning and settles") {
+  SUBCASE("explicit on_error warn emits HookCompleted warning and settles") {
     StopRig rig;
     const std::string dir = rig.root.Path();
     const std::string script =
         WriteCountingStopScript(dir, "errwarn",
                                 "sys.stderr.write('warn failure detail')\n"
                                 "sys.exit(1)\n");
-    rig.WriteHooks({StopHookJson("warn-gate", script)});
+    rig.WriteHooks(
+        {StopHookJson("warn-gate", script, R"({"on_error":"warn"})")});
     rig.Open({.turns = {TextTurn("clean answer")}});
     auto& coord = rig.C();
     StreamRecorder rec{coord};
@@ -503,13 +498,13 @@ TEST_CASE(
 
   StopRig rig;
   const std::string dir = rig.root.Path();
-  const std::string s_pass = pike::test::WriteHookTestScript(
-      dir, "mid-pass.py",
-      "import json, sys\n"
-      "sys.stdin.read()\n"
-      "print(json.dumps({'decision': 'pass', 'reason': 'IGNORED_PASS_REASON', "
-      "'additional_context': 'IGNORED_PASS_CTX'}))\n",
-      /*python=*/true);
+  const std::string s_pass =
+      pike::test::WriteHookTestScript(dir, "mid-pass.py",
+                                      "import json, sys\n"
+                                      "sys.stdin.read()\n"
+                                      "print(json.dumps({'decision': 'pass', "
+                                      "'reason': 'IGNORED_PASS_REASON'}))\n",
+                                      /*python=*/true);
   const std::string s_user = pike::test::WriteHookTestScript(
       dir, "user-deny.py",
       "import json, sys\n"
@@ -581,8 +576,7 @@ TEST_CASE(
     "block or inject") {
   using namespace hook_stop_test;
 
-  SUBCASE(
-      "allow and pass outcomes settle with one model turn and zero deltas") {
+  SUBCASE("unsupported stop decision fails the check") {
     StopRig rig;
     const std::string dir = rig.root.Path();
     const std::string s1 = pike::test::WriteHookTestScript(
@@ -598,10 +592,10 @@ TEST_CASE(
         /*python=*/true);
     rig.WriteHooks({StopHookJson("a", s1), StopHookJson("b", s2)});
     rig.Open({.turns = {TextTurn("done first try")}});
-    CHECK(PromptSync(rig.loop, rig.C(), "go").has_value());
+    CHECK_FALSE(PromptSync(rig.loop, rig.C(), "go").has_value());
     CHECK(rig.models->Inference().RecordedRequests().size() == 1U);
     CHECK(StopDeltaRecords(rig.C().Snapshot()).empty());
-    CHECK(LastAssistantText(rig.C().Snapshot()) == "done first try");
+    CHECK(rig.C().Snapshot().last_outcome == RunOutcome::kError);
   }
 
   SUBCASE("matcher that does not match empty subject skips all patches") {
@@ -642,7 +636,7 @@ TEST_CASE("Hook stop: config defaults resolve timeout and max continuations") {
   REQUIRE(loaded->config.stop.size() == 1U);
   CHECK(loaded->config.stop[0].timeout_ms == 30000U);
   CHECK(loaded->config.stop[0].on_error ==
-        pike::config::HookErrorPolicy::kWarn);
+        pike::config::HookErrorPolicy::kDeny);
 }
 
 namespace hook_stop_test {
@@ -1230,31 +1224,6 @@ TEST_CASE(
     CHECK(rig.models->Inference().RecordedRequests().size() == 1U);
     CHECK(StopDeltaRecords(coord.Snapshot()).empty());
   }
-}
-
-TEST_CASE("Hook stop: PIKE_HOOK_DEPTH skips stop hooks without patches") {
-  using namespace hook_stop_test;
-
-  StopRig rig;
-  const std::string dir = rig.root.Path();
-  const std::string script = WriteCountingStopScript(
-      dir, "depthskip",
-      "print(json.dumps({'decision':'deny','reason':'NO'}))\n");
-  rig.WriteHooks({StopHookJson("depth-stop", script)});
-  rig.Open({.turns = {TextTurn("settled under hook depth")}});
-  ScopedEnv depth_one{"PIKE_HOOK_DEPTH", "1"};
-  auto& coord = rig.C();
-  StreamRecorder rec{coord};
-
-  CHECK(PromptSync(rig.loop, coord, "nested run").has_value());
-  const auto& snap = coord.Snapshot();
-  const auto& patches = VerifyPatchesMatchSnapshot(rec, snap);
-  CHECK(rig.models->Inference().RecordedRequests().size() == 1U);
-  CHECK(snap.last_outcome == RunOutcome::kCompleted);
-  CHECK_FALSE(StopPathExists(dir + "/depthskip.count"));
-  CHECK(StopStartedPatches(patches).empty());
-  CHECK(StopCompletedPatches(patches).empty());
-  CHECK(StopDeltaRecords(snap).empty());
 }
 
 TEST_CASE(

@@ -163,6 +163,107 @@ TEST_CASE(
   CheckHas(FormatPikeHelp(), "--no-hooks");
 }
 
+TEST_CASE("Hooks CLI: required checks fail closed and advisory failures warn") {
+  CliHooksFixture f;
+  const auto check = [&](std::string_view event, bool advisory) {
+    WriteFileWithParents(f.cli.ConfigDir() + "/hooks.json",
+                         "{\"hooks\":{\"" + std::string{event} +
+                             R"(":[{"command":["/bin/false"])" +
+                             (advisory ? R"(,"on_error":"warn")" : "") +
+                             "}]}}");
+    const auto r = f.RunPrint({});
+    CAPTURE(r.stderr_text);
+    CHECK(r.exit_code == (advisory ? 0 : 1));
+    CheckHas(r.stderr_text, "exited with code 1");
+    if (advisory) CheckHas(r.stdout_text, "mock reply ok");
+    if (!advisory && event == "stop")
+      CheckHas(r.stderr_text, "check not completed");
+    if (!advisory && event == "user_prompt_submit")
+      CHECK(r.stdout_text.empty());
+  };
+  SUBCASE("prompt") { check("user_prompt_submit", false); }
+  SUBCASE("stop") { check("stop", false); }
+  SUBCASE("advisory") { check("user_prompt_submit", true); }
+}
+
+TEST_CASE("Hooks CLI: failed reload keeps the live write guard") {
+  CliHooksFixture f;
+  const std::string hooks = f.cli.ConfigDir() + "/hooks.json";
+  WriteFileWithParents(
+      hooks,
+      R"({"hooks":{"pre_tool_use":[{"matcher":"write","command":["/bin/sh","-c","echo blocked >&2; exit 2"]}]}})");
+  const std::string turns = f.ws + "/turns";
+  CreateDirectories(turns);
+  sse::WriteTurns(
+      turns, std::vector<std::string>{
+                 sse::ToolCallTurn(
+                     {{"call1", "write", R"({"path":"out","content":"ok"})"}}),
+                 ChatTurn("done")});
+  EventLoop loop;
+  HostTestClient client{loop};
+  REQUIRE(client.SpawnStdio(
+      {"--mode", "host", "--no-session", "--no-mcp", "--approve"},
+      f.cli.Env({"PATH=/usr/bin:/bin", "PIKE_PROVIDER=mock",
+                 "PIKE_MOCK_SSE_DIR=" + turns}),
+      f.ws));
+  client.SendRequest("init", "initialize", [](json::Writer& w) {
+    w.Field("protocol_version", kHostProtocolVersion);
+  });
+  REQUIRE(ParseJson(client.WaitResponse("init")).GetBool("success") == true);
+  WriteFile(hooks, "{");
+  client.SendRequest("reload", "reload_resources", [](json::Writer&) {});
+  CHECK(ParseJson(client.WaitResponse("reload")).GetBool("success") == false);
+  client.SendRequest("p1", "submit_prompt",
+                     [](json::Writer& w) { w.Field("prompt", "hi"); });
+  REQUIRE(ParseJson(client.WaitResponse("p1")).GetBool("success") == true);
+  (void)client.WaitPatch("run_finished");
+  client.Close();
+  CHECK_FALSE(std::filesystem::exists(f.ws + "/out"));
+}
+
+TEST_CASE("Hooks CLI: a failed pre-tool check blocks the write") {
+  CliHooksFixture f;
+  const std::string turns = f.ws + "/turns";
+  CreateDirectories(turns);
+  sse::WriteTurns(
+      turns, std::vector<std::string>{
+                 sse::ToolCallTurn(
+                     {{"call1", "write", R"({"path":"out","content":"ok"})"}}),
+                 ChatTurn("done")});
+  const std::string hooks = f.cli.ConfigDir() + "/hooks.json";
+  const auto check = [&](std::string_view command, bool allowed = false) {
+    WriteFileWithParents(
+        hooks,
+        R"({"hooks":{"pre_tool_use":[{"matcher":"write","timeout_ms":100,"command":)" +
+            std::string{command} + "}]}}");
+    const auto r =
+        RunPike({"-p", "--no-session", "--no-mcp", "--approve", "hi"},
+                f.cli.Env({"PATH=/usr/bin:/bin", "PIKE_PROVIDER=mock",
+                           "PIKE_MOCK_SSE_DIR=" + turns}),
+                f.ws);
+    CAPTURE(r.stderr_text);
+    REQUIRE(r.exit_code == 0);
+    CheckHas(r.stdout_text, "done");
+    CHECK(std::filesystem::exists(f.ws + "/out") == allowed);
+    if (!allowed &&
+        command != R"(["/bin/sh","-c","echo blocked >&2; exit 2"])") {
+      CHECK_FALSE(r.stderr_text.empty());
+    }
+  };
+  SUBCASE("exit 1") { check(R"(["/bin/false"])"); }
+  SUBCASE("missing program") { check(R"(["/missing-guard"])"); }
+  SUBCASE("timeout") { check(R"(["/bin/sleep","2"])"); }
+  SUBCASE("invalid output") { check(R"(["/bin/echo","broken"])"); }
+  SUBCASE("duplicate decision") {
+    check(R"(["/bin/echo","{\"decision\":\"pass\",\"decision\":\"deny\"}"])");
+  }
+  SUBCASE("unsupported output") {
+    check(R"(["/bin/echo","{\"updated_output\":\"ok\"}"])");
+  }
+  SUBCASE("deny") { check(R"(["/bin/sh","-c","echo blocked >&2; exit 2"])"); }
+  SUBCASE("allow") { check(R"(["/bin/true"])", true); }
+}
+
 TEST_CASE("Hooks CLI: local pike -p hooks overrides and fail-fast E2E") {
   CliHooksFixture f;
   f.WriteUserHooks(f.MarkerScript("user", "user"));
@@ -216,17 +317,16 @@ TEST_CASE("Hooks CLI: local pike -p hooks overrides and fail-fast E2E") {
     }
   }
 
-  SUBCASE("same invalid entry under default discovery is non-fatal") {
+  SUBCASE("invalid discovered entry prevents startup") {
     WriteFileWithParents(
         f.cli.ConfigDir() + "/hooks.json",
         R"({"hooks":{"user_prompt_submit":[{"command":["x"],"timeout_ms":0}]}})");
     const auto r = f.RunPrint({});
     CAPTURE(r.stderr_text);
-    CHECK(r.exit_code == 0);
-    CheckHas(r.stdout_text, "mock reply ok");
-    // Invalid user entry skipped with diagnostic; trusted project hook still
-    // runs.
-    CHECK(ReadFileOrEmpty(f.hits) == "project\n");
+    CHECK(r.exit_code == 2);
+    CHECK(r.stdout_text.empty());
+    CHECK_FALSE(r.stderr_text.empty());
+    CHECK_FALSE(std::filesystem::exists(f.hits));
   }
 
   SUBCASE("conflicting or empty global hook flags exit 2") {

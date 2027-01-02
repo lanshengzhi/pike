@@ -55,8 +55,7 @@ std::string FoldStopBlockingText(
 
 bool HasMatchingStopHooks(const pike::tools::HookRunner* runner,
                           const pike::config::HooksConfig* hooks) noexcept {
-  if (runner == nullptr || hooks == nullptr || hooks->stop.empty() ||
-      pike::tools::HookRunner::HooksDisabledByDepth()) {
+  if (runner == nullptr || hooks == nullptr || hooks->stop.empty()) {
     return false;
   }
   for (const auto& def : hooks->stop) {
@@ -106,8 +105,6 @@ pike::Task<StopHookGateResult> RunStopHookGate(StopHookGateInput input) {
   req.matcher_subject = "";
   req.context = input.common;
   req.cancel_token = input.cancel_token;
-  req.default_sandbox = std::move(input.default_sandbox);
-  req.sandbox_writable_roots = std::move(input.sandbox_writable_roots);
   const bool active_flag = input.stop_hook_active;
   const auto last_msg = input.last_assistant_message;
   req.write_event_fields = [active_flag, last_msg](pike::json::Writer& w) {
@@ -128,6 +125,13 @@ pike::Task<StopHookGateResult> RunStopHookGate(StopHookGateInput input) {
       HasCancelledStopOutcome(summary.outcomes)) {
     result.cancelled = true;
     co_return result;
+  }
+  for (const auto& outcome : summary.outcomes) {
+    if (outcome.hook_error &&
+        outcome.decision == pike::tools::HookDecision::kDeny) {
+      result.check_failure = "stop check not completed: " + outcome.reason;
+      co_return result;
+    }
   }
   const pike::tools::HookOutputSpillContext spill =
       MakeStopSpillContext(cwd_copy, sid_copy, input.artifacts_dir);

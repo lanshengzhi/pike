@@ -2881,13 +2881,16 @@ struct HostSessionEndpoint::Impl {
 
     if (cmd == "reload_resources") {
       const auto st = channel.Submit(
-          pike::session::SessionCommand{pike::session::ReloadResources{}});
-      if (!weak.Alive()) return;
-      if (!st.has_value()) {
-        SendError(env.id, cmd, st.error());
-        return;
-      }
-      SendOk(env.id, cmd);
+          pike::session::SessionCommand{pike::session::ReloadResources{
+              .on_validated = [weak, id = env.id](pike::Status result) {
+                auto* self = weak.Get();
+                if (!self) return;
+                if (result)
+                  self->SendOk(id, "reload_resources");
+                else
+                  self->SendError(id, "reload_resources", result.error());
+              }}});
+      if (weak.Alive() && !st) SendError(env.id, cmd, st.error());
       return;
     }
     handled = false;

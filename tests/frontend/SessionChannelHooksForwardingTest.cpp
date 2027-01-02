@@ -93,7 +93,7 @@ struct ChannelHookEnv {
 }  // namespace
 
 TEST_CASE(
-    "SessionChannel hooks: no_hooks dominates explicit and survives reload") {
+    "SessionChannel hooks: no_hooks rejects conflicts and survives reload") {
   ChannelHookEnv e;
   e.WriteUserHooks(e.WriteMarkerScript("user", "user"));
   e.WriteProjectHooks(e.WriteMarkerScript("proj", "project"));
@@ -103,15 +103,14 @@ TEST_CASE(
             R"({"hooks":{"user_prompt_submit":[{"name":"exp-h","command":[")" +
                 exp_script + R"("]}]}})");
 
-  SUBCASE("no_hooks=true with missing hooks_config_path opens and skips all") {
+  SUBCASE("no_hooks alone suppresses discovery across reload") {
     auto spec = e.BaseSpec();
     spec.no_hooks = true;
-    spec.hooks_config_path = e.dir.Path() + "/definitely-missing-hooks.json";
     auto ch = e.OpenOk(spec);
     REQUIRE(pike::test::PromptSync(ch->Loop(), *ch, "first").has_value());
     CHECK_FALSE(std::filesystem::exists(e.hits));
 
-    // Even after /reload and trust change with explicit path also bad, still 0.
+    // Reload and trust changes preserve the explicit opt-out.
     REQUIRE(
         pike::test::SubmitChannelAndWaitPatch<pike::session::ResourcesReloaded>(
             *ch, pike::session::ReloadResources{})
@@ -126,21 +125,18 @@ TEST_CASE(
     CHECK_FALSE(std::filesystem::exists(e.hits));
   }
 
-  SUBCASE(
-      "no_hooks=true with valid explicit path runs zero hooks across reload") {
-    auto spec = e.BaseSpec();
-    spec.no_hooks = true;
-    spec.hooks_config_path = exp_json;
-    auto ch = e.OpenOk(spec);
-    REQUIRE(pike::test::PromptSync(ch->Loop(), *ch, "first").has_value());
-    CHECK_FALSE(std::filesystem::exists(e.hits));
-    REQUIRE(
-        pike::test::SubmitChannelAndWaitPatch<pike::session::ResourcesReloaded>(
-            *ch, pike::session::ReloadResources{})
-            .has_value());
-    REQUIRE(
-        pike::test::PromptSync(ch->Loop(), *ch, "after reload").has_value());
-    CHECK_FALSE(std::filesystem::exists(e.hits));
+  SUBCASE("no_hooks conflicts with an explicit file") {
+    for (const auto& path : {exp_json, e.dir.Path() + "/missing.json"}) {
+      pike::frontend::SessionChannel::Options opts{};
+      opts.spec = e.BaseSpec();
+      opts.spec.no_hooks = true;
+      opts.spec.hooks_config_path = path;
+      const auto channel =
+          pike::frontend::SessionChannel::Open(std::move(opts));
+      REQUIRE_FALSE(channel.has_value());
+      CHECK(channel.error().code == pike::ErrorCode::kInvalidArgument);
+      CHECK_FALSE(std::filesystem::exists(e.hits));
+    }
   }
 }
 

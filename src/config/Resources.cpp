@@ -1758,6 +1758,7 @@ pike::Result<ResourceSnapshot> ResourceLoader::Reload() {
       .project_trusted = next.trust.trusted,
       .no_hooks = options_.no_hooks,
       .explicit_path = options_.hooks_config_path,
+      .registered_tool_names = options_.registered_tool_names,
   });
   if (!hooks_res.has_value()) {
     return pike::Fail(hooks_res.error().code, hooks_res.error().message);
