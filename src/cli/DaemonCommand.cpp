@@ -3698,7 +3698,11 @@ class HostDaemonBridgeClient {
         sock_read_eof_ = true;
         DisarmStdin();
         CloseSocket();
-        MaybeComplete();
+        if (to_stdout_.Empty()) {
+          MaybeComplete();
+        } else {
+          FlushStdout();
+        }
         return;
       }
       if (errno == EINTR) continue;

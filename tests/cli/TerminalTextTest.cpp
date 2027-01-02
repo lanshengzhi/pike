@@ -4,9 +4,15 @@
 #include "PtyHarness.hpp"
 #include "TestDsl.hpp"
 #include "pike/frontend/TerminalText.hpp"
+#include "pike/support/UniqueFd.hpp"
 
 #include <doctest/doctest.h>
 
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <string>
@@ -126,6 +132,55 @@ TEST_CASE("Terminal text: CLI listings clean outside names") {
     CheckCliBytes(bytes);
     CHECK(bytes.contains("startend"));
   }
+}
+
+TEST_CASE("Terminal text: daemon attachment flushes the last partial line") {
+  TerminalFixture cli;
+  const auto path = cli.Root() + "/daemon.sock";
+  sockaddr_un addr{};
+  addr.sun_family = AF_UNIX;
+  REQUIRE(path.size() < sizeof(addr.sun_path));
+  std::ranges::copy(path, addr.sun_path);
+  pike::UniqueFd listener{::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0)};
+  REQUIRE(listener.Valid());
+  REQUIRE(::bind(listener.Get(), reinterpret_cast<sockaddr*>(&addr),
+                 sizeof(addr)) == 0);
+  REQUIRE(::listen(listener.Get(), 1) == 0);
+  auto p =
+      OpenPtySession({"--mode", "host", "--daemon=on", "--daemon-socket", path},
+                     cli.Env(), cli.Root());
+  pollfd incoming{.fd = listener.Get(), .events = POLLIN, .revents = 0};
+  REQUIRE(::poll(&incoming, 1, 5000) == 1);
+  pike::UniqueFd peer{
+      ::accept4(listener.Get(), nullptr, nullptr, SOCK_CLOEXEC)};
+  REQUIRE(peer.Valid());
+  const auto receive = [&](std::string_view command) {
+    std::string request;
+    while (!request.contains('\n')) {
+      pollfd ready{.fd = peer.Get(), .events = POLLIN, .revents = 0};
+      REQUIRE(::poll(&ready, 1, 5000) == 1);
+      std::array<char, 2048> buf{};
+      const auto count = ::read(peer.Get(), buf.data(), buf.size());
+      REQUIRE(count > 0);
+      request.append(buf.data(), static_cast<std::size_t>(count));
+    }
+    REQUIRE(request.contains(command));
+  };
+  const auto send = [&](std::string_view bytes) {
+    REQUIRE(::write(peer.Get(), bytes.data(), bytes.size()) ==
+            static_cast<ssize_t>(bytes.size()));
+  };
+  receive("daemon_ping");
+  send(R"({"success":true,"data":{"agent_dir":")" + cli.ConfigDir() + "\"}}\n");
+  receive("daemon_attach");
+  send("{\"success\":true}\nstart\x1b]52;");
+  send("c;YQ==\aend\nunfinished\x1b[2Jtail");
+  REQUIRE(::shutdown(peer.Get(), SHUT_WR) == 0);
+  REQUIRE(p.WaitExit(5000));
+  CHECK(p.exit_code() == 0);
+  CheckCliBytes(p.output());
+  CHECK(p.output().contains("startend"));
+  CHECK(p.output().ends_with("unfinishedtail"));
 }
 
 TEST_CASE("Terminal text: Gateway errors follow the stderr destination") {
