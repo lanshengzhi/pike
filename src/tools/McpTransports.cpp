@@ -31,6 +31,8 @@ constexpr std::size_t kHardMaxStderrBytes = std::size_t{1} << 20;
 constexpr std::string_view kProtocolVersionHeader = "MCP-Protocol-Version";
 constexpr std::string_view kSessionHeader = "Mcp-Session-Id";
 constexpr std::size_t kHardMaxHttpResponseBytes = std::size_t{32} << 20;
+constexpr std::chrono::milliseconds kStdioInputGrace{500};
+constexpr std::chrono::seconds kStdioTermGrace{2};
 constexpr std::chrono::milliseconds kDefaultGetReconnectInitialDelay{1000};
 constexpr std::chrono::milliseconds kMaxGetReconnectDelay{30000};
 constexpr std::size_t kMaxGetReconnectRetries = 5;
@@ -173,7 +175,7 @@ class McpStdioClient final : public McpToolSource {
     ProcDriver::SpawnConfig spawn{
         .retain_output = false,
         .stdin_pipe = true,
-        .termination_grace = std::chrono::seconds{2},
+        .termination_grace = kStdioTermGrace,
         .working_directory = config_.cwd.empty()
                                  ? std::nullopt
                                  : std::optional<std::string>{config_.cwd},
@@ -374,8 +376,7 @@ class McpStdioClient final : public McpToolSource {
 
   void StopServer() noexcept {
     if (procs_ && server_op_ != 0 && !server_exited_) {
-      ProcDriver::Shutdown(std::move(procs_), server_op_,
-                           std::chrono::milliseconds{500});
+      ProcDriver::Shutdown(std::move(procs_), kStdioInputGrace);
     }
   }
 

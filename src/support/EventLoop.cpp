@@ -95,11 +95,29 @@ EventLoop::EventLoop()
 }
 
 EventLoop::~EventLoop() {
-  // All children are already closing. Pump once for the whole batch, with
-  // one deadline for stdin closure, TERM, final pipe drain and reaping.
-  const auto deadline = DeadlineAfter(Milliseconds{3000});
-  while (!closing_processes_.empty()) {
-    if (!RunUntil(closing_processes_.begin()->first, deadline)) break;
+  if (closing_drivers_.empty()) return;
+  // Other callback owners may already have been destroyed. Keep only the
+  // current watches of the detached children and their subsequent work.
+  std::unordered_set<int> cleanup_fds;
+  std::unordered_set<OpId> cleanup_timers;
+  for (const auto& [op, driver] : closing_drivers_) {
+    driver->CollectCleanupWatches(op, cleanup_fds, cleanup_timers);
+  }
+  std::vector<int> stale_fds;
+  for (const auto& [fd, entry] : fds_) {
+    if (!cleanup_fds.contains(fd)) stale_fds.push_back(fd);
+  }
+  for (const int fd : stale_fds) (void)RemoveFd(fd);
+  std::vector<OpId> stale_timers;
+  for (const auto& timer : timers_) {
+    if (!cleanup_timers.contains(timer.id)) stale_timers.push_back(timer.id);
+  }
+  for (const OpId id : stale_timers) (void)CancelTimer(id);
+
+  constexpr Milliseconds kCleanupBudget{3000};
+  const auto deadline = DeadlineAfter(kCleanupBudget);
+  while (!closing_drivers_.empty()) {
+    if (!RunUntil(closing_drivers_.begin()->first, deadline)) break;
   }
 }
 
@@ -145,7 +163,7 @@ void EventLoop::Complete(OpId op) noexcept {
   if (op == 0) {
     return;
   }
-  closing_processes_.erase(op);
+  const auto closing = closing_drivers_.extract(op);
   pending_ops_.erase(op);
   if (pending_ops_.empty() && pending_ops_.bucket_count() > 64) {
     std::unordered_set<OpId>{}.swap(pending_ops_);

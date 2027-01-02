@@ -60,6 +60,8 @@ class EventLoop {
   using Milliseconds = std::chrono::milliseconds;
 
   EventLoop();
+  // Allow detached process cleanup up to three seconds across all drivers.
+  // Only cleanup watches run during teardown.
   ~EventLoop();
   EventLoop(const EventLoop&) = delete;
   EventLoop& operator=(const EventLoop&) = delete;
@@ -218,9 +220,9 @@ class EventLoop {
   std::size_t frame_depth_{0};
   std::vector<std::move_only_function<void()>> parked_releases_{};
 
-  // Keep detached children alive through their last group signal and reap.
+  // Keep detached drivers alive through their last group signal and reap.
   // Destroy drivers before the fd and timer registries they use.
-  std::unordered_map<OpId, std::unique_ptr<ProcDriver>> closing_processes_;
+  std::unordered_map<OpId, std::shared_ptr<ProcDriver>> closing_drivers_;
 };
 
 }  // namespace pike

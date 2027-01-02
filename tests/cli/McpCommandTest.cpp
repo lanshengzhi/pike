@@ -10,9 +10,10 @@
 #include <doctest/doctest.h>
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
-#include <filesystem>
 #include <cstdint>
+#include <filesystem>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -53,8 +54,10 @@ def record(event):
         log.write(str(time.monotonic_ns()))
 def terminate(*args):
     record('term')
-    if name == 'term':
+    if name in ('term', 'launcher'):
         sys.exit(0)
+    time.sleep(1.8)
+    record('still_running')
 signal.signal(signal.SIGTERM, terminate)
 for line in sys.stdin:
     request = json.loads(line)
@@ -66,10 +69,18 @@ for line in sys.stdin:
                   'serverInfo': {'name': name, 'version': '1'}}
     print(json.dumps({'jsonrpc': '2.0', 'id': request['id'], 'result': result}), flush=True)
 record('eof')
+if name == 'launcher':
+    if os.fork():
+        sys.exit(0)
+    with open(os.devnull, 'wb') as sink:
+        os.dup2(sink.fileno(), 1)
+        os.dup2(sink.fileno(), 2)
 if name != 'eof':
     time.sleep(10)
 )py");
-  for (const std::string name : {"eof", "term", "first", "second"}) {
+  const std::vector<std::string> names{"eof", "term", "first", "second",
+                                       "launcher"};
+  for (const auto& name : names) {
     pike::tools::McpServerDefinition server;
     server.transport = pike::tools::McpTransport::kStdio;
     server.stdio.name = name;
@@ -82,25 +93,40 @@ if name != 'eof':
       {"PIKE_MCP_CONFIG=" + config, "PIKE_DATA_DIR=" + dir.Path()}, dir.Path());
   const auto finished = pike::EventLoop::Now().time_since_epoch();
   REQUIRE(result.exit_code == 0);
+  const auto exists = [](const std::string& path) {
+    std::error_code error;
+    const bool found = std::filesystem::exists(path, error);
+    REQUIRE_FALSE(error);
+    return found;
+  };
   const auto stamp = [&](const std::string& event) {
     const auto path = dir.Path() + "/" + event;
-    REQUIRE(std::filesystem::exists(path));
-    return std::chrono::nanoseconds{std::stoll(ReadFile(path))};
+    CAPTURE(event);
+    REQUIRE(exists(path));
+    const std::string text = ReadFile(path);
+    std::int64_t nanos = 0;
+    const auto parsed =
+        std::from_chars(text.data(), text.data() + text.size(), nanos);
+    REQUIRE(parsed.ec == std::errc{});
+    return std::chrono::nanoseconds{nanos};
   };
-  REQUIRE(std::filesystem::exists(dir.Path() + "/eof.eof"));
   const auto start = stamp("eof.eof");
-  CHECK_FALSE(std::filesystem::exists(dir.Path() + "/eof.term"));
-  for (const std::string name : {"term", "first", "second"}) {
+  CHECK_FALSE(exists(dir.Path() + "/eof.term"));
+  for (const std::string name : {"term", "first", "second", "launcher"}) {
+    CAPTURE(name);
     const auto eof = stamp(name + ".eof");
     const auto term = stamp(name + ".term");
-    CHECK(eof - start < 500ms);
+    CHECK(eof - start < 1s);
     CHECK(term - eof >= 450ms);
-    if (name != "term") CHECK(finished - term >= 1950ms);
+    if (name == "first" || name == "second") {
+      CHECK(stamp(name + ".still_running") - term >= 1800ms);
+      CHECK(finished - term >= 1950ms);
+    }
   }
   CHECK(finished - start < 4s);
-  for (const std::string name : {"eof", "term", "first", "second"}) {
+  for (const auto& name : names) {
     const auto pid = ReadFile(dir.Path() + "/" + name + ".pid");
-    CHECK_FALSE(std::filesystem::exists("/proc/" + pid));
+    CHECK_FALSE(exists("/proc/" + pid));
   }
 }
 

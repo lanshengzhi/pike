@@ -312,7 +312,21 @@ TEST_CASE("ProcDriver: exit/signal, streaming, limits, merged stderr, stdin") {
   }
 }
 
-TEST_CASE("ProcDriver closes input and settles the first cancellation once") {
+TEST_CASE("ProcDriver shutdown isolates teardown from unrelated callbacks") {
+  bool called = false;
+  {
+    EventLoop loop;
+    auto driver = std::make_unique<ProcDriver>(loop);
+    const auto op = driver->Spawn({"/bin/sh", "-c", "cat >/dev/null"},
+                                  {.stdin_pipe = true}, {}, {});
+    REQUIRE(op.has_value());
+    (void)loop.ScheduleTimerAfter(0ms, [&] { called = true; });
+    ProcDriver::Shutdown(std::move(driver), 5ms);
+  }
+  CHECK_FALSE(called);
+}
+
+TEST_CASE("ProcDriver closes input and settles each operation once") {
   namespace property = pike::test::property;
   enum class Action { kWrite, kClose, kCancel, kCancelAll, kShutdown };
   const property::Property<Action> lifecycle{
@@ -332,7 +346,7 @@ TEST_CASE("ProcDriver closes input and settles the first cancellation once") {
         bool detached = false;
         for (const Action action : actions) {
           if (action == Action::kShutdown) {
-            ProcDriver::Shutdown(std::move(procs), *op, 5ms);
+            ProcDriver::Shutdown(std::move(procs), 5ms);
             detached = true;
             break;
           }
