@@ -483,9 +483,22 @@ struct SessionCoordinator::Impl::PromptRun
     return req;
   }
 
-  pike::ai::InferenceRequest BuildTurnRequest(
-      Host& host, std::vector<std::string>* media_notices = nullptr) const {
-    return BuildTurnRequest(host, CollectStagedRecords(), media_notices);
+  void PrepareInferenceRequest(Host& host) {
+    std::vector<std::string> media_notices;
+    current_request =
+        BuildTurnRequest(host, CollectStagedRecords(), &media_notices);
+    if (media_notices.empty()) return;
+
+    std::vector<pike::config::ResourceDiagnostic> diags;
+    diags.reserve(media_notices.size());
+    for (std::string& notice : media_notices) {
+      diags.push_back(pike::config::ResourceDiagnostic{
+          .severity = pike::config::DiagnosticSeverity::kWarning,
+          .scope = "media",
+          .message = std::move(notice),
+      });
+    }
+    host.PublishMediaDiagnostics(diags);
   }
 
   prun_detail::RecoveryDecision DecideRecovery(
@@ -971,24 +984,11 @@ struct SessionCoordinator::Impl::PromptRun
     }
     auto self = shared_from_this();
     retries_used = 0;
-    std::vector<std::string> media_notices;
-    current_request = BuildTurnRequest(*host, &media_notices);
-    if (!media_notices.empty()) {
-      std::vector<pike::config::ResourceDiagnostic> diags;
-      diags.reserve(media_notices.size());
-      for (std::string& notice : media_notices) {
-        diags.push_back(pike::config::ResourceDiagnostic{
-            .severity = pike::config::DiagnosticSeverity::kWarning,
-            .scope = "media",
-            .message = std::move(notice),
-        });
-      }
-      host->PublishMediaDiagnostics(diags);
-    }
-
     while (!finished) {
+      // Recompile for every attempt so retries see current settings and media.
+      PrepareInferenceRequest(*host);
       host = host_handle.Get();
-      if (!host) {
+      if (!host || finished) {
         co_return false;
       }
       streamed.Reset();
@@ -1032,7 +1032,6 @@ struct SessionCoordinator::Impl::PromptRun
           }
           if (*compacted) {
             retries_used = 0;
-            current_request = BuildTurnRequest(*host);
             continue;
           }
         }
@@ -1052,9 +1051,6 @@ struct SessionCoordinator::Impl::PromptRun
           Finish(*host, std::unexpected(err));
           co_return false;
         }
-        // Refresh request before retrying so mid-run SetThinkingLevel /
-        // SetCachePolicy updates apply immediately to the next inference call.
-        current_request = BuildTurnRequest(*host);
         continue;
       }
       if (decision.action == prun_detail::RecoveryAction::kCompact) {
@@ -1080,7 +1076,6 @@ struct SessionCoordinator::Impl::PromptRun
           co_return false;
         }
         retries_used = 0;
-        current_request = BuildTurnRequest(*host);
         continue;
       }
       Finish(*host, std::unexpected(err));
