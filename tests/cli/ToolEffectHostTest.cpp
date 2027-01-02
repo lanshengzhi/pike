@@ -77,6 +77,216 @@ std::optional<pike::json::Value> FindToolMessageInCapture(
   return std::nullopt;
 }
 
+void StartPolicyHost(HostTestClient& client, const IsolatedCliEnv& cli) {
+  const std::string sse_dir = cli.Root() + "/mock_sse";
+  CreateDirectories(sse_dir);
+  WriteFile(sse_dir + "/turn-0.sse",
+            MakeToolCallSse("write-1", "write",
+                            R"({"path":"pending.txt","content":"first"})"));
+  WriteFile(sse_dir + "/turn-1.sse",
+            MakeToolCallSse("write-2", "write",
+                            R"({"path":"next.txt","content":"second"})"));
+  WriteFile(sse_dir + "/turn-2.sse", MakeTextSse("done"));
+
+  REQUIRE(client.SpawnStdio(
+      {"--mode", "host", "--no-session", "--no-mcp", "--no-hooks", "--provider",
+       "mock", "--model", "mock/mock-effect"},
+      cli.Env({"PIKE_MOCK_SSE_DIR=" + sse_dir}), cli.Root()));
+  client.SendRequest("init", "initialize", [](json::Writer& w) {
+    w.Field("protocol_version", kHostProtocolVersion);
+  });
+  REQUIRE(ParseJson(client.WaitResponse("init")).GetBool("success") == true);
+  (void)client.WaitEvent("snapshot");
+}
+
+json::Value ReplacePolicy(HostTestClient& client, std::string_view policy,
+                          std::vector<std::string>* frames = nullptr) {
+  client.SendRequest("policy", "set_execution_policy",
+                     [&](json::Writer& w) { w.RawField("policy", policy); });
+  return ParseJson(client.WaitResponse("policy", frames));
+}
+
+void SubmitWrites(HostTestClient& client) {
+  client.SendRequest("prompt", "submit_prompt",
+                     [](json::Writer& w) { w.Field("prompt", "write files"); });
+  REQUIRE(ParseJson(client.WaitResponse("prompt")).GetBool("success") == true);
+}
+
+TEST_CASE("Host rejects invalid Execution Policy updates during approval") {
+  IsolatedCliEnv cli;
+  EventLoop loop;
+  HostTestClient client{loop};
+  StartPolicyHost(client, cli);
+  REQUIRE(ReplacePolicy(client, R"({"preset":"approval_required"})")
+              .GetBool("success") == true);
+  SubmitWrites(client);
+  const auto approval = ParseJson(client.WaitHostRequest("tool_approval"));
+  const auto id = approval.GetString("id");
+  REQUIRE(id.has_value());
+
+  std::vector<std::string> frames;
+  std::string_view invalid;
+  SUBCASE("empty policy") { invalid = "{}"; }
+  SUBCASE("empty preset") { invalid = R"({"preset":""})"; }
+  SUBCASE("only Bash") { invalid = R"({"bash":"deny"})"; }
+  SUBCASE("invalid disposition") {
+    invalid = R"({"preset":"full_access","edit_workspace":"invalid"})";
+  }
+  SUBCASE("null restriction") {
+    invalid = R"({"preset":"full_access","edit_workspace":null})";
+  }
+  SUBCASE("duplicate category") {
+    invalid =
+        R"({"preset":"full_access","edit_workspace":"allow","edit_workspace":"deny"})";
+  }
+  SUBCASE("empty tool rule") {
+    invalid = R"({"preset":"full_access","tool_rules":{"write":{}}})";
+  }
+  SUBCASE("empty server rule") {
+    invalid = R"({"preset":"full_access","mcp_server_rules":{"server":{}}})";
+  }
+  SUBCASE("preset expansion") {
+    invalid = R"({"preset":"approval_required","edit_workspace":"allow"})";
+  }
+  SUBCASE("tool rule expands preset") {
+    invalid =
+        R"({"preset":"approval_required","tool_rules":{"write":"allow"}})";
+  }
+  SUBCASE("unknown field") {
+    invalid = R"({"preset":"full_access","edit_workspce":"deny"})";
+  }
+  SUBCASE("unsupported preset") { invalid = R"({"preset":"read_only"})"; }
+  SUBCASE("nonexistent extra root") {
+    invalid = R"({"preset":"full_access","extra_roots":["missing"]})";
+  }
+  SUBCASE("missing path before parent component") {
+    invalid = R"({"preset":"full_access","extra_roots":["missing/.."]})";
+  }
+  SUBCASE("conflicting server and global tool rules") {
+    invalid =
+        R"({"preset":"full_access","tool_rules":{"mcp__srv__write":"deny"},"mcp_server_rules":{"srv":{"tool_rules":{"write":"allow"}}}})";
+  }
+  SUBCASE("empty read root") {
+    invalid = R"({"preset":"full_access","extra_read_roots":[""]})";
+  }
+  SUBCASE("nested duplicate rule") {
+    invalid =
+        R"({"preset":"full_access","tool_rules":{"write":"allow","write":"deny"}})";
+  }
+  SUBCASE("duplicate policy parameter") { invalid = {}; }
+  if (invalid.empty()) {
+    client.SendRequest("policy", "set_execution_policy", [](json::Writer& w) {
+      w.RawField("policy", R"({"preset":"full_access"})");
+      w.RawField("policy", R"({"preset":"approval_required"})");
+    });
+  } else {
+    client.SendRequest("policy", "set_execution_policy",
+                       [&](json::Writer& w) { w.RawField("policy", invalid); });
+  }
+  const auto rejected = ParseJson(client.WaitResponse("policy", &frames));
+  CHECK(rejected.GetBool("success") == false);
+  CHECK(rejected.GetString("error_code") == "invalid_argument");
+
+  client.SendRequest("snapshot", "get_snapshot");
+  const auto response = ParseJson(client.WaitResponse("snapshot", &frames));
+  const auto snapshot =
+      RequireField(RequireField(response, "data"), "snapshot");
+  const auto policy = RequireField(snapshot, "execution_policy");
+  CHECK(policy.GetString("edit_workspace").value_or("") == "ask");
+  const auto pending = RequireField(snapshot, "pending_interactions");
+  REQUIRE(pending.AsArray() != nullptr);
+  CHECK(pending.AsArray()->size() == 1);
+  if (!pending.AsArray()->empty()) {
+    CHECK(pending.AsArray()->front().GetString("interaction_id") ==
+          approval.GetString("interaction_id"));
+    const auto decline = [](json::Writer& w) {
+      w.Field("decision", "decline");
+    };
+    client.SendHostResponseOk(*id, decline);
+    const auto next =
+        ParseJson(client.WaitHostRequest("tool_approval", &frames));
+    REQUIRE(next.GetString("id").has_value());
+    client.SendHostResponseOk(*next.GetString("id"), decline);
+  }
+  if (snapshot.GetBool("turn_settled") != true) {
+    (void)client.WaitPatch("run_finished", &frames);
+  }
+  for (const auto& frame : frames) {
+    const auto event = ParseJson(frame);
+    if (const auto* patch = event.Find("patch")) {
+      CHECK_FALSE(patch->GetString("kind") == "execution_policy_changed");
+    }
+  }
+  std::error_code ec;
+  CHECK_FALSE(std::filesystem::exists(cli.Root() + "/pending.txt", ec));
+  CHECK_FALSE(std::filesystem::exists(cli.Root() + "/next.txt", ec));
+  client.Close();
+}
+
+TEST_CASE("Host applies complete Execution Policy updates to pending writes") {
+  IsolatedCliEnv cli;
+  EventLoop loop;
+  HostTestClient client{loop};
+  StartPolicyHost(client, cli);
+  REQUIRE(ReplacePolicy(client, R"({"preset":"approval_required"})")
+              .GetBool("success") == true);
+  SubmitWrites(client);
+  const auto approval = ParseJson(client.WaitHostRequest("tool_approval"));
+  std::string_view disposition;
+  SUBCASE("allow") { disposition = "allow"; }
+  SUBCASE("ask") { disposition = "ask"; }
+  SUBCASE("deny") { disposition = "deny"; }
+  json::Writer policy;
+  policy.BeginObject();
+  policy.Field("read_workspace", "allow");
+  policy.Field("read_outside_workspace", "ask");
+  policy.Field("edit_workspace", disposition);
+  policy.Field("edit_outside_workspace", "deny");
+  policy.Field("bash", "deny");
+  policy.Field("mcp_read_only", "deny");
+  policy.Field("mcp_mutating", "deny");
+  policy.Field("other_dynamic", "deny");
+  policy.EndObject();
+  const auto response = ReplacePolicy(client, policy.Finish());
+  REQUIRE(response.GetBool("success") == true);
+  CHECK(RequireField(RequireField(response, "data"), "policy")
+            .GetString("edit_workspace") == disposition);
+  if (disposition == "ask") {
+    client.SendHostResponseOk(
+        approval.GetString("id").value_or(""),
+        [](json::Writer& w) { w.Field("decision", "accept"); });
+    const auto next = ParseJson(client.WaitHostRequest("tool_approval"));
+    client.SendHostResponseOk(
+        next.GetString("id").value_or(""),
+        [](json::Writer& w) { w.Field("decision", "decline"); });
+  }
+  (void)client.WaitPatch("run_finished");
+  CHECK(ReadFileToString(cli.Root() + "/pending.txt").value_or("") ==
+        (disposition == "deny" ? "" : "first"));
+  CHECK(ReadFileToString(cli.Root() + "/next.txt").value_or("") ==
+        (disposition == "allow" ? "second" : ""));
+  client.Close();
+}
+
+TEST_CASE(
+    "Host retains denied edits after an incomplete Execution Policy update") {
+  IsolatedCliEnv cli;
+  EventLoop loop;
+  HostTestClient client{loop};
+  StartPolicyHost(client, cli);
+  REQUIRE(ReplacePolicy(client,
+                        R"({"preset":"full_access","edit_workspace":"deny"})")
+              .GetBool("success") == true);
+  CHECK(ReplacePolicy(client, R"({"bash":"deny"})").GetBool("success") ==
+        false);
+  SubmitWrites(client);
+  (void)client.WaitPatch("run_finished");
+  std::error_code ec;
+  CHECK_FALSE(std::filesystem::exists(cli.Root() + "/pending.txt", ec));
+  CHECK_FALSE(std::filesystem::exists(cli.Root() + "/next.txt", ec));
+  client.Close();
+}
+
 TEST_CASE(
     "Tool effect Host Protocol: all four effect values persist across reopen "
     "and flow to next request") {
