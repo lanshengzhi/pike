@@ -317,8 +317,14 @@ struct PubModel {
       const bool settled = PumpCond(
           loop,
           [&] {
-            return box->outcome.has_value() &&
-                   (!worker_may_run || ctx->done_atomic.load());
+            // A cancelled queued write can settle without ever entering its
+            // worker. If staging began, require physical completion as before.
+            if (!box->outcome) return false;
+            if (box->outcome->code == pike::ErrorCode::kCancelled &&
+                !ctx->staged.load()) {
+              worker_may_run = false;
+            }
+            return !worker_may_run || ctx->done_atomic.load();
           },
           2s);
       if (!settled || !box->outcome.has_value()) {
