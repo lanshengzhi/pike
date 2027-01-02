@@ -955,7 +955,9 @@ class PosixTerminalPort final : public TerminalPort {
 
   void WriteOutput(std::string_view bytes) override {
     if (loop_.IsCleaningUp()) {
-      pike::EventLoop::WriteCleanupOutput(STDOUT_FILENO, bytes);
+      if (!pike::EventLoop::WriteCleanupOutput(STDOUT_FILENO, bytes)) {
+        output_complete_ = false;
+      }
       return;
     }
     for (std::size_t off = 0; off < bytes.size();) {

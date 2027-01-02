@@ -365,17 +365,18 @@ void EventLoop::FinishCleanup() noexcept {
   if (--cleanup_pending_ == 0) Complete(std::exchange(cleanup_op_, 0));
 }
 
-void EventLoop::WriteCleanupOutput(int fd, std::string_view text) noexcept {
+bool EventLoop::WriteCleanupOutput(int fd, std::string_view text) noexcept {
   const int flags = ::fcntl(fd, F_GETFL);
-  if (flags < 0) return;
+  if (flags < 0) return false;
   const bool change = (flags & O_NONBLOCK) == 0;
-  if (change && ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) return;
+  if (change && ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) return false;
   while (!text.empty()) {
     const ssize_t n = ::write(fd, text.data(), text.size());
     if (n <= 0) break;
     text.remove_prefix(static_cast<std::size_t>(n));
   }
-  if (change && ::fcntl(fd, F_SETFL, flags) != 0) return;
+  if (change && ::fcntl(fd, F_SETFL, flags) != 0) return false;
+  return text.empty();
 }
 
 void EventLoop::BeginCleanup() noexcept {

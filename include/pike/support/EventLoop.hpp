@@ -106,7 +106,7 @@ class EventLoop {
   [[nodiscard]] OpId PendingCleanup() const noexcept { return cleanup_op_; }
   // Best-effort cleanup diagnostics and terminal recovery must never wait on
   // a full pipe or terminal. Restore any changed file status flags on return.
-  static void WriteCleanupOutput(int fd, std::string_view text) noexcept;
+  static bool WriteCleanupOutput(int fd, std::string_view text) noexcept;
   // ---- Operation completion registry ----
   // An OpId identifies an asynchronous operation. CreateOp() registers the
   // operation as pending; drivers call Complete() when it resolves, erasing

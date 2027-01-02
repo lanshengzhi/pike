@@ -3606,16 +3606,13 @@ class StdioHostRunner {
                       writer_.InitError());
       return 1;
     }
-    if (!SetupStdin()) {
-      return 1;
-    }
-    if (!stdin_registered_) {
-      ScheduleBufferedStdin();
-    }
+    if (!SetupStdin()) return 1;
+    if (!stdin_registered_) ScheduleBufferedStdin();
     const auto status = loop_.RunUntil(
         done_op_, pike::EventLoop::Now() + std::chrono::hours{24});
     if (!status) {
-      detail::EmitErr(pike::FormatError(status.error()));
+      pike::EventLoop::WriteCleanupOutput(
+          STDERR_FILENO, pike::FormatError(status.error()) + "\n");
       return 1;
     }
     return write_failed_ ? 1 : 0;
@@ -3641,9 +3638,7 @@ class StdioHostRunner {
       stdin_registered_ = false;
     }
     endpoint_->RequestShutdown();
-    if (endpoint_->IsIdle() && !writer_.HasPending()) {
-      loop_.Complete(done_op_);
-    }
+    if (endpoint_->IsIdle() && !writer_.HasPending()) loop_.Complete(done_op_);
   }
 
   void PumpStdin() {
