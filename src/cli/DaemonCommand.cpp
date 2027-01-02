@@ -1824,7 +1824,9 @@ struct DaemonServer::Impl {
     const std::string_view status =
         finished->outcome == pike::session::RunOutcome::kCompleted ? "completed"
         : finished->outcome == pike::session::RunOutcome::kAborted ? "aborted"
-                                                                   : "error";
+        : finished->outcome == pike::session::RunOutcome::kTruncated
+            ? "truncated"
+            : "error";
     std::string error_text = finished->error_message;
     if (finished->outcome == pike::session::RunOutcome::kError) {
       if (const auto last_err = sess->channel->LastRunError()) {
@@ -2893,7 +2895,7 @@ int InterpretDaemonRunResponse(std::string_view response_json, bool json_mode) {
     detail::EmitErr(err.empty() ? std::string_view{"Request aborted"} : err);
     return 1;
   }
-  if (status != "completed") {
+  if (status != "completed" && status != "truncated") {
     const std::string_view err = data.GetString("error").value_or("");
     const std::string_view code =
         data.GetString("error_code").value_or("Internal");

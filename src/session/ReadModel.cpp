@@ -346,6 +346,8 @@ std::string_view FormatStopReason(pike::ai::FinishReason reason,
       return "aborted";
     case RunOutcome::kError:
       return "error";
+    case RunOutcome::kTruncated:
+      return "length";
     case RunOutcome::kCompleted:
       break;
   }

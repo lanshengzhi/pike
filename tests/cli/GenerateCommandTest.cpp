@@ -494,6 +494,26 @@ TEST_CASE("GenerateCommand: standalone pike generate --json E2E") {
   CHECK(bad_doc->Root().Find("error").GetString("code") == "invalid_argument");
 }
 
+TEST_CASE("GenerateCommand: length preserves the partial reply and usage") {
+  pike::test::IsolatedCliEnv cli;
+  const auto path = cli.Root() + "/reply.sse";
+  pike::test::WriteFile(
+      path,
+      R"(data: {"choices":[{"delta":{"content":"partial"},"finish_reason":"length"}],"usage":{"prompt_tokens":10,"completion_tokens":4,"total_tokens":14}})"
+      "\n\ndata: [DONE]\n\n");
+  auto env = cli.Env();
+  env.push_back("PIKE_PROVIDER=mock");
+  env.push_back("PIKE_MOCK_SSE=" + path);
+  const auto result = pike::test::RunPike(
+      {"generate", "--json", "--prompt", "question"}, env, cli.Root());
+  CHECK(result.exit_code == 1);
+  const auto doc = pike::json::ParseDoc(result.stdout_text);
+  REQUIRE(doc.has_value());
+  CHECK(doc->Root().GetString("outcome") == "truncated");
+  CHECK(doc->Root().GetString("text") == "partial");
+  CHECK(doc->Root().Find("usage").GetInt64("output") == 4);
+}
+
 TEST_CASE("GenerateCommand: daemon_generate_text RPC and EOF cancellation") {
   EventLoop loop;
   std::deque<HttpResponseScript> queue;

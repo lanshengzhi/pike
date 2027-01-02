@@ -45,7 +45,10 @@ ActiveWindow ConversationHistory::ResolveActiveWindow(
       continue;
     }
     window.records.push_back(
-        {.id = branch[i]->id, .record = branch[i]->record.get()});
+        {.id = branch[i]->id,
+         .record = branch[i]->record.get(),
+         .turn_id = branch[i]->turn_id ? std::string_view{*branch[i]->turn_id}
+                                       : std::string_view{}});
   }
   for (const ConversationRecord& record : staged) {
     window.records.push_back({.id = {}, .record = &record});

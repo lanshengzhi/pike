@@ -16,13 +16,15 @@ The latest explicit rename supplies the name for the whole session, regardless o
 
 Context Compaction changes what the model sees while preserving the tree. A Compaction Boundary identifies the first retained record because a count can drift as records arrive during summarization or a fork omits labels. If that ID matches no earlier record, the Active Window keeps nothing before the boundary. A [scoped projection](0003-host-protocol-and-daemon-attachment.md) can omit committed records, so the session resolves cuts against history even when a client requests only metadata.
 
+The planner limits the cut to older history before the current task and any unanswered input. This limit also applies to forced overflow recovery and to records retained by an earlier boundary. A later submission leaves a failed prompt unanswered. If there is no safe cut, Pike stops before the `pre_compact` Hook or summary request. [L6 Q102–104](https://github.com/lanshengzhi/pike/issues/229#issuecomment-8254041895)
+
 ## Recovery and pending input
 
 Opening a session restores history. Pike retains the operator's original text alongside any expansion so edits to a Skill or Prompt Template cannot change a past prompt on replay. `resume_run` starts a fresh Prompt Run only when the active branch has unfinished work (an unanswered user prompt, custom message, completed tool results awaiting a response, unresolved tool calls, blocked stop-hook context, or a failed or aborted attempt with work left), omitting trailing failed or aborted assistant responses from the request without inventing a user prompt. It rejects empty branches, Session Genesis or configuration alone, external context alone, normal completed answers, and text answers cut off by length. A missing tool result leaves the effects of the call uncertain. Check what actually happened outside Pike before repeating work.
 
 The Prompt Queue belongs to the live session. Steering waits for the current response and its tool calls to finish. The same Prompt Run can consume Follow-Up Messages once tool work and steering are exhausted.
 
-After an interrupt or failure, Held Input cannot start a run on its own. Submitting an ordinary prompt releases the hold. `resume_run` never sends Held Input. Callers can explicitly clear the queue, including as part of an interrupt; clearing also discards queued input waiting for a `user_prompt_submit` Lifecycle Hook. Switching branches or models requires deciding on Held Input first (clearing or submitting it). Reopening history cannot recover uncommitted input.
+After an interrupt, failure or truncated reply, Held Input cannot start a run on its own. Submitting an ordinary prompt releases the hold. `resume_run` never sends Held Input. Callers can explicitly clear the queue, including as part of an interrupt; clearing also discards queued input waiting for a `user_prompt_submit` Lifecycle Hook. Switching branches or models requires deciding on Held Input first (clearing or submitting it). Reopening history cannot recover uncommitted input.
 
 ## Copies and external context
 

@@ -880,6 +880,13 @@ void TuiController::HandleRunFinished(const pike::session::RunFinished& p) {
                    .body = p.error_message});
       }
       break;
+    case pike::session::RunOutcome::kTruncated:
+      pending_initial_messages_.clear();
+      pending_initial_attachments_.clear();
+      initial_msg_timer_.Cancel();
+      SetTransientStatus("response truncated at output limit");
+      resting_program_status_ = {.state = ProgramStatusState::kIdle};
+      break;
     case pike::session::RunOutcome::kError:
       pending_initial_messages_.clear();
       pending_initial_attachments_.clear();

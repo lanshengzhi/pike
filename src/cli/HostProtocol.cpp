@@ -539,6 +539,8 @@ constexpr std::string_view RunOutcomeName(
       return "aborted";
     case pike::session::RunOutcome::kError:
       return "error";
+    case pike::session::RunOutcome::kTruncated:
+      return "truncated";
   }
   return "error";
 }

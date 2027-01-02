@@ -16,6 +16,7 @@ struct ActiveWindow {
   struct Entry {
     std::string_view id{};  // Empty for a record not appended yet.
     const ConversationRecord* record{nullptr};
+    std::string_view turn_id{};
   };
 
   // Records older than the window. The model sees none of them, but the Prompt

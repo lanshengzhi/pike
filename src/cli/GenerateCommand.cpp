@@ -654,6 +654,7 @@ pike::Result<BuiltUserMessage> BuildUserMessage(
 }
 
 struct SingleStreamOutcome {
+  bool truncated{false};
   std::string text{};
   std::string response_model{};
   std::optional<pike::ai::TokenUsage> usage{};
@@ -671,6 +672,7 @@ pike::Task<pike::Result<SingleStreamOutcome>> RunSingleStreamOnce(
                 [&](const pike::ai::TextDelta& d) { out.text += d.text; },
                 [&](const pike::ai::TokenUsage& u) { out.usage = u; },
                 [&](const pike::ai::StreamFinished& fin) {
+                  out.truncated = fin.reason == pike::ai::FinishReason::kLength;
                   if (!fin.response_model.empty()) {
                     out.response_model = fin.response_model;
                   }
@@ -774,6 +776,10 @@ pike::Task<pike::Result<GenerateTextResponse>> RunSingleShotWithRuntime(
     }
     if (stream_res->usage.has_value()) {
       resp.usage = ConvertUsage(*stream_res->usage);
+    }
+    if (stream_res->truncated) {
+      resp.outcome = "truncated";
+      co_return resp;
     }
     if (output_schema.has_value()) {
       PIKE_CO_ASSIGN_OR_RETURN(std::string canonical_json,
@@ -886,8 +892,10 @@ void HandleInvestigateEvent(InvestigateBridgeState& bridge,
             if (asst->usage.has_value()) {
               AccumulateUsage(bridge.result.usage, *asst->usage);
             }
-            if (bridge.assistant_turns >= bridge.max_turns &&
-                !asst->tool_calls.empty()) {
+            if (asst->stop_reason == "length") {
+              bridge.result.final_text = asst->text;
+            } else if (bridge.assistant_turns >= bridge.max_turns &&
+                       !asst->tool_calls.empty()) {
               bridge.result.hit_turn_limit = true;
               (void)bridge.channel->Submit(
                   pike::session::InterruptRun{.clear_user_queue = true});
@@ -1089,7 +1097,9 @@ pike::Task<pike::Result<GenerateTextResponse>> RunInvestigateCoroutine(
                        std::to_string(max_turns) + ")");
   }
 
-  if (output_schema.has_value()) {
+  const bool truncated =
+      run_out.outcome == pike::session::RunOutcome::kTruncated;
+  if (!truncated && output_schema.has_value()) {
     co_return co_await SynthesizeInvestigateSchema(
         *channel, request, run_out, std::move(active_provider),
         std::move(active_model), thinking, *output_schema, std::move(warnings),
@@ -1102,6 +1112,8 @@ pike::Task<pike::Result<GenerateTextResponse>> RunInvestigateCoroutine(
       .model = std::move(active_model),
       .usage = run_out.usage,
       .warnings = std::move(warnings),
+      .outcome =
+          truncated ? std::optional<std::string>{"truncated"} : std::nullopt,
   };
 }
 
@@ -1470,6 +1482,11 @@ int RunGenerateCommand(std::span<const std::string_view> args) {
     detail::EmitOut(pike::json::ToJsonString(**result));
   } else {
     detail::EmitOut((*result)->text);
+  }
+  if ((*result)->outcome == "truncated") {
+    if (!cli.json_mode)
+      detail::EmitErr("Warning: response truncated at the output token limit");
+    return 1;
   }
   return 0;
 }
