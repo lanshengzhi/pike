@@ -222,6 +222,7 @@ class TuiController final {
       std::vector<pike::AttachmentInput> attachments, bool block_images,
       pike::CancelToken token);
   void DispatchNextInitialMessage();
+  void SubmitInitialMessage(InitialInput input);
   void CopyToClipboard(std::string text, std::string success_message);
   void SyncSizeFromPort();
   void ResumeFromTerminalHandoff();
@@ -281,7 +282,8 @@ class TuiController final {
   void CycleModel(int delta);
   void SelectModelByPattern(const std::string& pattern);
   void SubmitPromptLine(const std::string& line,
-                        pike::session::PromptDelivery delivery);
+                        pike::session::PromptDelivery delivery,
+                        std::optional<InitialInput> initial = std::nullopt);
   void SubmitEditorPrompt(pike::session::PromptDelivery delivery);
   void HandleSlash(const std::string& line,
                    pike::session::PromptDelivery delivery);
@@ -470,6 +472,7 @@ class TuiController final {
   std::string launch_workspace_root_{};
   std::size_t spinner_frame_index_{0};
 
+  std::optional<InitialInput> restoring_prompts_{};
   std::vector<pike::AttachmentInput> pending_attachments_{};
   std::vector<PendingImageMeta> pending_image_meta_{};
   std::unordered_map<std::string, std::string> inline_media_blobs_{};
@@ -512,6 +515,7 @@ class TuiController final {
   // destruction cancels all pending callbacks before controller state is torn
   // down.
   pike::ActiveTaskSlot initial_input_{};
+  pike::ActiveTaskSlot clipboard_image_{};
   pike::ActiveTaskSlot workspace_scan_slot_{};
   pike::ScopedLoopTimer status_timer_{};
   pike::ScopedLoopTimer esc_timer_{};

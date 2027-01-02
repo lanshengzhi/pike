@@ -557,41 +557,6 @@ std::pair<std::string, std::string> TuiController::CurrentProviderAndModel()
 
 // ---- Interactive Model / Thinking / Theme / Settings Actions --------------
 
-void TuiController::RestoreQueuedPromptsToEditor(bool quiet_if_empty) {
-  if (base_.queued_prompts.empty()) {
-    if (!quiet_if_empty) {
-      SetTransientStatus("no queued prompts to restore");
-      Render();
-    }
-    return;
-  }
-  std::vector<std::string> parts;
-  parts.reserve(base_.queued_prompts.size() + 1U);
-  for (const auto d : {pike::session::PromptDelivery::kSteer,
-                       pike::session::PromptDelivery::kFollowUp}) {
-    for (const auto& qp : base_.queued_prompts) {
-      if (qp.delivery == d) parts.push_back(qp.text);
-    }
-  }
-  if (const std::string cur = editor_.ExpandedText(); !TrimAscii(cur).empty()) {
-    parts.push_back(cur);
-  }
-  if (!SubmitCmd(pike::session::ClearQueuedPrompts{})) {
-    if (!quiet_if_empty) Render();
-    return;
-  }
-  editor_.SetText(JoinStrings(parts, "\n\n"), kEditorEnd);
-  ResetHistoryCursor(history_cursor_, history_);
-  if (!quiet_if_empty) {
-    SetTransientStatus("restored queued prompts to editor");
-    Render();
-  }
-}
-
-void TuiController::DequeuePromptsToEditor() {
-  RestoreQueuedPromptsToEditor(/*quiet_if_empty=*/false);
-}
-
 void TuiController::SetThinkingLevel(pike::ai::ThinkingLevel level) {
   ReportActionStatus(
       channel_.Submit(pike::session::SessionCommand{
@@ -991,17 +956,20 @@ void TuiController::RefreshCompletion(bool allow_exact) {
 }
 
 void TuiController::SubmitPromptLine(const std::string& line,
-                                     pike::session::PromptDelivery delivery) {
-  if (initial_input_.Active()) {
-    SetTransientStatus("Loading initial files. Press Esc to cancel.");
+                                     pike::session::PromptDelivery delivery,
+                                     std::optional<InitialInput> initial) {
+  if (initial_input_.Active() || clipboard_image_.Active()) {
+    SetTransientStatus("Loading attachments. Press Esc to cancel.");
     return Render();
   }
   const bool queued = base_.status == pike::session::SessionStatus::kRunning;
-  auto attachments = std::move(pending_attachments_);
-  auto image_meta = std::move(pending_image_meta_);
+  auto attachments = initial ? std::move(initial->attachments)
+                             : std::move(pending_attachments_);
+  auto image_meta =
+      initial ? std::move(initial->metadata) : std::move(pending_image_meta_);
   auto invoked_skills =
       ExtractSkillMentions(line, InvocableSkillOptions(base_));
-  ClearEditor();
+  if (!initial) ClearEditor();
   if (queued) {
     SetTransientStatus(delivery == pike::session::PromptDelivery::kFollowUp
                            ? "follow-up queued"
@@ -1017,13 +985,27 @@ void TuiController::SubmitPromptLine(const std::string& line,
                                   .delivery = delivery};
   channel_.SubmitPromptAsync(
       std::move(cmd),
-      [weak, line, runs_before, attachments = std::move(attachments),
+      [weak, line, runs_before, startup = initial.has_value(),
+       attachments = std::move(attachments),
        image_meta = std::move(image_meta)](pike::Status sub) mutable {
         auto* self = weak.Get();
         if (!self || self->exit_requested_) return;
         if (!sub) {
-          self->pending_initial_messages_.clear();
-          if (self->editor_.empty()) self->editor_.SetText(line, kEditorEnd);
+          if (startup) self->pending_initial_messages_.clear();
+          if (self->restoring_prompts_) {
+            auto& restored = *self->restoring_prompts_;
+            restored.messages.push_back(line);
+            restored.attachments.insert(
+                restored.attachments.end(),
+                std::make_move_iterator(attachments.begin()),
+                std::make_move_iterator(attachments.end()));
+            restored.metadata.insert(restored.metadata.end(),
+                                     image_meta.begin(), image_meta.end());
+            return;
+          }
+          const auto draft = self->editor_.ExpandedText();
+          self->editor_.SetText(draft.empty() ? line : line + "\n\n" + draft,
+                                kEditorEnd);
           const bool aborted =
               self->base_.prompt_runs == runs_before + 1 &&
               self->base_.last_outcome == pike::session::RunOutcome::kAborted;
@@ -1336,8 +1318,9 @@ void TuiController::HandleShell(std::string command,
 
 void TuiController::InterruptRun() {
   ClearTransientStatus();
-  if (initial_input_.Active()) {
+  if (initial_input_.Active() || clipboard_image_.Active()) {
     initial_input_.Cancel();
+    clipboard_image_.Cancel();
     pending_initial_messages_.clear();
     SetTransientStatus("aborted");
     SyncActivity();

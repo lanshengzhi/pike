@@ -7,6 +7,7 @@
 #include "pike/support/StringUtils.hpp"
 #include "pike/support/Utf8.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -24,6 +25,11 @@ void AppendLineBreak(std::string& text) {
 }
 
 }  // namespace
+
+bool HasFileArguments(std::span<const std::string> positionals) {
+  return std::ranges::any_of(
+      positionals, [](const auto& arg) { return arg.starts_with('@'); });
+}
 
 Result<PromptInput> BuildPromptInput(std::span<const std::string> positionals,
                                      std::string_view stdin_content,

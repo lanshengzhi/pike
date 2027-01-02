@@ -64,6 +64,7 @@ struct OffloadPool::Impl {
   explicit Impl(EventLoop& loop_ref, UniqueFd efd, bool is_inline) noexcept
       : loop(loop_ref), event_fd(std::move(efd)), inline_mode(is_inline) {}
 
+  ~Impl() = default;
   Impl(const Impl&) = delete;
   Impl& operator=(const Impl&) = delete;
   Impl(Impl&&) = delete;
@@ -168,18 +169,19 @@ struct OffloadPool::Impl {
       std::lock_guard<std::mutex> lock(mutex);
       stopping = true;
       pending.clear();
+      // A cancelled read can still be inside open(). Its closure owns its
+      // inputs and exits without publishing once it sees stopping.
+      for (auto& worker : workers) {
+        const auto& job = worker.running;
+        if (job && job->owns_inputs &&
+            job->abandoned.load(std::memory_order_acquire)) {
+          worker.thread.detach();
+        }
+      }
     }
     cv.notify_all();
     for (auto& worker : workers) {
-      // Once stopping is set, workers never touch the loop, eventfd or
-      // running slots again. A cancelled read can still be inside open().
-      const auto& job = worker.running;
-      if (job && job->owns_inputs &&
-          job->abandoned.load(std::memory_order_acquire)) {
-        worker.thread.detach();
-      } else {
-        worker.thread.join();
-      }
+      if (worker.thread.joinable()) worker.thread.join();
     }
     workers.clear();
     {

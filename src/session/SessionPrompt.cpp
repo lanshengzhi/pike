@@ -425,9 +425,12 @@ void SessionCoordinator::Impl::SubmitPromptAsync(
     complete(SubmitPromptRun(command));
     return;
   }
-  if (HasPendingSubmission() &&
-      submissions.size() + broker.State().queued_prompts.size() >
-          config.max_queued_prompts) {
+  // A pending head can start the next run while idle. Every other pending
+  // submission needs a queue slot, even before its files have been opened.
+  const auto outstanding =
+      submissions.size() + broker.State().queued_prompts.size();
+  if ((HasActiveWork() && outstanding >= config.max_queued_prompts) ||
+      outstanding > config.max_queued_prompts) {
     complete(Fail(ErrorCode::kInvalidArgument, "prompt queue is full"));
     return;
   }
@@ -446,9 +449,10 @@ void SessionCoordinator::Impl::DrainSubmissions() {
       auto next = std::move(submissions.front());
       submissions.pop_front();
       if (next.before_admission) next.before_admission();
-      if (!weak.Alive()) {
-        next.complete(Fail(ErrorCode::kCancelled, "session destroyed"));
-        return;
+      if (!weak.Alive() || broker.State().status == SessionStatus::kClosed) {
+        next.complete(Fail(ErrorCode::kCancelled, "session closed"));
+        if (!weak.Alive()) return;
+        continue;
       }
       next.complete(SubmitPromptRun(next.command));
       if (!weak.Alive()) return;
@@ -493,14 +497,14 @@ void SessionCoordinator::Impl::FinishSubmission(
   auto next = std::move(submissions.front());
   submissions.pop_front();
   if (prepared && next.before_admission) next.before_admission();
-  if (!weak.Alive()) {
-    next.complete(Fail(ErrorCode::kCancelled, "session destroyed"));
-    return;
+  if (!weak.Alive() || broker.State().status == SessionStatus::kClosed) {
+    next.complete(Fail(ErrorCode::kCancelled, "session closed"));
+  } else {
+    Status result = prepared ? AdmitOrEnqueuePrompt(std::move(*prepared),
+                                                    next.command.delivery)
+                             : Status{std::unexpected(prepared.error())};
+    next.complete(std::move(result));
   }
-  Status result = prepared ? AdmitOrEnqueuePrompt(std::move(*prepared),
-                                                  next.command.delivery)
-                           : Status{std::unexpected(prepared.error())};
-  next.complete(std::move(result));
   if (!weak.Alive()) return;
   draining_submissions = was_draining;
   DrainSubmissions();

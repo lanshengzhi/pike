@@ -5,6 +5,7 @@
 #include "pike/cli/HostProtocol.hpp"
 
 #include <chrono>
+#include <filesystem>
 #include <optional>
 #include <string>
 #include <vector>
@@ -63,8 +64,12 @@ TEST_CASE(
   host.Submit("prompt", {host.path});
   REQUIRE(PumpUntil(host.loop, [&] { return lease.ReaderWaiting(); }));
   client.SendRequest("query", "get_session_stats");
+  client.SendRequest("inject", "inject_history", [](json::Writer& w) {
+    w.Field("context", "must wait for idle");
+  });
   client.SendRequest("stop", "interrupt_run");
   bool queried = false;
+  bool rejected_injection = false;
   bool interrupted = false;
   bool cancelled = false;
   const auto replies = client.ReadUntil(
@@ -72,14 +77,17 @@ TEST_CASE(
         if (response.GetString("type") != "response") return false;
         const auto id = response.GetString("id");
         if (id == "query") queried = response.GetBool("success") == true;
+        if (id == "inject")
+          rejected_injection = response.GetBool("success") == false;
         if (id == "stop") interrupted = response.GetBool("success") == true;
         if (id == "prompt") {
           cancelled = response.GetString("error_code") == "cancelled";
         }
-        return queried && interrupted && cancelled;
+        return queried && rejected_injection && interrupted && cancelled;
       },
       nullptr, 5s);
   CHECK(queried);
+  CHECK(rejected_injection);
   CHECK(interrupted);
   CHECK(cancelled);
   CHECK(replies.has_value());
@@ -124,6 +132,7 @@ TEST_CASE(
   for (const auto* id : {"one", "two", "three"}) {
     REQUIRE(ParseJson(host.client.WaitResponse(id)).GetBool("success") == true);
   }
+  (void)host.client.WaitPatch("run_finished");
   host.client.SendRequest("history", "get_snapshot", [](json::Writer& w) {
     w.Field("history_projection", "full");
   });
@@ -142,6 +151,83 @@ TEST_CASE(
   }
   CHECK(prompts == std::vector<std::string>{"one", "two", "three"});
   host.client.Close();
+}
+
+TEST_CASE("Print waits for ordered @file input without losing later prompts") {
+  IsolatedCliEnv cli;
+  EventLoop loop;
+  const std::string path = cli.Root() + "/late.pdf";
+  WriteFile(path, "%PDF-1.4\n%%EOF\n");
+  WriteFile(cli.Root() + "/turn-0.sse", sse::ChatTurn("first reply"));
+  WriteFile(cli.Root() + "/turn-1.sse", sse::ChatTurn("second reply"));
+  DelayedOpen lease{path};
+  REQUIRE(lease.Hold());
+  HostTestClient print{loop};
+  REQUIRE(print.SpawnStdio(
+      {"-p", "--no-session", "--no-mcp", "--provider", "mock", "--model",
+       "mock/mock-a", "@" + path, "first", "second"},
+      cli.Env(
+          {"PIKE_MOCK_SSE_DIR=" + cli.Root(),
+           R"(PIKE_MOCK_MODELS=[{"id":"mock-a","provider":"mock","context_window":128000,"input_modalities":["text","document"]}])"}),
+      cli.Root()));
+  print.CloseStdin();
+  REQUIRE(PumpUntil(loop, [&] { return lease.ReaderWaiting(); }));
+  REQUIRE(lease.Release());
+  const auto outcome = print.WaitForExit();
+  REQUIRE(outcome.has_value());
+  CHECK(outcome->exit_code == 0);
+  CHECK(print.ReadNextLine() == "second reply");
+}
+
+TEST_CASE("Daemon answers other clients during an attachment open") {
+  IsolatedCliEnv cli;
+  EventLoop loop;
+  const std::string path = cli.Root() + "/late.pdf";
+  const std::string socket = cli.Root() + "/daemon.sock";
+  WriteFile(path, "%PDF-1.4\n%%EOF\n");
+  WriteFile(cli.Root() + "/turn-0.sse", sse::ChatTurn("first reply"));
+  HostTestClient daemon{loop};
+  REQUIRE(daemon.SpawnStdio(
+      {"daemon", "start", "--socket", socket, "--no-mcp", "--provider", "mock",
+       "--model", "mock/mock-a"},
+      cli.Env(
+          {"PIKE_MOCK_SSE_DIR=" + cli.Root(),
+           R"(PIKE_MOCK_MODELS=[{"id":"mock-a","provider":"mock","context_window":128000,"input_modalities":["text","document"]}])"}),
+      cli.Root()));
+  REQUIRE(PumpUntil(loop, [&] {
+    std::error_code ec;
+    return std::filesystem::exists(socket, ec);
+  }));
+  HostTestClient worker{loop};
+  REQUIRE(worker.ConnectUnix(socket));
+  DelayedOpen lease{path};
+  REQUIRE(lease.Hold());
+  json::Writer request;
+  request.BeginObject();
+  request.Field("id", "run");
+  request.Field("type", "daemon_run");
+  request.Field("prompt", "open this");
+  request.BeginArray("attachments");
+  request.BeginObject();
+  request.Field("path", path);
+  request.EndObject();
+  request.EndArray();
+  request.EndObject();
+  worker.SendLine(request.Finish());
+  REQUIRE(PumpUntil(loop, [&] { return lease.ReaderWaiting(); }));
+  HostTestClient query{loop};
+  REQUIRE(query.ConnectUnix(socket));
+  query.SendLine(R"({"type":"daemon_ping","id":"ping"})");
+  REQUIRE(
+      ParseJson(query.WaitResponse("ping", nullptr, 5s)).GetBool("success") ==
+      true);
+  REQUIRE(lease.Release());
+  REQUIRE(ParseJson(worker.WaitResponse("run")).GetBool("success") == true);
+  HostTestClient stop{loop};
+  REQUIRE(stop.ConnectUnix(socket));
+  stop.SendLine(R"({"type":"daemon_shutdown","id":"stop"})");
+  REQUIRE(ParseJson(stop.WaitResponse("stop")).GetBool("success") == true);
+  REQUIRE(daemon.WaitForExit().has_value());
 }
 
 TEST_CASE("Generate deadline expires while an attachment open waits") {

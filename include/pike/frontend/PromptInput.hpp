@@ -16,6 +16,8 @@ struct PromptInput {
   std::vector<AttachmentInput> initial_attachments{};
 };
 
+[[nodiscard]] bool HasFileArguments(std::span<const std::string> positionals);
+
 // Filesystem work for a worker. Preserve @file order and attach media only
 // to the first prompt, following any text from stdin.
 [[nodiscard]] Result<PromptInput> BuildPromptInput(

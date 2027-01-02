@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <list>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -29,6 +30,7 @@ class SessionMedia {
   // Return a worker-owned store with the same durable destination and no
   // live session caches. Only an admitted result transfers in-memory blobs.
   [[nodiscard]] SessionMedia ForSubmission() const;
+  [[nodiscard]] SessionMedia ForRequest() const;
   void Adopt(SessionMedia staged);
 
   [[nodiscard]] Result<pike::MediaRef> Store(
@@ -42,7 +44,8 @@ class SessionMedia {
   using Base64LruList = std::list<std::pair<std::string, std::string>>;
 
   std::optional<pike::MediaBlobStore> durable_{};
-  std::unordered_map<std::string, std::string> memory_blobs_{};
+  std::unordered_map<std::string, std::shared_ptr<const std::string>>
+      memory_blobs_{};
   Base64LruList base64_lru_{};
   std::unordered_map<std::string, Base64LruList::iterator> base64_index_{};
   std::size_t base64_bytes_{0};

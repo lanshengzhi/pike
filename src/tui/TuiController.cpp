@@ -6,6 +6,7 @@
 #include "pike/config/ProjectTrust.hpp"
 #include "pike/session/SessionDirectory.hpp"
 #include "pike/support/ImageUtils.hpp"
+#include "pike/support/OffloadPool.hpp"
 #include "pike/support/Overloaded.hpp"
 #include "pike/support/StringUtils.hpp"
 #include "pike/support/Utf8.hpp"
@@ -457,6 +458,8 @@ struct PreparedClipboardImage {
   std::string mime_type{};
   std::optional<pike::ImageDimensions> dims{};
   std::string status_suffix{};
+  std::string digest{};
+  std::string encoded{};
 };
 
 pike::Result<PreparedClipboardImage> PrepareClipboardImage(
@@ -529,6 +532,12 @@ pike::Result<PreparedClipboardImage> PrepareClipboardImage(
       out.status_suffix = note.substr(nl + 1);
     }
   }
+  const std::span<const std::uint8_t> bytes{
+      reinterpret_cast<const std::uint8_t*>(out.bytes.data()),
+      out.bytes.size()};
+  if (auto validated = pike::ValidateMediaBytes(bytes))
+    out.digest = std::move(validated->sha256);
+  out.encoded = pike::Base64Encode(bytes);
   return out;
 }
 
@@ -613,6 +622,7 @@ void TuiController::CancelTimersAndOps(bool include_flash) noexcept {
 }
 
 void TuiController::ResetClipboardState() noexcept {
+  clipboard_image_.Cancel();
   clipboard_read_in_flight_ = false;
   ++clipboard_paste_generation_;
   ++clipboard_write_generation_;
@@ -873,6 +883,7 @@ void TuiController::HandleRunFinished(const pike::session::RunFinished& p) {
       }
       break;
     case pike::session::RunOutcome::kAborted:
+      initial_input_.Cancel();
       pending_initial_messages_.clear();
       pending_initial_attachments_.clear();
       initial_msg_timer_.Cancel();
@@ -884,6 +895,7 @@ void TuiController::HandleRunFinished(const pike::session::RunFinished& p) {
       }
       break;
     case pike::session::RunOutcome::kError:
+      initial_input_.Cancel();
       pending_initial_messages_.clear();
       pending_initial_attachments_.clear();
       initial_msg_timer_.Cancel();
@@ -1913,7 +1925,7 @@ void TuiController::ClearEditor() {
 void TuiController::StartClipboardPaste() {
   const bool closed = overlays_.IsCompletionOpen();
   overlays_.CloseCompletion();
-  if (clipboard_read_in_flight_) {
+  if (clipboard_read_in_flight_ || clipboard_image_.Active()) {
     if (closed) Render();
     return;
   }
@@ -1939,34 +1951,52 @@ void TuiController::HandleClipboardReadResult(ClipboardPaste result) {
         SetPersistentStatus(
             "clipboard image blocked by settings "
             "(tui.images.block_images=true)");
-      } else if (auto prepared = PrepareClipboardImage(
-                     result.bytes, eff.tui.images.auto_resize);
-                 !prepared.has_value()) {
-        SetPersistentStatus(prepared.error().message);
       } else {
-        const std::span<const std::uint8_t> final_bytes{
-            reinterpret_cast<const std::uint8_t*>(prepared->bytes.data()),
-            prepared->bytes.size()};
-        if (auto validated = pike::ValidateMediaBytes(final_bytes);
-            validated.has_value()) {
-          inline_media_blobs_.try_emplace(validated->sha256, prepared->bytes);
-        }
-        pending_attachments_.push_back(pike::AttachmentInput{
-            .data = pike::Base64Encode(final_bytes),
-            .mime_type = prepared->mime_type,
-            .filename =
-                "clipboard-" + std::to_string(pending_attachments_.size() + 1U),
-        });
-        pending_image_meta_.push_back(
-            {prepared->dims ? prepared->dims->width : 0,
-             prepared->dims ? prepared->dims->height : 0, final_bytes.size()});
-        std::string msg = "attached image #" +
-                          std::to_string(pending_attachments_.size()) + " (" +
-                          prepared->mime_type + ")";
-        if (!prepared->status_suffix.empty()) {
-          msg += " " + prepared->status_suffix;
-        }
-        SetTransientStatus(std::move(msg));
+        const auto weak = lifetime_.Weak();
+        auto& pool = channel_.Offload();
+        clipboard_image_.Start(
+            channel_.Loop(),
+            [&pool, bytes = std::move(result.bytes),
+             resize =
+                 eff.tui.images.auto_resize](pike::CancelToken token) mutable {
+              return pool.RunOwned(
+                  [bytes = std::move(bytes), resize]() {
+                    return PrepareClipboardImage(bytes, resize);
+                  },
+                  token);
+            },
+            [weak](pike::Result<PreparedClipboardImage> prepared) {
+              auto* self = weak.Get();
+              if (!self || self->exit_requested_) return;
+              if (!prepared) {
+                self->SetPersistentStatus(prepared.error().message);
+              } else {
+                const auto size = prepared->bytes.size();
+                if (!prepared->digest.empty()) {
+                  self->inline_media_blobs_.try_emplace(
+                      prepared->digest, std::move(prepared->bytes));
+                }
+                const auto number =
+                    std::to_string(self->pending_attachments_.size() + 1U);
+                self->pending_attachments_.push_back(pike::AttachmentInput{
+                    .data = std::move(prepared->encoded),
+                    .mime_type = prepared->mime_type,
+                    .filename = "clipboard-" + number,
+                });
+                self->pending_image_meta_.push_back(
+                    {prepared->dims ? prepared->dims->width : 0,
+                     prepared->dims ? prepared->dims->height : 0, size});
+                std::string msg = "attached image #" + number + " (" +
+                                  prepared->mime_type + ")";
+                if (!prepared->status_suffix.empty())
+                  msg += " " + prepared->status_suffix;
+                self->SetTransientStatus(std::move(msg));
+              }
+              self->SyncActivity();
+              self->Render();
+            });
+        if (!weak.Alive()) return;
+        SyncActivity();
       }
       return Render();
     case ClipboardPaste::Kind::kText:
@@ -2143,7 +2173,8 @@ void TuiController::UpdateWindowTitle() {
 
 SessionActivity TuiController::Activity() const {
   if (exit_requested_) return {};
-  if (initial_input_.Active() || channel_.HasPendingSubmission()) {
+  if (initial_input_.Active() || clipboard_image_.Active() ||
+      channel_.HasPendingSubmission()) {
     return {.kind = SessionActivity::Kind::kRunning, .busy = true};
   }
   return CurrentActivity(base_, pending_oauth_.has_value());

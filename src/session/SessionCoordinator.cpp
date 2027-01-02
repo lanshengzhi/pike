@@ -2161,13 +2161,13 @@ SessionCoordinator::Impl::SubmitInjectHistory(
   if (broker.State().status == SessionStatus::kClosed) {
     return Fail(ErrorCode::kInvalidArgument, "session is closed");
   }
-  if (HasActiveWork()) {
+  if (HasActiveWork() || HasPendingSubmission()) {
     return Fail(ErrorCode::kInvalidArgument,
                 "cannot execute command while work is active");
   }
   if (!broker.State().queued_prompts.empty()) {
     return Fail(ErrorCode::kBusy,
-                "cannot switch model while queued prompts are pending");
+                "cannot inject history while queued prompts are pending");
   }
   if (command.context.empty() && command.messages.empty()) {
     return Fail(ErrorCode::kInvalidArgument,

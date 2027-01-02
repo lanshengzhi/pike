@@ -438,6 +438,11 @@ class ContextCompiler {
     std::vector<std::string>* media_notices{nullptr};
   };
 
+  // Apply the compiler's modality and size rules to worker-owned media inputs.
+  [[nodiscard]] static Result<std::unordered_map<std::string, std::string>>
+  ReadAttachments(std::span<const UserPromptRecord> prompts,
+                  const Options& options, CancelToken token);
+
   [[nodiscard]] pike::ai::InferenceRequest Compile(
       std::string_view system_prompt, const ActiveWindow& window,
       std::string_view model, const Options& options) const;

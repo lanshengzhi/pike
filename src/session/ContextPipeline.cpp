@@ -2668,6 +2668,18 @@ ObservationMaskingResult MaskStaleToolOutputs(
 
 // ---- ContextCompiler --------------------------------------------------------
 
+Result<std::unordered_map<std::string, std::string>>
+ContextCompiler::ReadAttachments(std::span<const UserPromptRecord> prompts,
+                                 const Options& options, CancelToken token) {
+  ctx_detail::MediaHydrationState state{options};
+  for (const auto& prompt : prompts) {
+    if (token.IsCancelled())
+      return Fail(ErrorCode::kCancelled, "media loading cancelled");
+    (void)ctx_detail::CompileUserPrompt(prompt, state);
+  }
+  return std::move(state.compiled_base64_cache);
+}
+
 pike::ai::InferenceRequest ContextCompiler::Compile(
     std::string_view system_prompt, const ActiveWindow& window,
     std::string_view model, const Options& options) const {

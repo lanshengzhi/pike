@@ -15,7 +15,6 @@
 #include "pike/support/StrFormat.hpp"
 #include "pike/support/StringUtils.hpp"
 
-#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <csignal>
@@ -116,8 +115,7 @@ Result<std::string> ReadPipedStdin() {
 
 Result<BuiltPrompts> BuildPrintInput(std::span<const std::string> positionals,
                                      std::string_view stdin_content) {
-  if (std::ranges::none_of(positionals,
-                           [](const auto& p) { return p.starts_with('@'); })) {
+  if (!pike::frontend::HasFileArguments(positionals)) {
     return pike::frontend::BuildPromptInput(positionals, stdin_content, {});
   }
   pike::EventLoop loop;
@@ -139,6 +137,9 @@ Result<BuiltPrompts> BuildPrintInput(std::span<const std::string> positionals,
       return std::unexpected(wait.error());
     }
   }
+  if (!built)
+    return Fail(ErrorCode::kInternal,
+                "prompt preparation ended without a result");
   return std::move(*built);
 }
 

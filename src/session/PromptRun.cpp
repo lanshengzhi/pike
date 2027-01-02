@@ -6,6 +6,7 @@
 #include "pike/config/ContextFiles.hpp"
 #include "pike/session/ObservationMasking.hpp"
 #include "pike/support/Json.hpp"
+#include "pike/support/OffloadPool.hpp"
 #include "pike/support/Overloaded.hpp"
 
 #include <algorithm>
@@ -437,33 +438,73 @@ struct SessionCoordinator::Impl::PromptRun
     return extra;
   }
 
-  pike::ai::InferenceRequest BuildTurnRequest(
+  pike::Task<Result<pike::ai::InferenceRequest>> BuildTurnRequest(
       Host& host, std::span<const ConversationRecord> extra,
       std::vector<std::string>* media_notices = nullptr) const {
     // Session Genesis is committed or among `extra` by now, so it supplies the
     // system prompt and tools.
     const ContextCompiler compiler;
-    const ContextCompiler::Options opts{
+    ContextCompiler::Options opts{
         .session_id = std::string{host.history.session_id()},
         .system_suffix = host.EffectiveWorkspaceSystemSuffix(),
         .cache_retention = host.settings.Effective().cache_retention,
         .cache_scope = host.settings.Effective().prompt_cache_scope,
         .cache_scope_override = host.settings.Effective().prompt_cache_scope,
-        .read_media_blob =
-            [&host](std::string_view sha256) {
-              return host.media.Read(sha256);
-            },
-        .read_media_blob_base64 =
-            [&host](std::string_view sha256) {
-              return host.media.ReadBase64(sha256);
-            },
         .provider = host.settings.Effective().provider,
         .active_model =
             host.models.Catalog().ResolveModel(host.settings.Effective().model),
         .active_protocol = host.ActiveProviderProtocol(),
         .media_notices = media_notices,
     };
-    const ActiveWindow window = host.history.ResolveActiveWindow(extra);
+    ActiveWindow window = host.history.ResolveActiveWindow(extra);
+    std::unordered_map<std::string, std::string> encoded;
+    if (host.config.offload_pool) {
+      std::vector<UserPromptRecord> prompts;
+      for (const auto& entry : window.records) {
+        const auto* user = std::get_if<UserPromptRecord>(entry.record);
+        if (user && !user->attachments.empty()) {
+          prompts.push_back({.attachments = user->attachments});
+        }
+      }
+      if (!prompts.empty()) {
+        // The Active Window borrows history. Only references and an owned
+        // snapshot of the media store may cross the worker boundary.
+        const auto token = run_cancel.Token();
+        auto load = [prompts = std::move(prompts),
+                     media = host.media.ForRequest(), model = opts.active_model,
+                     protocol = opts.active_protocol, token]() mutable {
+          ContextCompiler::Options media_options{
+              .read_media_blob_base64 =
+                  [&media](std::string_view hash) {
+                    return media.ReadBase64(hash);
+                  },
+              .active_model = std::move(model),
+              .active_protocol = protocol};
+          return ContextCompiler::ReadAttachments(prompts, media_options,
+                                                  token);
+        };
+        window = {};
+        auto result =
+            co_await host.config.offload_pool->RunOwned(std::move(load), token);
+        if (!result) co_return std::unexpected(result.error());
+        if (!host_handle.Alive() || finished || token.IsCancelled()) {
+          co_return Fail(ErrorCode::kCancelled, "prompt run interrupted");
+        }
+        encoded = std::move(*result);
+        window = host.history.ResolveActiveWindow(extra);
+      }
+      opts.read_media_blob_base64 =
+          [&encoded](std::string_view hash) -> Result<std::string> {
+        const auto it = encoded.find(std::string{hash});
+        if (it == encoded.end())
+          return Fail(ErrorCode::kNotFound, "media unavailable");
+        return it->second;
+      };
+    } else {
+      opts.read_media_blob_base64 = [&host](std::string_view hash) {
+        return host.media.ReadBase64(hash);
+      };
+    }
     pike::ai::InferenceRequest req =
         compiler.Compile({}, window, host.settings.Effective().model, opts);
     req.thinking = host.settings.Effective().thinking;
@@ -480,14 +521,16 @@ struct SessionCoordinator::Impl::PromptRun
     if (mask_res.active) {
       host.observation_masking_latched = true;
     }
-    return req;
+    co_return req;
   }
 
-  void PrepareInferenceRequest(Host& host) {
+  pike::Task<Status> PrepareInferenceRequest(Host& host) {
     std::vector<std::string> media_notices;
-    current_request =
-        BuildTurnRequest(host, CollectStagedRecords(), &media_notices);
-    if (media_notices.empty()) return;
+    const auto staged = CollectStagedRecords();
+    PIKE_CO_ASSIGN_OR_RETURN(
+        current_request,
+        co_await BuildTurnRequest(host, staged, &media_notices));
+    if (media_notices.empty()) co_return Ok();
 
     std::vector<pike::config::ResourceDiagnostic> diags;
     diags.reserve(media_notices.size());
@@ -499,6 +542,7 @@ struct SessionCoordinator::Impl::PromptRun
       });
     }
     host.PublishMediaDiagnostics(diags);
+    co_return Ok();
   }
 
   prun_detail::RecoveryDecision DecideRecovery(
@@ -591,8 +635,12 @@ struct SessionCoordinator::Impl::PromptRun
       co_return pike::Ok();
     }
     const auto staged = CollectStagedRecords();
+    auto request = co_await BuildTurnRequest(*host, staged);
+    if (!request) co_return std::unexpected(request.error());
+    host = host_handle.Get();
+    if (!host || finished) co_return Ok();
     if (!compaction.ShouldCompact(host->history.ResolveActiveWindow(staged),
-                                  BuildTurnRequest(*host, staged))) {
+                                  *request)) {
       co_return pike::Ok();
     }
     host->Publish(
@@ -986,9 +1034,13 @@ struct SessionCoordinator::Impl::PromptRun
     retries_used = 0;
     while (!finished) {
       // Recompile for every attempt so retries see current settings and media.
-      PrepareInferenceRequest(*host);
+      auto prepared = co_await PrepareInferenceRequest(*host);
       host = host_handle.Get();
       if (!host || finished) {
+        co_return false;
+      }
+      if (!prepared) {
+        Finish(*host, std::unexpected(prepared.error()));
         co_return false;
       }
       streamed.Reset();

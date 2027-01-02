@@ -20,6 +20,12 @@ SessionMedia SessionMedia::ForSubmission() const {
   return staged;
 }
 
+SessionMedia SessionMedia::ForRequest() const {
+  auto snapshot = ForSubmission();
+  snapshot.memory_blobs_ = memory_blobs_;
+  return snapshot;
+}
+
 void SessionMedia::Adopt(SessionMedia staged) {
   memory_blobs_.merge(staged.memory_blobs_);
 }
@@ -33,7 +39,8 @@ Result<pike::MediaRef> SessionMedia::Store(std::span<const std::uint8_t> bytes,
                         pike::ValidateMediaBytes(bytes));
   memory_blobs_.try_emplace(
       validated.sha256,
-      std::string{reinterpret_cast<const char*>(bytes.data()), bytes.size()});
+      std::make_shared<const std::string>(
+          reinterpret_cast<const char*>(bytes.data()), bytes.size()));
   return pike::MediaRef{
       .sha256 = validated.sha256,
       .mime_type = validated.mime_type,
@@ -46,7 +53,7 @@ Result<pike::MediaRef> SessionMedia::Store(std::span<const std::uint8_t> bytes,
 Result<std::string> SessionMedia::Read(std::string_view sha256) const {
   if (const auto it = memory_blobs_.find(std::string{sha256});
       it != memory_blobs_.end()) {
-    return it->second;
+    return *it->second;
   }
   if (durable_.has_value()) {
     return durable_->ReadBytes(sha256);

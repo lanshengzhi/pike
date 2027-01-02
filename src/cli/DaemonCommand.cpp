@@ -1705,12 +1705,12 @@ struct DaemonServer::Impl {
     }
     const std::string prompt =
         sess.active_run->prompts[sess.active_run->next_prompt_index++];
-    SubmitBatchPrompt(key, {.prompt = prompt, .reject_if_busy = true});
+    SubmitBatchPrompt(sess, key, {.prompt = prompt, .reject_if_busy = true});
   }
 
-  void SubmitBatchPrompt(const std::string& key,
+  void SubmitBatchPrompt(ResidentSession& sess, const std::string& key,
                          pike::session::SubmitPrompt prompt) {
-    auto& sess = *sessions.at(key);
+    if (!sess.active_run) return;
     const auto weak = lifetime.Weak();
     const auto cid = sess.active_run->client_id;
     sess.channel->SubmitPromptAsync(
@@ -2100,9 +2100,10 @@ struct DaemonServer::Impl {
         .warnings = std::move(warnings),
     };
     ScheduleIdleSweep();
-    SubmitBatchPrompt(key, {.prompt = first_prompt,
-                            .attachments = req.attachments,
-                            .reject_if_busy = true});
+    SubmitBatchPrompt(sess, key,
+                      {.prompt = first_prompt,
+                       .attachments = req.attachments,
+                       .reject_if_busy = true});
   }
 
   void HandleDaemonAttach(std::uint64_t cid,
