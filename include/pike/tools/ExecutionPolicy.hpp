@@ -1,5 +1,7 @@
 #pragma once
 
+#include "pike/support/Result.hpp"
+
 #include <cstdint>
 #include <map>
 #include <optional>
@@ -177,6 +179,14 @@ struct ExecutionPolicy {
 
   bool operator==(const ExecutionPolicy&) const = default;
 };
+
+// Resolve and validate explicit authorization roots before publishing a policy.
+[[nodiscard]] Status ResolvePolicyRoots(ExecutionPolicy& policy,
+                                        std::string_view cwd);
+
+// A replacement may narrow launch authority or restore it after a restriction.
+[[nodiscard]] Status ValidatePolicyReplacement(
+    const ExecutionPolicy& launch, const ExecutionPolicy& candidate);
 
 enum class SessionGrantKind : std::uint8_t {
   kWorkspaceEdits = 0,

@@ -462,8 +462,16 @@ TEST_CASE(
 
   client.SendRequest("ep-1", "set_execution_policy", [](json::Writer& w) {
     w.BeginObject("policy");
-    w.Field("preset", "approval_required");
+    // L3b Q3 requires a complete custom policy for unattended MCP with Bash
+    // approval.
+    w.Field("read_workspace", "allow");
+    w.Field("read_outside_workspace", "ask");
+    w.Field("edit_workspace", "ask");
+    w.Field("edit_outside_workspace", "ask");
+    w.Field("bash", "ask");
+    w.Field("mcp_read_only", "ask");
     w.Field("mcp_mutating", "allow");
+    w.Field("other_dynamic", "ask");
     w.EndObject();
   });
   REQUIRE(ParseJson(client.WaitResponse("ep-1")).GetBool("success") == true);

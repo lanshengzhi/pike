@@ -919,3 +919,149 @@ ToolOutcome SkippedAfterDeclineOutcome(const ToolCallRequest& req) {
 }
 
 }  // namespace pike::tools::detail
+
+namespace pike::tools {
+namespace {
+
+PolicyDisposition ToolLimit(const ExecutionPolicy& policy,
+                            std::string_view name) {
+  if (detail::IsMcpToolName(name)) {
+    return std::max(policy.mcp_read_only, policy.mcp_mutating);
+  }
+  const auto* spec = detail::FindScriptTool(name);
+  if (spec == nullptr) return policy.other_dynamic;
+  if (spec->kind == detail::ToolKind::kBash) return policy.bash;
+  if (spec->read_only) {
+    return std::max(policy.read_workspace, policy.read_outside_workspace);
+  }
+  return std::max(policy.edit_workspace, policy.edit_outside_workspace);
+}
+
+bool KeepsToolRestrictions(
+    const std::map<std::string, ToolPolicyRule>& launch,
+    const std::map<std::string, ToolPolicyRule>& candidate) {
+  for (const auto& [name, rule] : launch) {
+    const auto it = candidate.find(name);
+    if (rule.disposition &&
+        (it == candidate.end() || it->second.disposition < rule.disposition)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool KeepsServerRestrictions(const ExecutionPolicy& launch,
+                             const ExecutionPolicy& candidate) {
+  for (const auto& [name, rule] : launch.mcp_server_rules) {
+    const auto it = candidate.mcp_server_rules.find(name);
+    if (it == candidate.mcp_server_rules.end() ||
+        it->second.read_only < rule.read_only ||
+        it->second.mutating < rule.mutating ||
+        !KeepsToolRestrictions(rule.tool_rules, it->second.tool_rules)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool KeepsRootRestrictions(const ExecutionPolicy& launch,
+                           const ExecutionPolicy& candidate) {
+  // A new root can promote an outside operation to workspace access. Removing
+  // a root can also widen access when outside operations were less restricted.
+  const auto covered = [](const auto& roots, const auto& allowed) {
+    return std::ranges::all_of(roots, [&](const auto& root) {
+      return detail::IsInsideAnyRoot(root, allowed);
+    });
+  };
+  if (candidate.edit_workspace < launch.edit_outside_workspace &&
+      !covered(candidate.extra_roots, launch.extra_roots)) {
+    return false;
+  }
+  if (candidate.edit_outside_workspace < launch.edit_workspace &&
+      !covered(launch.extra_roots, candidate.extra_roots)) {
+    return false;
+  }
+  const auto read_roots = [](const ExecutionPolicy& policy) {
+    auto roots = policy.extra_roots;
+    roots.insert(roots.end(), policy.extra_read_roots.begin(),
+                 policy.extra_read_roots.end());
+    return roots;
+  };
+  if (candidate.read_workspace < launch.read_outside_workspace &&
+      !covered(read_roots(candidate), read_roots(launch))) {
+    return false;
+  }
+  return candidate.read_outside_workspace >= launch.read_workspace ||
+         covered(read_roots(launch), read_roots(candidate));
+}
+
+}  // namespace
+
+Status ResolvePolicyRoots(ExecutionPolicy& policy, std::string_view cwd) {
+  for (auto* roots : {&policy.extra_roots, &policy.extra_read_roots}) {
+    std::vector<std::string> resolved;
+    for (const auto& root : *roots) {
+      if (root.empty() || root.contains('\0')) {
+        return Fail(ErrorCode::kInvalidArgument,
+                    "invalid execution_policy root");
+      }
+      const auto path = ResolvePathToCwd(root, cwd);
+      std::error_code ec;
+      if (!path || !std::filesystem::is_directory(*path, ec)) {
+        return Fail(ErrorCode::kInvalidArgument,
+                    "execution_policy root is not a directory: " + root);
+      }
+      auto canonical = std::filesystem::canonical(*path, ec);
+      if (ec) {
+        return Fail(ErrorCode::kInvalidArgument,
+                    "cannot resolve execution_policy root: " + root);
+      }
+      if (std::ranges::find(resolved, canonical.string()) == resolved.end()) {
+        resolved.push_back(canonical.string());
+      }
+    }
+    *roots = std::move(resolved);
+  }
+  return Ok();
+}
+
+Status ValidatePolicyReplacement(const ExecutionPolicy& launch,
+                                 const ExecutionPolicy& candidate) {
+  if (candidate.read_workspace < launch.read_workspace ||
+      candidate.read_outside_workspace < launch.read_outside_workspace ||
+      candidate.edit_workspace < launch.edit_workspace ||
+      candidate.edit_outside_workspace < launch.edit_outside_workspace ||
+      candidate.bash < launch.bash ||
+      candidate.mcp_read_only < launch.mcp_read_only ||
+      candidate.mcp_mutating < launch.mcp_mutating ||
+      candidate.other_dynamic < launch.other_dynamic ||
+      !KeepsToolRestrictions(launch.tool_rules, candidate.tool_rules) ||
+      !KeepsServerRestrictions(launch, candidate) ||
+      !KeepsRootRestrictions(launch, candidate)) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "execution_policy exceeds launch authority");
+  }
+  for (const auto& [name, rule] : candidate.tool_rules) {
+    if (!rule.disposition || *rule.disposition < ToolLimit(candidate, name)) {
+      return Fail(ErrorCode::kInvalidArgument,
+                  "tool policy rule relaxes a category for '" + name + "'");
+    }
+  }
+  for (const auto& [name, server] : candidate.mcp_server_rules) {
+    const auto read = server.read_only.value_or(candidate.mcp_read_only);
+    const auto write = server.mutating.value_or(candidate.mcp_mutating);
+    if (read < candidate.mcp_read_only || write < candidate.mcp_mutating) {
+      return Fail(ErrorCode::kInvalidArgument,
+                  "MCP server rule relaxes a category for '" + name + "'");
+    }
+    for (const auto& [tool, rule] : server.tool_rules) {
+      if (!rule.disposition || *rule.disposition < std::max(read, write)) {
+        return Fail(ErrorCode::kInvalidArgument,
+                    "MCP tool rule relaxes a server policy for '" + tool + "'");
+      }
+    }
+  }
+  return Ok();
+}
+
+}  // namespace pike::tools

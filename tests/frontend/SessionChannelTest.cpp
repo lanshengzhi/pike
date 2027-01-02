@@ -1196,7 +1196,7 @@ TEST_CASE("SessionSpec: JSON Wire Struct codecs and reuse drift seam") {
     ep.extra_roots = {"/tmp/extra"};
     ep.tool_rules.emplace(
         "mcp__srv__ping",
-        tools::ToolPolicyRule{tools::PolicyDisposition::kAllow});
+        tools::ToolPolicyRule{tools::PolicyDisposition::kDeny});
     orig.execution_policy = ep;
 
     tools::McpServerDefinition http_srv{};
@@ -1223,12 +1223,13 @@ TEST_CASE("SessionSpec: JSON Wire Struct codecs and reuse drift seam") {
                               "\"explicit_mcp_servers\"", "\"shell_env\"",
                               "\"history_projection\""});
 
-    // Preset inheritance + object form for ToolPolicyRule.
+    // L3b Q3 allows restrictions on a preset and requires a complete custom
+    // policy for a more permissive category.
     const auto ep_obj = json::FromJsonString<tools::ExecutionPolicy>(
-        R"({"preset":"approval_required","edit_workspace":"allow","tool_rules":{"read":{"disposition":"deny"}}})");
+        R"({"preset":"approval_required","edit_workspace":"deny","tool_rules":{"read":{"disposition":"deny"}}})");
     REQUIRE(ep_obj.has_value());
     CHECK(ep_obj->preset == "approval_required");
-    CHECK(ep_obj->edit_workspace == tools::PolicyDisposition::kAllow);
+    CHECK(ep_obj->edit_workspace == tools::PolicyDisposition::kDeny);
     CHECK(ep_obj->bash == tools::PolicyDisposition::kAsk);
     REQUIRE(ep_obj->tool_rules.contains("read"));
     CHECK(ep_obj->tool_rules.at("read").disposition ==

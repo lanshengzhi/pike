@@ -2666,7 +2666,7 @@ struct HostSessionEndpoint::Impl {
     if (cmd == "set_execution_policy") {
       host_wire::SetExecutionPolicyParamsWire p{};
       if (const auto st = pike::json::FromJsonString(
-              params_json, p, host_wire::kLenientDecodePolicy);
+              params_json, p, host_wire::kStrictDecodePolicy);
           !st.has_value()) {
         SendError(env.id, cmd, st.error());
         return;
