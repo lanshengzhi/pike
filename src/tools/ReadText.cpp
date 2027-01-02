@@ -384,18 +384,20 @@ struct OsByteSource {
 
 struct OsDirectorySource {
   std::expected<std::vector<DirectoryEntry>, ReadError> ListEntries(
-      const StopCheck& stop, std::size_t sample_size = 0U) const {
+      const StopCheck& stop,
+      std::optional<std::size_t> sample_size = std::nullopt) const {
     auto listed = detail::EnumerateDirectory(fd, stop, sample_size);
     if (!listed) {
-      if (listed.error().err_no == ECANCELED)
+      if (listed.error().kind == detail::ListingError::Kind::kCancelled)
         return std::unexpected(Cancelled{});
-      if (listed.error().err_no == EOVERFLOW)
+      if (listed.error().kind == detail::ListingError::Kind::kTooLarge)
         return std::unexpected(DirectoryTooLarge{});
       return std::unexpected(IoError{.err_no = listed.error().err_no});
     }
     std::vector<DirectoryEntry> entries;
     entries.reserve(listed->size());
     for (auto& item : *listed) {
+      if (IsStopped(stop)) return std::unexpected(Cancelled{});
       mode_t mode = DTTOIF(item.type);
       if (item.type == DT_LNK) {
         struct stat st{};

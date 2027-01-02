@@ -17,6 +17,7 @@ struct RegexOptions {
   bool multiline{false};
   bool literal{false};
   bool jit{true};
+  // Enable callouts for cancellable searches. This takes precedence over JIT.
   bool cancellable{false};
 };
 
@@ -72,7 +73,8 @@ class Regex {
   // compiled from this `Regex`.
   [[nodiscard]] RegexMatchContext CreateMatchContext() const noexcept;
 
-  // Reports engine failures separately from a successful search with no hit.
+  // Requires cancellable compilation. Reports a resource limit as kBusy,
+  // cancellation as kCancelled and a successful search with no hit as nullopt.
   [[nodiscard]] Result<std::optional<RegexHit>> SearchLine(
       std::string_view text, RegexMatchContext& ctx,
       const CancelToken& stop) const;

@@ -71,6 +71,7 @@ RegexMatchContext& RegexMatchContext::operator=(
 
 struct Regex::Impl {
   regexdetail::UniquePcre2Code code{};
+  bool cancellable{};
 };
 
 Regex::Regex(PassKey, std::unique_ptr<Impl> impl) noexcept
@@ -107,6 +108,7 @@ Result<Regex> Regex::Compile(std::string_view pattern,
   }
   auto impl = std::make_unique<Impl>();
   impl->code = std::move(code);
+  impl->cancellable = options.cancellable;
   return Regex{PassKey{}, std::move(impl)};
 }
 
@@ -122,6 +124,9 @@ Result<std::optional<RegexHit>> Regex::SearchLine(
     const CancelToken& stop) const {
   if (!impl_ || !ctx.impl_ || !ctx.impl_->data) {
     return Fail(ErrorCode::kInternal, "Cannot allocate regex match data");
+  }
+  if (!impl_->cancellable) {
+    return Fail(ErrorCode::kInvalidArgument, "Expected a cancellable regex");
   }
   auto& limits = ctx.impl_->limits;
   if (!limits) {
@@ -150,8 +155,7 @@ Result<std::optional<RegexHit>> Regex::SearchLine(
   if (rc == PCRE2_ERROR_NOMATCH) return std::nullopt;
   if (rc == PCRE2_ERROR_MATCHLIMIT || rc == PCRE2_ERROR_DEPTHLIMIT ||
       rc == PCRE2_ERROR_HEAPLIMIT || rc == PCRE2_ERROR_NOMEMORY) {
-    return Fail(ErrorCode::kToolExecutionFailed,
-                "Incomplete search: regex resource limit reached");
+    return Fail(ErrorCode::kBusy, "regex resource limit reached");
   }
   if (rc < 0)
     return Fail(ErrorCode::kInternal,

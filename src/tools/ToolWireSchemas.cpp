@@ -391,6 +391,26 @@ pike::Result<T> ParseArgs(std::string_view tool, std::string_view arguments,
   return std::move(*parsed);
 }
 
+bool CrossesLines(std::string_view pattern) {
+  bool in_class = false;
+  for (std::size_t i = 0; i < pattern.size(); ++i) {
+    if (pattern[i] == '[') in_class = true;
+    if (pattern[i] == ']') in_class = false;
+    if (pattern[i] != '\\') continue;
+    ++i;
+    if (i == pattern.size() || in_class) continue;
+    if (pattern[i] == 'n' || pattern[i] == 'r' || pattern[i] == 'R')
+      return true;
+    const auto tail = pattern.substr(i);
+    if (tail.starts_with("x0a") || tail.starts_with("x0A") ||
+        tail.starts_with("x{a}") || tail.starts_with("x{A}") ||
+        tail.starts_with("x{0a}") || tail.starts_with("x{0A}") ||
+        tail.starts_with("012") || tail.starts_with("cJ"))
+      return true;
+  }
+  return false;
+}
+
 pike::Status CheckNonEmpty(std::string_view tool, std::string_view field,
                            std::string& value, bool trim = false) {
   if (trim) {
@@ -1149,9 +1169,10 @@ pike::Result<ValidatedArgs> ValidateBuiltinArguments(
         return pike::Fail(pike::ErrorCode::kToolValidationFailed,
                           "grep: patterns and globs must fit in 4 KiB");
       }
-      if (args.pattern.find_first_of("\r\n") != std::string::npos) {
+      if (args.pattern.find_first_of("\r\n") != std::string::npos ||
+          (!args.literal && CrossesLines(args.pattern))) {
         return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                          "grep: pattern must fit on one line");
+                          "grep: use bash for cross-line patterns");
       }
       return ValidatedArgs{std::move(args)};
     }

@@ -33,6 +33,32 @@ using namespace pike::test;
 
 }  // namespace
 
+TEST_CASE(
+    "OffloadPool reserves capacity for general work across limited jobs") {
+  EventLoop loop;
+  auto pool = OffloadPool::Create(loop, 2U);
+  REQUIRE(pool.has_value());
+  std::atomic<unsigned> started{0};
+  std::atomic<bool> release{false};
+  auto limited = [&] {
+    started.fetch_add(1U);
+    while (!release.load()) release.wait(false);
+  };
+  auto first = StartTask(
+      loop, (*pool)->Run(limited, {}, OffloadAdmission::kReserveWorker));
+  auto second = StartTask(
+      loop, (*pool)->Run(limited, {}, OffloadAdmission::kReserveWorker));
+  const auto observed = RunTaskSync(loop, (*pool)->Run([&] {
+    const auto before = started.load();
+    release.store(true);
+    release.notify_all();
+    return before;
+  }));
+  CHECK(observed <= 1U);
+  RunTaskSync(loop, (*pool)->Run([] {}, {}, OffloadAdmission::kReserveWorker));
+  CHECK(started.load() == 2U);
+}
+
 TEST_CASE("OffloadPool: worker threads, inline mode, cancel, dtor, signals") {
   EventLoop loop;
 
@@ -169,6 +195,11 @@ TEST_CASE("OffloadPool: worker threads, inline mode, cancel, dtor, signals") {
     REQUIRE(::pthread_sigmask(SIG_BLOCK, &wm, &saved) == 0);
     struct Guard {
       sigset_t m;
+      explicit Guard(sigset_t mask) : m(mask) {}
+      Guard(const Guard&) = delete;
+      Guard& operator=(const Guard&) = delete;
+      Guard(Guard&&) = delete;
+      Guard& operator=(Guard&&) = delete;
       ~Guard() { (void)::pthread_sigmask(SIG_SETMASK, &m, nullptr); }
     } rest{saved};
     UniqueFd sfd{::signalfd(-1, &wm, SFD_NONBLOCK | SFD_CLOEXEC)};

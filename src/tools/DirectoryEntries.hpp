@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <expected>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -19,6 +20,8 @@ struct DirectoryItem {
 };
 
 struct ListingError {
+  enum class Kind { kIo, kCancelled, kTooLarge };
+  Kind kind{Kind::kIo};
   int err_no{};
   std::string name{};
 };
@@ -26,6 +29,6 @@ struct ListingError {
 // A recovery hint may sample a prefix. Listings must prove EOF before sorting.
 [[nodiscard]] std::expected<std::vector<DirectoryItem>, ListingError>
 EnumerateDirectory(const pike::UniqueFd& fd, const std::function<bool()>& stop,
-                   std::size_t sample_size = 0U);
+                   std::optional<std::size_t> sample_size = std::nullopt);
 
 }  // namespace pike::tools::detail

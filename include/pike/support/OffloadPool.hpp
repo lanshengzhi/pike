@@ -44,9 +44,12 @@ class ParallelWorkQueue {
   std::unique_ptr<Impl> impl_;
 };
 
+enum class OffloadAdmission { kGeneral, kReserveWorker };
+
 namespace detail {
 
 struct OffloadJobTicket {
+  OffloadAdmission admission{OffloadAdmission::kGeneral};
   std::atomic<bool> abandoned{false};
 };
 
@@ -105,11 +108,15 @@ class OffloadPool {
   //   destroyed coroutine frame.
   // - When `Fn` returns `Status` or `Result<U>`, triggering `token` cancels any
   //   unstarted job and resolves early on `loop` with `ErrorCode::kCancelled`.
+  // kReserveWorker keeps one worker available for general work across all
+  // such jobs in a multi-worker pool. Inline and single-worker pools run both.
   template <typename Fn>
-  Task<std::invoke_result_t<Fn&>> Run(Fn work, CancelToken token = {}) {
+  Task<std::invoke_result_t<Fn&>> Run(
+      Fn work, CancelToken token = {},
+      OffloadAdmission admission = OffloadAdmission::kGeneral) {
     using R = std::invoke_result_t<Fn&>;
     co_return co_await RunAwaiter<R, Fn>{*this, std::move(work),
-                                         std::move(token)};
+                                         std::move(token), admission};
   }
 
   // Runs `work` for operations whose effect has an atomic publication point
@@ -167,10 +174,13 @@ class OffloadPool {
       explicit SharedState(Fn&& fn) : work(std::move(fn)) {}
     };
 
-    RunAwaiter(OffloadPool& pool, Fn&& work, CancelToken token)
+    RunAwaiter(OffloadPool& pool, Fn&& work, CancelToken token,
+               OffloadAdmission admission)
         : pool_(pool),
           state_(std::make_shared<SharedState>(std::move(work))),
-          token_(std::move(token)) {}
+          token_(std::move(token)) {
+      state_->ticket->admission = admission;
+    }
 
     ~RunAwaiter() {
       cancel_reg_.Reset();

@@ -36,15 +36,15 @@ namespace pike::tools::detail {
 namespace {
 
 namespace fs = std::filesystem;
-constexpr std::size_t kDefaultMaxBytes = 50U * 1024U;
-constexpr std::size_t kStructuredMaxBytes = 1024U * 1024U;
+constexpr std::size_t kDefaultMaxBytes = std::size_t{50} * 1024U;
+constexpr std::size_t kStructuredMaxBytes = std::size_t{1024} * 1024U;
 constexpr std::size_t kGrepMaxLineLength = 500U;
 constexpr std::size_t kBinaryProbeBytes = 8192U;
-constexpr std::size_t kStreamChunkBytes = 64U * 1024U;
-constexpr std::size_t kMaxLineBytes = 8U * 1024U * 1024U;
-constexpr std::size_t kMaxFileBytes = 64U * 1024U * 1024U;
-constexpr std::size_t kMaxSearchBytes = 256U * 1024U * 1024U;
-constexpr std::size_t kMaxIgnoreFileBytes = 256U * 1024U;
+constexpr std::size_t kStreamChunkBytes = std::size_t{64} * 1024U;
+constexpr std::size_t kMaxLineBytes = std::size_t{8} * 1024U * 1024U;
+constexpr std::size_t kMaxFileBytes = std::size_t{64} * 1024U * 1024U;
+constexpr std::size_t kMaxSearchBytes = std::size_t{256} * 1024U * 1024U;
+constexpr std::size_t kMaxIgnoreFileBytes = std::size_t{256} * 1024U;
 constexpr std::size_t kMaxBraceAlternatives = 32U;
 using SearchCallback = std::move_only_function<void(pike::Result<std::string>)>;
 
@@ -80,10 +80,16 @@ std::string FinalizeBoundedLines(std::span<const std::string> lines,
 
   std::vector<std::string> notices;
   if (limit_reached) {
-    notices.push_back(
-        std::to_string(effective_limit) + " " + std::string{limit_noun} +
-        " limit reached. Use limit=" + std::to_string(effective_limit * 2) +
-        " for more" + (add_refine_hint ? ", or refine pattern" : ""));
+    const std::uint64_t maximum = limit_noun == "matches" ? 1000U : 4096U;
+    std::string notice = std::to_string(effective_limit) + " " +
+                         std::string{limit_noun} + " limit reached";
+    if (effective_limit < maximum) {
+      notice += ". Use limit=" +
+                std::to_string(std::min(maximum, effective_limit * 2)) +
+                " for more";
+    }
+    if (add_refine_hint) notice += ". Refine pattern to narrow results";
+    notices.push_back(std::move(notice));
   }
   if (byte_truncated) {
     notices.push_back(FormatSize(kDefaultMaxBytes) + " limit reached");
@@ -147,6 +153,37 @@ bool MatchGlobSingle(std::string_view pattern, std::string_view text,
   return pike::MatchGlob(pattern, text, ignore_case);
 }
 
+struct BraceGroup {
+  std::size_t open{};
+  std::vector<std::size_t> ends{};
+};
+
+std::optional<BraceGroup> FirstBraceGroup(std::string_view cur) {
+  BraceGroup group;
+  unsigned depth = 0;
+  bool in_class = false;
+  for (std::size_t i = 0; i < cur.size(); ++i) {
+    if (cur[i] == '\\') {
+      ++i;
+      continue;
+    }
+    if (cur[i] == '[') in_class = true;
+    if (cur[i] == ']') in_class = false;
+    if (in_class) continue;
+    if (cur[i] == '{') {
+      if (depth++ == 0U) group.open = i;
+    } else if (cur[i] == ',' && depth == 1U) {
+      group.ends.push_back(i);
+    } else if (cur[i] == '}' && depth > 0U) {
+      --depth;
+      if (depth != 0U || group.ends.empty()) continue;
+      group.ends.push_back(i);
+      return group;
+    }
+  }
+  return std::nullopt;
+}
+
 // Expand the first effective group in each branch. Literal braces and character
 // classes do not consume an expansion level.
 pike::Result<std::vector<std::string>> ExpandBraceGlob(
@@ -156,51 +193,23 @@ pike::Result<std::vector<std::string>> ExpandBraceGlob(
     std::vector<std::string> next;
     bool expanded = false;
     for (const auto& cur : result) {
-      std::vector<std::size_t> opens;
-      std::vector<std::size_t> commas;
-      std::size_t open = std::string::npos;
-      std::size_t close = std::string::npos;
-      std::size_t group = 0U;
-      bool in_class = false;
-      for (std::size_t i = 0; i < cur.size(); ++i) {
-        if (cur[i] == '\\') {
-          ++i;
-          continue;
-        }
-        if (cur[i] == '[') in_class = true;
-        if (cur[i] == ']') in_class = false;
-        if (in_class) continue;
-        if (cur[i] == '{') {
-          if (opens.empty()) group = i;
-          opens.push_back(i);
-        }
-        if (opens.empty()) continue;
-        if (cur[i] == ',' && opens.size() == 1U) commas.push_back(i);
-        if (cur[i] != '}') continue;
-        opens.pop_back();
-        if (!opens.empty()) continue;
-        if (!commas.empty()) {
-          open = group;
-          close = i;
-          break;
-        }
-      }
-      if (close == std::string::npos) {
+      const auto group = FirstBraceGroup(cur);
+      if (!group) {
         next.push_back(cur);
       } else {
         if (pass == 4U)
           return pike::Fail(pike::ErrorCode::kToolValidationFailed,
                             "Glob exceeds four brace expansion levels");
         expanded = true;
-        commas.push_back(close);
-        if (next.size() + commas.size() > kMaxBraceAlternatives) {
+        if (next.size() + group->ends.size() > kMaxBraceAlternatives) {
           return pike::Fail(pike::ErrorCode::kToolValidationFailed,
                             "Glob exceeds 32 brace alternatives");
         }
-        auto start = open + 1U;
-        for (auto end : commas) {
-          next.push_back(cur.substr(0, open) + cur.substr(start, end - start) +
-                         cur.substr(close + 1U));
+        auto start = group->open + 1U;
+        for (auto end : group->ends) {
+          next.push_back(cur.substr(0, group->open) +
+                         cur.substr(start, end - start) +
+                         cur.substr(group->ends.back() + 1U));
           start = end + 1U;
         }
       }
@@ -355,7 +364,7 @@ struct IgnoreLayer {
   std::vector<IgnoreRule> rules{};
 };
 
-struct IgnoreBudget {
+struct IgnoreSources {
   std::size_t bytes{};
   std::size_t rules{};
 
@@ -363,7 +372,13 @@ struct IgnoreBudget {
                     std::vector<IgnoreRule>& out, bool optional = false) {
     pike::UniqueFd fd{
         ::openat(dir_fd, name.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK)};
-    if (!fd && optional && errno == ENOENT) return pike::Ok();
+    if (!fd && optional && errno == ENOENT) {
+      struct stat entry{};
+      if (::fstatat(dir_fd, name.c_str(), &entry, AT_SYMLINK_NOFOLLOW) != 0 &&
+          errno == ENOENT)
+        return pike::Ok();
+      errno = ENOENT;
+    }
     const std::string prefix =
         "Incomplete search: ignore file '" + name + "': ";
     struct stat st{};
@@ -393,7 +408,7 @@ struct IgnoreBudget {
       return pike::Fail(pike::ErrorCode::kIoError,
                         prefix + "size changed during read");
     bytes += count;
-    if (bytes > 4U * 1024U * 1024U)
+    if (bytes > std::size_t{4} * 1024U * 1024U)
       return pike::Fail(pike::ErrorCode::kToolExecutionFailed,
                         prefix + "total ignore sources exceed 4 MiB");
     buf.resize(count);
@@ -469,7 +484,7 @@ struct IgnoreNode {
 }
 
 pike::Result<std::shared_ptr<const IgnoreNode>> BuildInitialIgnoreChain(
-    IgnoreBudget& budget, const char* extra, const std::string& search_path,
+    IgnoreSources& budget, const char* extra, const std::string& search_path,
     std::string_view workspace_root) {
   std::shared_ptr<const IgnoreNode> head;
   auto push_layer = [&](IgnoreLayer layer) {
@@ -657,7 +672,7 @@ pike::Result<std::shared_ptr<const IgnoreNode>> BuildInitialIgnoreChain(
                      : FindLiteralCaseSensitive(hay, hay_len, start, needle);
 }
 
-struct StructuredFindEntry {
+struct TreeEntry {
   std::string rel_path{};
   bool is_dir{false};
   std::uint64_t size_bytes{0};
@@ -712,25 +727,40 @@ bool ShouldSkipGrepFile(const std::optional<CompiledGlob>& glob,
 }
 
 pike::Error ListingFailure(std::string_view path, const ListingError& error) {
-  if (error.err_no == ECANCELED)
+  if (error.kind == ListingError::Kind::kCancelled)
     return pike::MakeError(pike::ErrorCode::kCancelled, "Operation aborted");
-  const std::string reason = error.err_no == EOVERFLOW
-                                 ? "more than 65536 entries"
-                                 : std::strerror(error.err_no);
+  if (error.kind == ListingError::Kind::kTooLarge) {
+    return pike::MakeError(
+        pike::ErrorCode::kToolExecutionFailed,
+        "Incomplete directory listing: more than 65536 entries in " +
+            std::string{path});
+  }
   return pike::MakeError(pike::ErrorCode::kIoError,
                          "Incomplete directory listing '" + std::string{path} +
-                             "' " + error.name + ": " + reason);
+                             "' " + error.name + ": " +
+                             std::strerror(error.err_no));
 }
 
 struct SearchTree {
   const std::string& root;
   const std::optional<CompiledGlob>& glob;
   const pike::CancelToken& stop;
-  bool grep;
-  IgnoreBudget budget{};
+  enum class Mode { kGrep, kFind };
+  Mode mode;
+  IgnoreSources budget{};
   std::size_t visited{};
+  static constexpr std::size_t kMaxPathState = std::size_t{16} * 1024U * 1024U;
   std::size_t path_bytes{};
-  std::vector<StructuredFindEntry> files{};
+  std::vector<TreeEntry> files{};
+
+  pike::Status ChargePathState(std::size_t bytes) {
+    path_bytes += bytes;
+    if (path_bytes > kMaxPathState) {
+      return pike::Fail(pike::ErrorCode::kToolExecutionFailed,
+                        "Incomplete search: path state exceeds 16 MiB");
+    }
+    return pike::Ok();
+  }
 
   pike::Status Visit(const std::string& dir,
                      std::shared_ptr<const IgnoreNode> parent,
@@ -741,9 +771,18 @@ struct SearchTree {
     const std::string full = dir.empty() ? root : root + "/" + dir;
     pike::UniqueFd fd{
         ::open(full.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
-    if (!fd) return std::unexpected(ListingFailure(full, {errno}));
+    if (!fd) return std::unexpected(ListingFailure(full, {.err_no = errno}));
     auto entries = EnumerateDirectory(fd, [&] { return stop.IsCancelled(); });
     if (!entries) return std::unexpected(ListingFailure(full, entries.error()));
+    visited += entries->size();
+    if (visited > 131072U)
+      return pike::Fail(pike::ErrorCode::kToolExecutionFailed,
+                        "Incomplete search: more than 131072 tree entries");
+    std::size_t listing_bytes = entries->capacity() * sizeof(DirectoryItem);
+    for (const auto& item : *entries)
+      listing_bytes += item.name.capacity() + 1U;
+    PIKE_TRY(ChargePathState(listing_bytes));
+    const bool grep = mode == Mode::kGrep;
     const char* extra = grep ? ".rgignore" : ".fdignore";
     std::vector<IgnoreRule> rules;
     for (const char* name : {".gitignore", ".ignore", extra}) {
@@ -761,17 +800,12 @@ struct SearchTree {
     for (const auto& item : *entries) {
       if (stop.IsCancelled())
         return pike::Fail(pike::ErrorCode::kCancelled, "Operation aborted");
-      if (++visited > 131072U)
-        return pike::Fail(pike::ErrorCode::kToolExecutionFailed,
-                          "Incomplete search: more than 131072 tree entries");
-      if (item.name == ".git" || (item.type != DT_REG && item.type != DT_DIR))
+      if (item.name == ".git" ||
+          (grep && item.type != DT_REG && item.type != DT_DIR))
         continue;
       const bool is_dir = item.type == DT_DIR;
       const std::string rel = dir.empty() ? item.name : dir + "/" + item.name;
-      path_bytes += rel.size() + 1U;
-      if (path_bytes > 16U * 1024U * 1024U)
-        return pike::Fail(pike::ErrorCode::kToolExecutionFailed,
-                          "Incomplete search: path state exceeds 16 MiB");
+      PIKE_TRY(ChargePathState(rel.size() + 1U));
       const bool ignored =
           IsIgnoredByChain(parent.get(), rel, item.name, is_dir);
       if (grep && is_dir) {
@@ -781,11 +815,12 @@ struct SearchTree {
       }
       if (grep ? ShouldSkipGrepFile(glob, rel, item.name, ignored) : ignored)
         continue;
-      if (grep || glob->Matches(rel, item.name, is_dir)) {
+      if (grep || (glob && glob->Matches(rel, item.name, is_dir))) {
         struct stat st{};
         if (!is_dir && ::fstatat(fd.Get(), item.name.c_str(), &st,
                                  AT_SYMLINK_NOFOLLOW) != 0) {
-          return std::unexpected(ListingFailure(full, {errno, item.name}));
+          return std::unexpected(
+              ListingFailure(full, {.err_no = errno, .name = item.name}));
         }
         files.push_back(
             {.rel_path = rel,
@@ -793,19 +828,21 @@ struct SearchTree {
              .size_bytes =
                  st.st_size > 0 ? static_cast<std::uint64_t>(st.st_size) : 0U});
       }
-      if (is_dir && glob->CanDescendIntoDir(rel))
+      if (is_dir && glob && glob->CanDescendIntoDir(rel))
         PIKE_TRY(Visit(rel, parent, depth + 1U));
     }
+    path_bytes -= listing_bytes;
     return pike::Ok();
   }
 
   pike::Status Collect(std::string_view workspace_root) {
     PIKE_ASSIGN_OR_RETURN(
         auto parent,
-        BuildInitialIgnoreChain(budget, grep ? ".rgignore" : ".fdignore", root,
-                                workspace_root));
+        BuildInitialIgnoreChain(budget,
+                                mode == Mode::kGrep ? ".rgignore" : ".fdignore",
+                                root, workspace_root));
     PIKE_TRY(Visit("", std::move(parent), 0U));
-    std::ranges::sort(files, {}, &StructuredFindEntry::rel_path);
+    std::ranges::sort(files, {}, &TreeEntry::rel_path);
     return pike::Ok();
   }
 };
@@ -864,6 +901,7 @@ LineRecord Excerpt(std::uint64_t number, std::string_view line,
 
 struct FileMatches {
   std::vector<LineRecord> records{};
+  std::size_t scanned{};
   std::size_t matches{};
   std::size_t bytes{};
   bool extra{};
@@ -884,6 +922,7 @@ struct LineScanner {
   const pike::Regex* regex;
   std::string_view needle;
   const pike::CancelToken& stop;
+  std::size_t slots;
   pike::RegexMatchContext ctx{};
   std::deque<LineRecord> preceding{};
   std::uint64_t number{};
@@ -895,7 +934,12 @@ struct LineScanner {
     if (line.ends_with('\r')) line.remove_suffix(1U);
     std::optional<pike::RegexHit> hit;
     if (regex) {
-      PIKE_ASSIGN_OR_RETURN(hit, regex->SearchLine(line, ctx, stop));
+      auto match = regex->SearchLine(line, ctx, stop);
+      if (!match && match.error().code == pike::ErrorCode::kBusy)
+        return pike::Fail(pike::ErrorCode::kToolExecutionFailed,
+                          "Incomplete search: " + match.error().message);
+      if (!match) return std::unexpected(std::move(match.error()));
+      hit = *match;
     } else {
       const auto pos = FindLiteralSimd(line.data(), line.size(), 0U, needle,
                                        params.ignore_case);
@@ -903,7 +947,7 @@ struct LineScanner {
         hit = pike::RegexHit{pos, pos + needle.size()};
     }
     if (hit) {
-      if (found.matches == params.limit) {
+      if (found.matches == slots) {
         found.extra = true;
         return pike::Ok();
       }
@@ -914,20 +958,22 @@ struct LineScanner {
       trailing_end = number + params.context;
     } else if (number <= trailing_end) {
       found.Add(Excerpt(number, line, std::nullopt));
-    } else if (params.context != 0U && found.matches < params.limit) {
+    } else if (params.context != 0U && found.matches < slots) {
       if (preceding.size() == params.context) preceding.pop_front();
       preceding.push_back(Excerpt(number, line, std::nullopt));
     }
     return pike::Ok();
   }
 
-  pike::Result<FileMatches> Run(const std::string& path,
-                                std::size_t available) {
-    pike::UniqueFd fd{
-        ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)};
+  pike::Result<FileMatches> Run(const std::string& path, std::size_t available,
+                                bool explicit_path) {
+    const int flags =
+        O_RDONLY | O_CLOEXEC | O_NONBLOCK | (explicit_path ? 0 : O_NOFOLLOW);
+    pike::UniqueFd fd{::open(path.c_str(), flags)};
     struct stat st{};
     if (!fd || ::fstat(fd.Get(), &st) != 0) {
-      return pike::Fail(pike::ErrorCode::kIoError,
+      return pike::Fail(explicit_path ? pike::ErrorCode::kToolExecutionFailed
+                                      : pike::ErrorCode::kIoError,
                         "Incomplete search: cannot read '" + path +
                             "': " + std::strerror(errno));
     }
@@ -959,16 +1005,20 @@ struct LineScanner {
                                                    : "256 MiB search"} +
                 " scan limit exceeded at " + path);
       }
+      found.scanned += size;
       if (scanned < kBinaryProbeBytes &&
           std::memchr(chunk.data(), '\0',
                       std::min(size, kBinaryProbeBytes - scanned)))
-        return FileMatches{};
+        return std::move(found);
       scanned += size;
       std::string_view input{chunk.data(), size};
       while (!input.empty()) {
         const auto nl = input.find('\n');
         const auto piece = input.substr(0U, nl);
-        if (carry.size() + piece.size() > kMaxLineBytes) {
+        const auto line_bytes = carry.size() + piece.size();
+        const bool possible_crlf =
+            piece.empty() ? carry.ends_with('\r') : piece.ends_with('\r');
+        if (line_bytes > kMaxLineBytes + (possible_crlf ? 1U : 0U)) {
           return pike::Fail(
               pike::ErrorCode::kToolExecutionFailed,
               "Incomplete search: physical line exceeds 8 MiB at " + path +
@@ -985,7 +1035,7 @@ struct LineScanner {
           PIKE_TRY(Scan(carry));
           carry.clear();
         }
-        if (found.extra) return std::move(found);
+        if (found.extra && number >= trailing_end) return std::move(found);
         input.remove_prefix(nl + 1U);
       }
     }
@@ -993,6 +1043,11 @@ struct LineScanner {
       return pike::Fail(
           pike::ErrorCode::kIoError,
           "Incomplete search: file size changed during read: " + path);
+    if (carry.size() > kMaxLineBytes) {
+      return pike::Fail(pike::ErrorCode::kToolExecutionFailed,
+                        "Incomplete search: physical line exceeds 8 MiB at " +
+                            path + ":" + std::to_string(number + 1U));
+    }
     if (!carry.empty()) PIKE_TRY(Scan(carry));
     return std::move(found);
   }
@@ -1058,8 +1113,7 @@ pike::Result<std::string> NativeGrep(const GrepParams& params,
                                      const std::string& search_path,
                                      bool is_directory,
                                      const pike::CancelToken& stop,
-                                     std::string_view workspace_root,
-                                     std::size_t workers) {
+                                     std::string_view workspace_root) {
   const bool literal = IsLiteralFastPath(params);
   std::optional<pike::Regex> regex;
   if (!literal) {
@@ -1083,7 +1137,7 @@ pike::Result<std::string> NativeGrep(const GrepParams& params,
   const auto prefix = params.structured
                           ? ComputeWorkspacePrefix(workspace_root, search_path)
                           : std::string{};
-  SearchTree tree{search_path, glob, stop, true};
+  SearchTree tree{search_path, glob, stop, SearchTree::Mode::kGrep};
   if (is_directory) {
     PIKE_TRY(tree.Collect(workspace_root));
   } else {
@@ -1093,62 +1147,29 @@ pike::Result<std::string> NativeGrep(const GrepParams& params,
   SearchOutput out{params.structured};
   bool extra = false;
   std::size_t remaining = kMaxSearchBytes;
-  // Only dispatch a bounded batch of adjacent paths. A later worker cannot
-  // consume the match quota or determine which earlier paths are reported.
-  for (std::size_t first = 0U; first < tree.files.size() && !extra;) {
-    std::size_t count = 0U;
-    std::size_t reserved = 0U;
-    while (first + count < tree.files.size() && count < workers) {
-      const auto size = tree.files[first + count].size_bytes;
-      if (count != 0U && size > remaining - reserved) break;
-      reserved += std::min<std::size_t>(size, remaining - reserved);
-      ++count;
-    }
-    std::vector<pike::Result<FileMatches>> batch(count);
-    auto scan = [&](std::size_t worker, std::size_t participants) {
-      for (std::size_t index = worker; index < count; index += participants) {
-        const auto& file = tree.files[first + index];
-        const auto path =
-            is_directory ? search_path + "/" + file.rel_path : search_path;
-        LineScanner scanner{params, regex ? &*regex : nullptr, needle, stop};
-        batch[index] = scanner.Run(
-            path,
-            std::min<std::size_t>(
-                remaining, is_directory ? file.size_bytes : kMaxFileBytes));
-      }
-    };
-    pike::OffloadPool::RunParallelSlices(count, count, scan);
-    for (std::size_t i = 0; i < count && !extra; ++i) {
-      auto& result = batch[i];
-      if (!result) return std::unexpected(std::move(result.error()));
-      const auto& file = tree.files[first + i];
-      remaining -= std::min<std::size_t>(file.size_bytes, remaining);
-      if (result->matches == 0U) continue;
-      const auto slots = params.limit - out.matches;
-      extra = result->extra || result->matches > slots;
-      if (slots == 0U) break;
+  // The pool admits whole searches. Each search consumes its ordered paths
+  // without waiting for another worker or charging an uninspected file suffix.
+  for (const auto& file : tree.files) {
+    const std::string path =
+        is_directory ? search_path + "/" + file.rel_path : search_path;
+    LineScanner scanner{params, regex ? &*regex : nullptr, needle, stop,
+                        params.limit - out.matches};
+    PIKE_ASSIGN_OR_RETURN(auto result,
+                          scanner.Run(path, remaining, !is_directory));
+    remaining -= result.scanned;
+    extra = result.extra;
+    if (result.matches != 0U) {
       ++out.files;
-      const auto path = !params.structured ? file.rel_path
-                        : is_directory
-                            ? JoinWorkspacePath(prefix, file.rel_path)
-                        : prefix.empty() ? file.rel_path
-                                         : prefix;
-      std::uint64_t last_hit = 0U;
-      std::size_t kept = 0U;
-      for (const auto& record : result->records) {
-        if (kept == slots &&
-            (record.hit || record.line > last_hit + params.context))
-          break;
-        if (record.hit) {
-          ++kept;
-          last_hit = record.line;
-        }
-        out.AddLine(path, record);
-      }
-      out.matches += std::min<std::size_t>(slots, result->matches);
-      out.clipped |= result->clipped;
+      const auto display = !params.structured ? file.rel_path
+                           : is_directory
+                               ? JoinWorkspacePath(prefix, file.rel_path)
+                           : prefix.empty() ? file.rel_path
+                                            : prefix;
+      for (const auto& record : result.records) out.AddLine(display, record);
+      out.matches += result.matches;
+      out.clipped |= result.clipped;
     }
-    first += count;
+    if (extra) break;
   }
   if (stop.IsCancelled())
     return pike::Fail(pike::ErrorCode::kCancelled, "Operation aborted");
@@ -1179,7 +1200,7 @@ pike::Result<std::string> NativeFind(const FindParams& params,
   PIKE_ASSIGN_OR_RETURN(
       auto compiled, CompiledGlob::Compile(params.pattern, false, ignore_case));
   const std::optional<CompiledGlob> glob{std::move(compiled)};
-  SearchTree tree{search_path, glob, stop, false};
+  SearchTree tree{search_path, glob, stop, SearchTree::Mode::kFind};
   PIKE_TRY(tree.Collect(workspace_root));
   const auto prefix = params.structured
                           ? ComputeWorkspacePrefix(workspace_root, search_path)
@@ -1236,7 +1257,8 @@ pike::Task<void> RunOffloadedSearch(
     std::shared_ptr<OffloadSearchState> state, pike::OffloadPool* pool,
     pike::CancelToken token,
     std::move_only_function<pike::Result<std::string>()> work) {
-  auto res = co_await pool->Run(std::move(work), token);
+  auto res = co_await pool->Run(std::move(work), token,
+                                pike::OffloadAdmission::kReserveWorker);
   if (!res.has_value() && res.error().code == pike::ErrorCode::kCancelled) {
     state->Complete(
         pike::Fail(pike::ErrorCode::kCancelled, "Operation aborted"));
@@ -1289,7 +1311,7 @@ pike::Result<std::string> ExecuteLs(const std::string& resolved_dir,
     if (errno == ENOTDIR)
       return pike::Fail(pike::ErrorCode::kInvalidArgument,
                         "Not a directory: " + resolved_dir);
-    return std::unexpected(ListingFailure(resolved_dir, {errno}));
+    return std::unexpected(ListingFailure(resolved_dir, {.err_no = errno}));
   }
   auto entries = EnumerateDirectory(fd, [&] { return stop.IsCancelled(); });
   if (!entries)
@@ -1302,7 +1324,8 @@ pike::Result<std::string> ExecuteLs(const std::string& resolved_dir,
       return pike::Fail(pike::ErrorCode::kCancelled, "Operation aborted");
     struct stat st{};
     if (::fstatat(fd.Get(), entry.name.c_str(), &st, 0) != 0) {
-      return std::unexpected(ListingFailure(resolved_dir, {errno, entry.name}));
+      return std::unexpected(
+          ListingFailure(resolved_dir, {.err_no = errno, .name = entry.name}));
     }
     if (S_ISDIR(st.st_mode)) entry.name.push_back('/');
     results.push_back(std::move(entry.name));
@@ -1323,16 +1346,13 @@ pike::AsyncOp StartGrep(pike::EventLoop& loop, const GrepParams& params,
                              "Path not found: " + search_path));
     return {};
   }
-  const auto threads = offload_pool ? offload_pool->ThreadCount() : 0U;
-  const auto workers =
-      threads > 2U ? std::min<std::size_t>(threads - 1U, 12U) : 1U;
   return StartOffloadedSearch(
       loop, offload_pool, std::move(on_complete),
-      [params, search_path, is_directory = S_ISDIR(st.st_mode), workers,
+      [params, search_path, is_directory = S_ISDIR(st.st_mode),
        workspace_root =
            std::move(workspace_root)](const pike::CancelToken& tok) {
         return NativeGrep(params, search_path, is_directory, tok,
-                          workspace_root, workers);
+                          workspace_root);
       });
 }
 

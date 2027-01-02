@@ -33,7 +33,7 @@ The `page_stop` and `past_eof` fields distinguish an empty file, a page at EOF a
 
 Use a positive integer for `limit`. Patterns and globs take up to 4 KiB. Brace expansion allows four levels and 32 alternatives. `grep` and `find` apply `.gitignore` and `.ignore` plus `.rgignore` or `.fdignore` respectively. Each ignore source may use up to 256 KiB, with 4 MiB and 16,384 rules across a search.
 
-`grep` reads in 64 KiB chunks and searches complete lines up to 8 MiB. It inspects up to 64 MiB per file and 256 MiB per search. Tree traversal allows 131,072 entries, 128 directory levels and 16 MiB of relative paths. A directory can contain up to 65,536 entries. If a scan or listing exceeds these bounds, an ignore source fails or an I/O error prevents complete inspection, Pike reports the failure. A successful empty result means the requested scope was inspected.
+`grep` and `find` use one pool worker per search. With two or more workers, one stays available for general work. `grep` reads in 64 KiB chunks and searches complete lines up to 8 MiB. It inspects up to 64 MiB per file and 256 MiB per search. Tree traversal allows 131,072 entries, 128 directory levels and 16 MiB of path and traversal state. A directory can contain up to 65,536 entries. If a scan or listing exceeds these bounds, an ignore source fails or an I/O error prevents complete inspection, Pike reports the failure. A successful empty result means the requested scope was inspected.
 
 ## Inspect MCP services
 

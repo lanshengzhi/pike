@@ -2,6 +2,7 @@
 
 #include "pike/support/UniqueFd.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <condition_variable>
 #include <cstdint>
@@ -90,17 +91,22 @@ struct OffloadPool::Impl {
     }
   }
 
-  void WorkerLoop() {
+  void WorkerLoop(bool reserved) {
+    const auto eligible = [reserved](const PendingJob& job) {
+      return !reserved || !job.ticket ||
+             job.ticket->admission == OffloadAdmission::kGeneral;
+    };
     while (true) {
       PendingJob job;
       {
         std::unique_lock<std::mutex> lock(mutex);
-        cv.wait(lock, [this]() { return stopping || !pending.empty(); });
-        if (stopping && pending.empty()) {
-          return;
-        }
-        job = std::move(pending.front());
-        pending.pop_front();
+        cv.wait(lock, [&] {
+          return stopping || std::ranges::any_of(pending, eligible);
+        });
+        auto next = std::ranges::find_if(pending, eligible);
+        if (next == pending.end()) return;
+        job = std::move(*next);
+        pending.erase(next);
       }
 
       if (!job.ticket ||
@@ -223,7 +229,9 @@ Result<std::unique_ptr<OffloadPool>> OffloadPool::Create(
         (::pthread_sigmask(SIG_SETMASK, &worker_mask, &prev_mask) == 0);
     impl->workers.reserve(num_threads);
     for (std::size_t i = 0; i < num_threads; ++i) {
-      impl->workers.emplace_back([raw_impl]() { raw_impl->WorkerLoop(); });
+      const bool reserved = num_threads > 1U && i == 0U;
+      impl->workers.emplace_back(
+          [raw_impl, reserved]() { raw_impl->WorkerLoop(reserved); });
     }
     if (mask_swapped) {
       (void)::pthread_sigmask(SIG_SETMASK, &prev_mask, nullptr);
@@ -396,7 +404,8 @@ bool OffloadPool::SubmitJob(std::shared_ptr<detail::OffloadJobTicket> ticket,
         .complete_on_loop = std::move(complete_on_loop),
     });
   }
-  impl_->cv.notify_one();
+  // A reserved worker may be unable to run the queued job.
+  impl_->cv.notify_all();
   return true;
 }
 
