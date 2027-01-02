@@ -97,6 +97,10 @@ Use `pike --list-models --offline` to inspect the local Model Catalog. Combine t
 - `pike mcp list --offline` inspects static server definitions. `pike hooks list` shows effective Lifecycle Hooks. `pike session --help` lists [session operations](sessions.md).
 - `pike daemon --help` covers startup, status, sessions, execution and shutdown. Print and Host modes run in-process by default. `--daemon=auto` tries a running daemon without starting one. `--daemon=on` and `--daemon-key KEY` require a live daemon.
 
+## Exit cleanup
+
+Pike gives final cleanup one shared three-second deadline. This includes waiting for file workers after interruption. When the deadline expires, Pike exits and lists writes with unknown outcomes on stderr. Check the named files before retrying. For a tool that never acquired a worker, see [Waiting for a worker](tools.md#waiting-for-a-worker).
+
 ## Process memory and environment
 
 Every `pike` build by default — including Debug and sanitizer builds, and unless explicitly configured with `-DPIKE_PROCESS_DUMPABLE=ON` — marks its own process as not dumpable at startup (`prctl(PR_SET_DUMPABLE, 0)`, decision L5 Q322). Other programs of the same user that lack `CAP_SYS_PTRACE`, including commands run by the model, can then read neither Pike's environment (`/proc/<pid>/environ`) nor its memory (`/proc/<pid>/maps`, `/proc/<pid>/mem`), and cannot attach a debugger to it, whatever the system-wide `ptrace_scope` setting.

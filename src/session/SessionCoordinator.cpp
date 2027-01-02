@@ -3114,7 +3114,8 @@ Result<void> SessionCoordinator::Impl::SubmitReloadResources(
   if (!weak.Alive())
     return Fail(ErrorCode::kCancelled, "session closed during reload");
   EnsureResourceLoader();
-  if (config.offload_pool != nullptr && !config.offload_pool->IsInline()) {
+  if (config.offload_pool && !config.offload_pool->IsInline() &&
+      !models.Inference().IsMock()) {
     auto opts = resource_loader->options();
     reload_response = command.on_validated;
     (void)active_reload.Start(
@@ -3126,9 +3127,7 @@ Result<void> SessionCoordinator::Impl::SubmitReloadResources(
         },
         [weak](pike::Result<coord_detail::ReloadCandidate> candidate) {
           Impl* self = weak.Get();
-          if (!self) {
-            return;
-          }
+          if (!self) return;
           auto reply = std::exchange(self->reload_response, {});
           if (candidate && !candidate->trusted) self->WithdrawProjectHooks();
           auto loaded = candidate

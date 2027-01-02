@@ -544,29 +544,33 @@ constexpr std::string_view kWriteUnsettledMessage =
         pike::MakeError(pike::ErrorCode::kTimeout, std::string{timeout_msg}),
         {}, ToolEffect::kUnknown);
   }
-  if (err.code == pike::ErrorCode::kCancelled) {
-    return detail::CancelledOutcome(req, ToolEffect::kDefinitelyNoEffect);
-  }
-  // Submission rejected before the job ran: no effect, but preserve the
-  // non-cancellation error code and message.
-  return detail::FailOutcome(req, std::move(err), {},
-                             ToolEffect::kDefinitelyNoEffect);
+  return detail::OffloadFailure(req, std::move(err));
+}
+
+std::vector<std::string> EditPaths(const detail::ValidatedCall& call) {
+  std::vector<std::string> paths;
+  paths.reserve(call.edit_many_targets.size());
+  for (const auto& target : call.edit_many_targets)
+    paths.push_back(target.resolved_path);
+  return paths;
 }
 
 template <typename WorkFn>
-pike::Task<ToolOutcome> RunPublicationOffloaded(pike::OffloadPool* pool,
-                                                ToolCallRequest req,
-                                                pike::CancelToken token,
-                                                WorkFn work,
-                                                std::string_view timeout_msg) {
+pike::Task<ToolOutcome> RunPublicationOffloaded(
+    pike::OffloadPool* pool, ToolCallRequest req, pike::CancelToken token,
+    WorkFn work, std::string_view timeout_msg, std::string_view path) {
   if (pool == nullptr) {
     co_return work();
   }
   auto wrapped = [w = std::move(work)]() -> pike::Result<ToolOutcome> {
     return w();
   };
+  // GCC 13 fails to lower an initializer list inside a coroutine await.
+  std::vector<std::string> write_paths;
+  write_paths.emplace_back(path);
   pike::Result<ToolOutcome> res = co_await pool->RunSettled(
-      std::move(wrapped), token, kPublicationSettleTimeout);
+      std::move(wrapped), token, kPublicationSettleTimeout,
+      std::move(write_paths));
   if (!res.has_value()) {
     co_return UnsettledPublicationOutcome(req, std::move(res.error()),
                                           timeout_msg);
@@ -580,7 +584,8 @@ template <typename ImplT, typename WorkFn>
 pike::Task<ToolOutcome> RunMultiFileWork(
     pike::WeakHandle<ImplT> owner, pike::OffloadPool* pool, ToolCallRequest req,
     pike::CancelToken token, WorkFn work, bool is_read_only,
-    std::vector<std::string>* deferred_observed = nullptr) {
+    std::vector<std::string>* deferred_observed = nullptr,
+    std::vector<std::string> write_paths = {}) {
   pike::Result<detail::MultiFileOutcome> done{};
   if (pool == nullptr) {
     done = work();
@@ -588,7 +593,8 @@ pike::Task<ToolOutcome> RunMultiFileWork(
     done = co_await pool->Run(std::move(work), std::move(token));
   } else {
     done = co_await pool->RunSettled(std::move(work), token,
-                                     kPublicationSettleTimeout);
+                                     kPublicationSettleTimeout,
+                                     std::move(write_paths));
   }
   if (!done.has_value()) {
     if (!is_read_only) {
@@ -597,9 +603,7 @@ pike::Task<ToolOutcome> RunMultiFileWork(
           "file publication did not settle within the cancellation wait "
           "bound; outcome is unknown and files may have been written");
     }
-    co_return detail::UnwrapOffloadedOutcome(
-        req, std::unexpected(std::move(done.error())),
-        ToolEffect::kDefinitelyNoEffect);
+    co_return detail::OffloadFailure(req, std::move(done.error()));
   }
   if (deferred_observed != nullptr) {
     *deferred_observed = std::move(done->observed_paths);
@@ -1179,9 +1183,7 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
                for_script ? ScriptReadOptions(call) : ctx.read_options,
            stop = token]() -> pike::Result<ToolOutcome> {
             return detail::ExecuteRead(req, args, resolved, read_options, stop);
-          },
-          ToolEffect::kDefinitelyNoEffect);
-      out.effect = ToolEffect::kDefinitelyNoEffect;
+          });
       RecordObservedFileIf(owner, call.resolved_path, out.success);
       co_return out;
     }
@@ -1197,9 +1199,7 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
                                            ToolEffect::kDefinitelyNoEffect)
                        : detail::FailOutcome(req, std::move(ls_res.error()), {},
                                              ToolEffect::kDefinitelyNoEffect);
-          },
-          ToolEffect::kDefinitelyNoEffect);
-      out.effect = ToolEffect::kDefinitelyNoEffect;
+          });
       co_return out;
     }
     case detail::ToolKind::kWrite: {
@@ -1214,7 +1214,7 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
           pool, call.request, token,
           [req = call.request, args = write_args, target = call.approved_target,
            token]() { return detail::ExecuteWrite(req, args, target, token); },
-          kWriteUnsettledMessage);
+          kWriteUnsettledMessage, call.resolved_path);
       RecordOrDeferWrittenFile(owner, call.resolved_path, out.success,
                                deferred_observed);
       co_return out;
@@ -1233,7 +1233,7 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
            max_read = impl->config.max_read_bytes, token]() {
             return detail::ExecuteEdit(req, args, target, max_read, token);
           },
-          kWriteUnsettledMessage);
+          kWriteUnsettledMessage, call.resolved_path);
       RecordOrDeferWrittenFile(owner, call.resolved_path, out.success,
                                deferred_observed);
       co_return out;
@@ -1284,11 +1284,8 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
               if (res.has_value()) {
                 done(detail::OkOutcome(req, std::move(*res),
                                        ToolEffect::kDefinitelyNoEffect));
-              } else if (res.error().code == pike::ErrorCode::kCancelled) {
-                done(CancelledOutcome(req, ToolEffect::kDefinitelyNoEffect));
               } else {
-                done(detail::FailOutcome(req, std::move(res.error()), {},
-                                         ToolEffect::kDefinitelyNoEffect));
+                done(detail::OffloadFailure(req, std::move(res.error())));
               }
             };
             return is_grep ? detail::StartGrep(
@@ -1306,7 +1303,6 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
           },
           std::move(token), pike::AsyncCancelMode::kImmediate,
           ToolEffect::kDefinitelyNoEffect);
-      outcome.effect = ToolEffect::kDefinitelyNoEffect;
       if (Impl* cur = owner.Get();
           cur != nullptr && outcome.success && is_grep && !structured_grep) {
         bash_kernel::MaybeSpillToolOutput(outcome, outcome.content, cur->config,
@@ -1355,7 +1351,7 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
            token]() -> pike::Result<detail::MultiFileOutcome> {
             return detail::ExecuteEditMany(req, args, targets, max_read, token);
           },
-          /*is_read_only=*/false, deferred_observed);
+          /*is_read_only=*/false, deferred_observed, EditPaths(call));
     }
   }
   co_return detail::FailOutcome(

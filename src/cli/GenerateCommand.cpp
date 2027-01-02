@@ -842,6 +842,7 @@ pike::frontend::SessionChannel::Options BuildInvestigateChannelOptions(
       .prepare_exec_catalog = !options.offline,
       .has_ui = false,
       .shared_http_client = options.shared_http_client,
+      .shared_offload_pool = options.shared_offload_pool,
   };
 }
 
@@ -1234,7 +1235,7 @@ pike::Task<pike::Result<GenerateTextResponse>> RunGenerateTextCoroutine(
     std::unique_ptr<pike::OffloadPool> owned_pool;
     auto* pool = options.shared_offload_pool;
     if (!pool) {
-      PIKE_CO_ASSIGN_OR_RETURN(owned_pool, pike::OffloadPool::Create(loop, 1));
+      PIKE_CO_ASSIGN_OR_RETURN(owned_pool, pike::OffloadPool::Create(loop));
       pool = owned_pool.get();
     }
     auto load = [inputs = std::move(request.attachments), effective_token]() {

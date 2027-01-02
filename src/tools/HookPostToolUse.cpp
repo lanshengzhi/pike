@@ -147,7 +147,9 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunPostToolUseHooks(
     pike::CancelToken token, hook_blocks::HookTextBatch* hook_batch) {
   Impl* impl = owner.Get();
   if (impl == nullptr || token.IsCancelled() ||
-      outcome.error.code == pike::ErrorCode::kCancelled) {
+      outcome.error.code == pike::ErrorCode::kCancelled ||
+      (outcome.error.code == pike::ErrorCode::kBusy &&
+       outcome.effect == pike::ai::ToolEffect::kNotStarted)) {
     co_return outcome;
   }
   if (!impl->hooks_config || impl->hooks_config->post_tool_use.empty()) {

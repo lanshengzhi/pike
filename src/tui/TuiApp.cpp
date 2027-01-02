@@ -954,6 +954,12 @@ class PosixTerminalPort final : public TerminalPort {
         lifetime_op_(lifetime_op) {}
 
   void WriteOutput(std::string_view bytes) override {
+    if (loop_.IsCleaningUp()) {
+      if (!pike::EventLoop::WriteCleanupOutput(STDOUT_FILENO, bytes)) {
+        output_complete_ = false;
+      }
+      return;
+    }
     for (std::size_t off = 0; off < bytes.size();) {
       const ssize_t n =
           ::write(STDOUT_FILENO, bytes.data() + off, bytes.size() - off);
@@ -1115,6 +1121,7 @@ class PosixTerminalPort final : public TerminalPort {
   }
 
   void RequestExit(int) override {
+    loop_.BeginCleanup();
     exiting_ = true;
     keep_awake_.Release();
     if (editor_) editor_->CancelForExit();
@@ -1519,6 +1526,7 @@ int RunTuiChannelLoop(pike::frontend::SessionChannel& channel,
     (void)loop.RemoveFd(STDIN_FILENO);
     pump_failed = !pumped && !session.ExitRequested();
     if (pump_failed) session.HandleEof(1);
+    loop.BeginCleanup();
     port.FinishEditorForExit();
     port.SetDrainSignals({});
     if (active_session) *active_session = nullptr;

@@ -260,6 +260,8 @@ The `overflow` trigger requires the provider's structured error code `context_le
 
 Use `close_session` when idle to close the session and receive `session_closed`. End the transport separately. Keep stdin open until desired results arrive, then close it and drain stdout. Stdio EOF and attached socket disconnect request interruption, clear queued user input and cancel pending questions. A broken connection can prevent delivery of the final events.
 
+Final process exit shares [one cleanup deadline](usage.md#exit-cleanup). Read stderr for unresolved writes if a worker is still running at expiry. A socket disconnect from a resident daemon interrupts the attached run without starting process cleanup.
+
 To keep a keyed session available, detach by closing the connection after work settles. Detached, settled sessions can expire or be evicted. Keep the locator for a persisted session. Use a control connection to retire a key or stop the daemon.
 
 ## Daemon control

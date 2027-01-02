@@ -927,6 +927,7 @@ struct DaemonServer::Impl {
   void RequestShutdown() {
     if (shutdown_requested) return;
     shutdown_requested = true;
+    loop.BeginCleanup();
     idle_sweep_deadline.reset();
     idle_sweep_timer.Cancel();
     if (listen_fd.Valid()) {
@@ -985,9 +986,17 @@ struct DaemonServer::Impl {
     clients.clear();
     CancelAllPendingProbes();
     sessions.clear();
-    generate_pool.reset();
+    if (shared_offload_pool && loop.IsCleaningUp() && !loop.IsPumping()) {
+      const auto stopped = shared_offload_pool->BeginShutdown();
+      if (stopped != 0) (void)loop.RunUntil(stopped, loop.CleanupDeadline());
+    }
+    shared_offload_pool.reset();
     shared_model_runtime.reset();
     shared_http.reset();
+    if (loop.IsCleaningUp() && !loop.IsPumping() &&
+        loop.PendingCleanup() != 0) {
+      (void)loop.RunUntil(loop.PendingCleanup(), loop.CleanupDeadline());
+    }
     if (socket_bound) {
       (void)::unlink(options.socket_path.c_str());
       socket_bound = false;
@@ -1264,7 +1273,7 @@ struct DaemonServer::Impl {
   void UpdateClientInterest(ClientConn& client) {
     if (!client.fd.Valid()) return;
     const bool want_write = client.framer.HasPendingWrite();
-    const bool want_read = !client.host_eof_received;
+    const bool want_read = !shutdown_requested && !client.host_eof_received;
     const std::uint32_t mask = (want_read ? (EPOLLIN | EPOLLRDHUP) : 0U) |
                                (want_write ? EPOLLOUT : 0U);
     if (mask == client.epoll_mask) return;
@@ -1371,6 +1380,7 @@ struct DaemonServer::Impl {
   }
 
   void DispatchClientLine(std::uint64_t cid, std::string_view line) {
+    if (shutdown_requested) return;
     const auto lit = clients.find(cid);
     if (lit == clients.end()) return;
     if (lit->second->host_passthrough) {
@@ -1387,8 +1397,8 @@ struct DaemonServer::Impl {
     std::array<char, daemon_detail::kSocketReadChunkBytes> buf{};
     for (;;) {
       const auto cur = clients.find(cid);
-      if (cur == clients.end() || !cur->second->fd.Valid() ||
-          cur->second->host_eof_received) {
+      if (shutdown_requested || cur == clients.end() ||
+          !cur->second->fd.Valid() || cur->second->host_eof_received) {
         return;
       }
       const ssize_t n = ::read(cur->second->fd.Get(), buf.data(), buf.size());
@@ -1504,12 +1514,10 @@ struct DaemonServer::Impl {
 
     PIKE_TRY(EnsureCapacityForNewSession());
 
-    if (shared_http == nullptr) {
-      PIKE_ASSIGN_OR_RETURN(pike::HttpClient created_http,
-                            pike::HttpClient::Create(loop));
-      shared_http = std::make_unique<pike::HttpClient>(std::move(created_http));
-    }
+    PIKE_TRY(EnsureSharedHttp());
     opts.shared_http_client = shared_http.get();
+    PIKE_TRY(EnsureSharedOffloadPool());
+    opts.shared_offload_pool = shared_offload_pool.get();
     const auto weak = lifetime.Weak();
     opts.on_mcp_auth_refresh =
         [weak, key](const pike::tools::McpAuthRefreshRequest& auth_req,
@@ -2662,6 +2670,14 @@ struct DaemonServer::Impl {
         });
   }
 
+  pike::Status EnsureSharedOffloadPool() {
+    if (!shared_offload_pool) {
+      PIKE_ASSIGN_OR_RETURN(shared_offload_pool,
+                            pike::OffloadPool::Create(loop));
+    }
+    return pike::Ok();
+  }
+
   void HandleDaemonGenerateText(std::uint64_t cid,
                                 const daemon_detail::DaemonRequestWire& req) {
     auto send_redacted_err = [&](const pike::Error& err) {
@@ -2683,13 +2699,12 @@ struct DaemonServer::Impl {
       return;
     }
 
-    if (!req.attachments.empty() && !generate_pool) {
-      auto pool = pike::OffloadPool::Create(loop);
+    if (req.investigate || !req.attachments.empty()) {
+      const auto pool = EnsureSharedOffloadPool();
       if (!pool) {
         send_redacted_err(pool.error());
         return;
       }
-      generate_pool = std::move(*pool);
     }
     GenerateTextRequest gen_req{
         .model = req.model,
@@ -2710,7 +2725,7 @@ struct DaemonServer::Impl {
         .allow_env_mock = true,
         .shared_runtime = shared_model_runtime.get(),
         .shared_http_client = shared_http.get(),
-        .shared_offload_pool = generate_pool.get(),
+        .shared_offload_pool = shared_offload_pool.get(),
     };
 
     const std::uint64_t op_id = ++next_probe_op_id;
@@ -2787,10 +2802,10 @@ struct DaemonServer::Impl {
   std::optional<pike::EventLoop::Deadline> idle_sweep_deadline{};
   // Declared in strict RAII teardown order (reverse destruction):
   // idle_sweep_timer -> clients -> pending_probes -> sessions ->
-  // shared_model_runtime -> shared_http.
+  // shared_offload_pool -> shared_model_runtime -> shared_http.
   std::unique_ptr<pike::HttpClient> shared_http{};
   std::unique_ptr<pike::ai::ModelRuntime> shared_model_runtime{};
-  std::unique_ptr<pike::OffloadPool> generate_pool{};
+  std::unique_ptr<pike::OffloadPool> shared_offload_pool{};
   std::unordered_map<std::string, std::unique_ptr<ResidentSession>> sessions{};
   std::unordered_map<std::uint64_t, PendingProbeOp> pending_probes{};
   std::unordered_map<std::uint64_t, std::unique_ptr<ClientConn>> clients{};

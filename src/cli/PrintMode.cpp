@@ -129,7 +129,7 @@ Result<BuiltPrompts> BuildPrintInput(std::span<const std::string> positionals,
     return pike::frontend::BuildPromptInput(positionals, stdin_content, {});
   }
   pike::EventLoop loop;
-  PIKE_ASSIGN_OR_RETURN(auto pool, pike::OffloadPool::Create(loop, 1));
+  PIKE_ASSIGN_OR_RETURN(auto pool, pike::OffloadPool::Create(loop));
   std::optional<Result<BuiltPrompts>> built;
   auto load =
       [args = std::vector<std::string>{positionals.begin(), positionals.end()},

@@ -4,6 +4,7 @@
 #include "pike/support/UniqueFd.hpp"
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -11,6 +12,7 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -84,6 +86,27 @@ class EventLoop {
     return Deadline{now_ns + d};
   }
 
+  // Final cleanup is idempotent. All later pumps and worker shutdown use
+  // this same absolute deadline, including a pump already in progress.
+  static constexpr Milliseconds kCleanupTimeout{3000};
+  void BeginCleanup() noexcept;
+  [[nodiscard]] bool IsCleaningUp() const noexcept {
+    return CleanupDeadline() != Deadline::max();
+  }
+  // Workers check this before claiming work. All other loop state stays on
+  // the reactor thread.
+  [[nodiscard]] Deadline CleanupDeadline() const noexcept {
+    return cleanup_deadline_.load(std::memory_order_acquire);
+  }
+
+  // Detached child reapers share one operation on final exit. The outer
+  // reactor owner may wait for this operation within CleanupDeadline().
+  void TrackCleanup();
+  void FinishCleanup() noexcept;
+  [[nodiscard]] OpId PendingCleanup() const noexcept { return cleanup_op_; }
+  // Best-effort cleanup diagnostics and terminal recovery must never wait on
+  // a full pipe or terminal. Restore any changed file status flags on return.
+  static bool WriteCleanupOutput(int fd, std::string_view text) noexcept;
   // ---- Operation completion registry ----
   // An OpId identifies an asynchronous operation. CreateOp() registers the
   // operation as pending; drivers call Complete() when it resolves, erasing
@@ -207,6 +230,9 @@ class EventLoop {
   OpId next_op_id_{1};
 
   // Non-reentrant RunUntil() active-pump state.
+  std::atomic<Deadline> cleanup_deadline_{Deadline::max()};
+  OpId cleanup_op_{0};
+  std::size_t cleanup_pending_{0};
   bool pumping_{false};
   OpId active_target_{0};
   bool active_target_completed_{false};

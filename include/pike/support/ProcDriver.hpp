@@ -118,6 +118,8 @@ class ProcDriver {
     // child times out or is cancelled. Default 0ms preserves immediate
     // SIGKILL semantics.
     EventLoop::Milliseconds termination_grace{0};
+    // A stdio service may finish on EOF before final process escalation.
+    EventLoop::Milliseconds final_eof_grace{0};
     // Drain after leader exit or final group signal, whichever comes last.
     // Shorter windows are allowed. The default and maximum are 200 ms.
     // At expiry, kill the owned group if needed, close outstanding readers
