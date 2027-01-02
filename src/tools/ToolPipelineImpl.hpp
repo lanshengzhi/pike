@@ -78,9 +78,12 @@ template <typename WorkFn>
 [[nodiscard]] inline pike::Task<ToolOutcome> RunMaybeOffloaded(
     pike::OffloadPool* pool, ToolCallRequest req, pike::CancelToken token,
     WorkFn work) {
-  auto result = pool == nullptr
-                    ? work()
-                    : co_await pool->Run(std::move(work), std::move(token));
+  pike::Result<ToolOutcome> result;
+  if (pool == nullptr) {
+    result = work();
+  } else {
+    result = co_await pool->Run(std::move(work), std::move(token));
+  }
   if (!result) co_return OffloadFailure(req, std::move(result.error()));
   result->effect = pike::ai::ToolEffect::kDefinitelyNoEffect;
   co_return std::move(*result);
