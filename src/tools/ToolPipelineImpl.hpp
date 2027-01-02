@@ -143,10 +143,10 @@ struct ToolPipeline::Impl {
 
   // Fails unless selection, exposure, and activation let `route` call `name`.
   // `spec` or `dynamic` is its definition; both are null for an unknown tool.
-  [[nodiscard]] pike::Status CheckToolCallable(std::string_view name,
-                                               const detail::ToolSpec* spec,
-                                               const DynamicTool* dynamic,
-                                               detail::CallRoute route) const;
+  [[nodiscard]] pike::Status CheckToolCallable(
+      std::string_view name, const detail::ToolSpec* spec,
+      const DynamicTool* dynamic, detail::CallRoute route,
+      const detail::ValidatedArgs* args = nullptr) const;
   [[nodiscard]] std::expected<detail::ValidatedCall, detail::PrepareFailure>
   PrepareTarget(ToolCallRequest request, detail::CallRoute route) const;
 

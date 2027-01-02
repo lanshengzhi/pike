@@ -324,6 +324,24 @@ TEST_CASE("Tool routes: edit_many combines rules and checks per file") {
   }
 }
 
+TEST_CASE("Tool Selection checks each operation in edit_many before writing") {
+  using Names = std::vector<std::string>;
+  ToolHarness writes{{.selection = {.cli_tools = Names{"codemode", "write"}}}};
+  writes.Write("a.txt", "alpha\n");
+  const auto mixed = writes.Code(
+      R"(return await tools.edit_many({files:[{path:"b.txt",content:"new"},)"
+      R"({path:"a.txt",edits:[{old_text:"alpha",new_text:"A"}]}]});)");
+  CHECK_FALSE(mixed.success);
+  CHECK_FALSE(std::filesystem::exists(writes.Path("b.txt")));
+  CHECK(writes.ReadDisk("a.txt") == "alpha\n");
+  REQUIRE(
+      writes
+          .Code(
+              R"(return await tools.edit_many({files:[{path:"b.txt",content:"new"}]});)")
+          .success);
+  CHECK(writes.ReadDisk("b.txt") == "new");
+}
+
 TEST_CASE("Tool routes: edit_many without write runs only edits") {
   auto cfg = AllRoutesConfig();
   cfg.selection.exclude_tools = {"write"};

@@ -687,7 +687,8 @@ pike::Status ToolPipeline::Impl::CheckExternalModification(
 
 pike::Status ToolPipeline::Impl::CheckToolCallable(
     std::string_view name, const detail::ToolSpec* spec,
-    const DynamicTool* dynamic, detail::CallRoute route) const {
+    const DynamicTool* dynamic, detail::CallRoute route,
+    const detail::ValidatedArgs* args) const {
   if (spec == nullptr && dynamic == nullptr) {
     return pike::Fail(pike::ErrorCode::kToolValidationFailed,
                       "unknown tool '" + std::string{name} + "'");
@@ -697,9 +698,27 @@ pike::Status ToolPipeline::Impl::CheckToolCallable(
       return Fail(
           ErrorCode::kToolValidationFailed,
           "tool '" + std::string{name} + "' is excluded by tool selection");
-    return CheckToolCallable(spec->script_only_parent,
-                             detail::FindTool(spec->script_only_parent),
-                             nullptr, route);
+    const auto check = [&](std::string_view operation) {
+      return selection.Check(operation, detail::FindTool(operation)->exposure,
+                             route);
+    };
+    if (spec->kind != detail::ToolKind::kEditMany)
+      return check(spec->script_only_parent);
+    // Discovery can offer edit_many for either operation. A prepared call
+    // requires every operation it actually uses, including after approval.
+    if (!args) {
+      auto edit = check("edit");
+      return edit ? edit : check("write");
+    }
+    for (const auto& file : std::get<detail::EditManyArgs>(*args).files) {
+      if (auto status = check(file.Operation()); !status) {
+        status.error().message = "edit_many: files[] requires " +
+                                 std::string{file.Operation()} + ": " +
+                                 status.error().message;
+        return status;
+      }
+    }
+    return Ok();
   }
   const ToolExposure exposure =
       spec != nullptr ? spec->exposure : dynamic->exposure;
@@ -766,19 +785,9 @@ ToolPipeline::Impl::PrepareTarget(ToolCallRequest request,
                               ? spec->parameters_schema
                               : std::string_view{});
   }
-  if (const auto* edit_many = std::get_if<detail::EditManyArgs>(&*args);
-      edit_many != nullptr &&
-      std::ranges::any_of(edit_many->files, [](const auto& file) {
-        return file.content.has_value();
-      })) {
-    // Whole-file entries write, so they need `write` itself to be usable.
-    if (pike::Status writable = CheckToolCallable(
-            "write", detail::FindTool("write"), nullptr, route);
-        !writable.has_value()) {
-      writable.error().message = "edit_many: files[].content requires write: " +
-                                 writable.error().message;
-      return fail(std::move(writable.error()));
-    }
+  if (spec->kind == detail::ToolKind::kEditMany) {
+    auto status = CheckToolCallable(request.name, spec, nullptr, route, &*args);
+    if (!status) return fail(std::move(status.error()));
   }
   return detail::ValidatedCall{.request = std::move(request),
                                .spec = spec,
@@ -847,7 +856,8 @@ std::optional<std::string> ToolPipeline::Impl::FindConnectingNamespace(
     if (!args.has_value()) return std::nullopt;
     name = std::get<detail::ToolCallArgs>(*args).name;
   }
-  if (!name.starts_with("mcp__")) return std::nullopt;
+  if (!name.starts_with("mcp__") || !selection.Registered(name))
+    return std::nullopt;
   const auto weak = lifetime.Weak();
   const auto provider = pending_namespaces_provider;
   const auto connecting = provider();
@@ -1160,8 +1170,8 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
                       "' changed during approval; retry the call"),
         {}, ToolEffect::kNotStarted);
   }
-  if (auto status = impl->CheckToolCallable(call.request.name, call.spec,
-                                            call.dynamic.get(), route);
+  if (auto status = impl->CheckToolCallable(
+          call.request.name, call.spec, call.dynamic.get(), route, &call.args);
       !status) {
     co_return detail::FailOutcome(call.request, std::move(status.error()), {},
                                   ToolEffect::kNotStarted);
@@ -1429,8 +1439,9 @@ pike::Task<detail::CallResult> ToolPipeline::Impl::ExecuteCall(
           {}, ToolEffect::kNotStarted));
     fresh->is_unwrapped_tool_call = call.is_unwrapped_tool_call;
     call = std::move(*fresh);
-  } else if (auto status = impl->CheckToolCallable(call.request.name, call.spec,
-                                                   call.dynamic.get(), route);
+  } else if (auto status =
+                 impl->CheckToolCallable(call.request.name, call.spec,
+                                         call.dynamic.get(), route, &call.args);
              !status) {
     co_return finish(detail::FailOutcome(
         call.request, std::move(status.error()), {}, ToolEffect::kNotStarted));

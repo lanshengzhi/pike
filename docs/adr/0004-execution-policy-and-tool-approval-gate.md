@@ -6,7 +6,7 @@ Project Trust controls whether Pike loads project resources. Even full tool acce
 
 ## Authorizing the operation
 
-The [Tool Pipeline](../../tests/tools/ToolRouteTest.cpp) centralizes policy decisions for the frontends. A direct call must match a declaration from its Inference Request and remain callable on that route. Discovery, promotion and replay confer no execution permission. `tool_call` resolves its target, and `codemode` submits each nested call separately. Approving arbitrary JavaScript in advance would ask the operator to predict which paths or services it will reach. Execution Policy allows `tool_search` and the outer script without a second approval.
+The [Tool Pipeline](../../tests/tools/ToolRouteTest.cpp) checks Tool Selection for the entry and every underlying operation. A direct call must match a declaration from its Inference Request and remain callable on that route. A selected helper can reach a selected deferred tool before promotion. Discovery, promotion and replay confer no execution permission. `tool_call` resolves its target, and `codemode` submits each nested call separately. Approving arbitrary JavaScript in advance would ask the operator to predict which paths or services it will reach. Execution Policy allows `tool_search` and the outer script without a second approval.
 
 Pike validates arguments and resolves targets before asking. When a direct call must wait for an MCP server to connect, it runs alone in its batch so later calls cannot overtake an operation whose definition is still unknown. A [Lifecycle Hook](0013-lifecycle-hooks.md) can rewrite arguments. The displayed target, subsequent checks and actual effect can diverge when a path or service changes during the call.
 
@@ -20,7 +20,7 @@ Declining a tool skips unstarted calls in the same direct batch so the model can
 
 ## Limits of enforcement
 
-Tool Selection limits declarations. A selection containing only a helper can still leave indirect MCP tools reachable. Project or service changes can also outlive the facts used to grant approval. Treat a previously granted scope with care when changing the workspace or replacing a service.
+Project or service changes can outlive the facts used to grant approval. Treat a previously granted scope with care when changing the workspace or replacing a service.
 
 These checks govern dispatch. Canonical paths distinguish workspace access from outside access, and additional read roots confer no write privilege. They cannot confine a shell or a remote service. A command pattern or an MCP server’s read-only hint cannot prove what the operation will do. OS isolation requires separate controls.
 

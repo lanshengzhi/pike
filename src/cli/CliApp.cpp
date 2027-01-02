@@ -146,11 +146,11 @@ std::vector<ArgSpec> BuildPikeSpecs(RawCliOptions* o) {
       b("--all", "", "Include inactive provider presets (with --list-models)",
         o ? &o->list_models_all : nullptr),
       m("--tools", "-t", "LIST",
-        "Select active tools (comma-separated allowlist or +name/-name "
-        "modifiers)",
+        "Select tools on all routes, including helper targets (comma-separated "
+        "allowlist or +name/-name modifiers)",
         sp ? &sp->tools : nullptr),
       m("--exclude-tools", "-xt", "LIST",
-        "Exclude tools from the active set (comma-separated)",
+        "Exclude tools across all routes (comma-separated)",
         sp ? &sp->exclude_tools : nullptr),
       v("--codemode-mode", "", "MODE",
         "Set codemode tool exposure mode: on (default) or only "

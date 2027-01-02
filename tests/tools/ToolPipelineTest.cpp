@@ -2018,18 +2018,23 @@ TEST_CASE(
   }
   h.Register(
       MakeStaticDynamicTool("mcp__demo__direct", "ok", ToolExposure::kDirect));
-  CHECK(h.pipeline.HasTool("mcp__demo__direct"));
+  CHECK_FALSE(h.pipeline.HasTool("mcp__demo__direct"));
   CHECK_FALSE(h.HasActive("mcp__demo__direct"));
-  CHECK(h.pipeline.HasTool("read_mcp_resource"));
+  CHECK_FALSE(h.pipeline.HasTool("read_mcp_resource"));
   CHECK_FALSE(h.pipeline.HasTool("mcp__deny__ping"));
   h.pipeline.ApplyMcpAutoActivation(true, true);
   CHECK_FALSE(h.HasActive("codemode"));
   CHECK_FALSE(h.HasActive("tool_call"));
+  const auto search = h.Call("tool_search", R"({"query":"ping"})");
+  REQUIRE(search.success);
+  CheckLacks(search.content, "mcp__demo__ping");
+  CHECK(h.pipeline.PromotedToolNames().empty());
+  h.pipeline.RestoreToolSelection(
+      {.active = {"mcp__demo__ping"}, .promoted = {"mcp__demo__ping"}});
   CHECK_FALSE(h.Call("mcp__demo__ping", "{}").success);
-  REQUIRE(h.Call("tool_search", R"({"query":"ping"})").success);
-  CHECK(h.Call("mcp__demo__ping", "{}").success);
   CHECK_FALSE(h.Call("mcp__deny__ping", "{}").success);
-  ToolHarness filtered{{.selection = {.cli_tools = Names{"mcp__demo__*"}}}};
+  ToolHarness filtered{
+      {.selection = {.cli_tools = Names{"tool_search", "mcp__demo__*"}}}};
   filtered.Register(MakeStaticDynamicTool("read_mcp_resource", "ok",
                                           ToolExposure::kDeferred));
   filtered.Register(
@@ -2039,6 +2044,8 @@ TEST_CASE(
   CHECK_FALSE(filtered.pipeline.HasTool("read_mcp_resource"));
   CHECK(filtered.HasActive("mcp__demo__direct"));
   CHECK_FALSE(filtered.HasActive("mcp__demo__ping"));
+  REQUIRE(filtered.Call("tool_search", R"({"query":"ping"})").success);
+  CHECK(filtered.Call("mcp__demo__ping", "{}").success);
 }
 
 TEST_CASE("Tool Selection promotes once and revokes on exposure change") {
@@ -2046,7 +2053,7 @@ TEST_CASE("Tool Selection promotes once and revokes on exposure change") {
       {.selection = {.cli_tools = Names{"-codemode", "-read", "+read"}}}};
   h.pipeline.ApplyMcpAutoActivation(true, true);
   CHECK(h.HasActive("read"));
-  CHECK(h.HasActive("codemode"));
+  CHECK_FALSE(h.HasActive("codemode"));
   h.Register(MakeStaticDynamicTool("mcp__demo__ping", "pong",
                                    ToolExposure::kCodemode));
   REQUIRE(h.Call("tool_search", R"({"query":"ping"})").success);

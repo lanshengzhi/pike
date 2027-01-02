@@ -242,10 +242,11 @@ struct JsonStruct<pike::tools::detail::ToolCallArgs> {
   static constexpr auto Fields() noexcept {
     using T = pike::tools::detail::ToolCallArgs;
     return std::tuple{
-        Field("name", &T::name,
-              {.description = "Exact qualified name of the deferred tool to "
-                              "invoke (as returned by tool_search).",
-               .required = true}),
+        Field(
+            "name", &T::name,
+            {.description = "Exact qualified name of the deferred tool to "
+                            "invoke (use tool_search to find selected tools).",
+             .required = true}),
         Field("arguments", &T::arguments,
               {.description = "JSON object of arguments matching the target "
                               "tool's inputSchema (defaults to {})."}),
@@ -852,7 +853,7 @@ std::span<const ToolSpec> AllToolSpecs() noexcept {
               "Invoke a deferred tool by exact qualified name with validated "
               "JSON arguments",
           .description =
-              "Invoke a deferred tool discovered via `tool_search` by its "
+              "Invoke a selected deferred tool by its "
               "exact qualified name (e.g. `mcp__server__tool`). Arguments are "
               "validated against the target tool's `inputSchema` before "
               "execution; on invalid parameters, the error includes the "

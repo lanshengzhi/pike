@@ -2742,6 +2742,23 @@ TEST_CASE("McpHost: a reconnecting server stays listed as before") {
   CHECK_FALSE(host->IsReplacingConnection());
 }
 
+TEST_CASE("Tool Selection limits MCP discovery to selected targets") {
+  using Names = std::vector<std::string>;
+  ToolHarness h{{.selection = {.cli_tools = Names{"codemode", "tool_search"}}}};
+  auto host = StartMcpHostSync(
+      h.loop, h.pipeline,
+      CfgOf({Stdio("docs", "resources", ToolExposure::kDeferred)}));
+  REQUIRE(host);
+  CHECK(host->RenderMcpServersSection().empty());
+  CHECK_FALSE(h.pipeline.CanReachTool("read_mcp_resource"));
+  CHECK_FALSE(h.pipeline.CanReachTool("mcp__docs__echo"));
+  CheckLacks(h.pipeline.RenderCodemodeSection(), "mcp__docs");
+  const auto names = h.Code("return ALL_TOOLS.map(t => t.name);");
+  REQUIRE(names.success);
+  CheckLacks(names.content, "mcp__docs__echo");
+  CheckLacks(names.content, "read_mcp_resource");
+}
+
 TEST_CASE("McpHost: declaration readiness respects exact direct overrides") {
   for (bool excluded : {false, true}) {
     CAPTURE(excluded);

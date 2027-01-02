@@ -30,6 +30,8 @@ class ToolSelection {
   void Activate(std::span<const std::string> names);
   [[nodiscard]] bool MayDeclareMcpTools(
       const McpServerDefinition& server) const;
+  [[nodiscard]] bool MaySelectMcpNamespace(std::string_view server,
+                                           bool patterns_only = false) const;
   [[nodiscard]] bool Excluded(std::string_view name) const;
   [[nodiscard]] bool Registered(std::string_view name) const;
   [[nodiscard]] bool Active(std::string_view name) const;
@@ -63,7 +65,6 @@ class ToolSelection {
   ToolSelectionOptions options_;
   CodemodeMode mode_;
   std::optional<Names> allow_;
-  bool filter_mcp_{false};
   bool search_{false};
   bool codemode_{false};
   Names active_;

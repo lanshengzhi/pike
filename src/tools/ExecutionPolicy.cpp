@@ -406,7 +406,7 @@ ToolApprovalRequest BuildApprovalRequestForCall(
     std::vector<std::string> acts_as;
     std::vector<std::string> paths;
     for (const EditManyFileEntry& file : edit_many->files) {
-      const std::string_view tool = file.content.has_value() ? "write" : "edit";
+      const std::string_view tool = file.Operation();
       if (!std::ranges::contains(acts_as, tool)) acts_as.emplace_back(tool);
     }
     for (const ApprovedTarget& target : call.edit_many_targets) {
