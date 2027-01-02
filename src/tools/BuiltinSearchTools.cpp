@@ -1251,12 +1251,13 @@ struct DirScanResult {
 
 DirScanResult ReadDirEntriesFast(DIR* dir, int dir_fd,
                                  const char* extra_ignore_file,
-                                 bool sort_entries) {
+                                 const pike::CancelToken& token) {
   DirScanResult out;
   const std::string_view extra_sv = extra_ignore_file != nullptr
                                         ? std::string_view{extra_ignore_file}
                                         : std::string_view{};
   while (struct dirent* ent = ::readdir(dir)) {
+    if (token.IsCancelled()) return {};
     const std::string_view name{ent->d_name};
     if (name == "." || name == ".." || name == ".git") continue;
     if (name == ".gitignore") {
@@ -1282,7 +1283,7 @@ DirScanResult ReadDirEntriesFast(DIR* dir, int dir_fd,
     out.entries.push_back(DirEntry{
         .name = std::string{name}, .is_dir = is_dir, .is_reg = is_reg});
   }
-  if (sort_entries) {
+  if (!token.IsCancelled()) {
     std::sort(
         out.entries.begin(), out.entries.end(),
         [](const DirEntry& a, const DirEntry& b) { return a.name < b.name; });
@@ -1415,7 +1416,8 @@ void ProcessGrepDirectory(const GrepDirContext& ctx, const DirTask& task,
   (void)raw_fd.Release();
   const int dfd = ::dirfd(dir.get());
   const DirScanResult scan =
-      ReadDirEntriesFast(dir.get(), dfd, ".rgignore", true);
+      ReadDirEntriesFast(dir.get(), dfd, ".rgignore", ctx.root.cancel_token);
+  if (ctx.root.cancel_token.IsCancelled()) return;
   const auto active_ignore = ExtendIgnoreChain(task.ignore, dfd, task.rel_dir,
                                                scan.ignore_flags, ".rgignore");
 
@@ -1658,7 +1660,8 @@ void ProcessFindDirectory(const FindDirContext& ctx, const DirTask& task,
   (void)raw_fd.Release();
   const int dfd = ::dirfd(dir.get());
   const DirScanResult scan =
-      ReadDirEntriesFast(dir.get(), dfd, ".fdignore", true);
+      ReadDirEntriesFast(dir.get(), dfd, ".fdignore", ctx.cancel_token);
+  if (ctx.cancel_token.IsCancelled()) return;
   const auto active_ignore = ExtendIgnoreChain(task.ignore, dfd, task.rel_dir,
                                                scan.ignore_flags, ".fdignore");
 
@@ -2074,6 +2077,22 @@ pike::AsyncOp StartGrep(pike::EventLoop& loop, pike::ProcDriver& procs,
                         SearchCallback on_complete,
                         pike::OffloadPool* offload_pool,
                         std::string workspace_root) {
+  const auto rg_path =
+      CanUseNativeGrep(params) ? std::nullopt : FindExecutableInPath("rg");
+  if (!rg_path) {
+    return StartOffloadedSearch(
+        loop, offload_pool, std::move(on_complete),
+        [params, search_path, workspace_root = std::move(workspace_root)](
+            const pike::CancelToken& tok) -> pike::Result<std::string> {
+          struct stat st{};
+          if (::stat(search_path.c_str(), &st) != 0) {
+            return pike::Fail(pike::ErrorCode::kNotFound,
+                              "Path not found: " + search_path);
+          }
+          return NativeGrep(params, search_path, S_ISDIR(st.st_mode), tok,
+                            workspace_root);
+        });
+  }
   struct stat st{};
   if (::stat(search_path.c_str(), &st) != 0) {
     if (on_complete) {
@@ -2086,21 +2105,6 @@ pike::AsyncOp StartGrep(pike::EventLoop& loop, pike::ProcDriver& procs,
   const std::uint64_t effective_limit =
       std::max<std::uint64_t>(1, params.limit);
 
-  // Fast path: in-process POSIX + SSE2 SIMD search for single-line literal
-  // queries and regex-free patterns (zero fork/exec, zero JSON parsing).
-  const bool use_native = CanUseNativeGrep(params);
-  const auto rg_path = use_native ? std::nullopt : FindExecutableInPath("rg");
-  if (use_native || !rg_path.has_value()) {
-    return StartOffloadedSearch(
-        loop, offload_pool, std::move(on_complete),
-        [params, search_path, is_directory,
-         workspace_root =
-             std::move(workspace_root)](const pike::CancelToken& tok) {
-          return NativeGrep(params, search_path, is_directory, tok,
-                            workspace_root);
-        });
-  }
-
   std::vector<std::string> argv{*rg_path,        "--no-config",   "--json",
                                 "--line-number", "--color=never", "--hidden"};
   const std::string git_probe =
@@ -2108,6 +2112,7 @@ pike::AsyncOp StartGrep(pike::EventLoop& loop, pike::ProcDriver& procs,
   if (!HasGitAncestor(git_probe)) {
     argv.push_back("--no-require-git");
   }
+  argv.push_back("--threads=1");
   if (params.ignore_case) argv.push_back("--ignore-case");
   if (params.literal) argv.push_back("--fixed-strings");
   if (params.glob.has_value() && !params.glob->empty()) {
@@ -2203,26 +2208,19 @@ pike::AsyncOp StartFind(pike::EventLoop& loop, const FindParams& params,
                         SearchCallback on_complete,
                         pike::OffloadPool* offload_pool,
                         std::string workspace_root) {
-  struct stat st{};
-  if (::stat(search_path.c_str(), &st) != 0) {
-    if (on_complete) {
-      on_complete(pike::Fail(pike::ErrorCode::kNotFound,
-                             "Path not found: " + search_path));
-    }
-    return {};
-  }
-  if (!S_ISDIR(st.st_mode)) {
-    if (on_complete) {
-      on_complete(pike::Fail(pike::ErrorCode::kInvalidArgument,
-                             "Not a directory: " + search_path));
-    }
-    return {};
-  }
-
   return StartOffloadedSearch(
       loop, offload_pool, std::move(on_complete),
       [params, search_path, workspace_root = std::move(workspace_root)](
-          const pike::CancelToken& tok) {
+          const pike::CancelToken& tok) -> pike::Result<std::string> {
+        struct stat st{};
+        if (::stat(search_path.c_str(), &st) != 0) {
+          return pike::Fail(pike::ErrorCode::kNotFound,
+                            "Path not found: " + search_path);
+        }
+        if (!S_ISDIR(st.st_mode)) {
+          return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                            "Not a directory: " + search_path);
+        }
         return NativeFind(params, search_path, tok, workspace_root);
       });
 }

@@ -61,6 +61,9 @@ class OffloadPool {
   OffloadPool(OffloadPool&&) = delete;
   OffloadPool& operator=(OffloadPool&&) = delete;
 
+  // Seal the pool and notify the loop once all workers have returned.
+  // Zero means the pool is already stopped.
+  [[nodiscard]] OpId BeginShutdown();
   [[nodiscard]] bool IsInline() const noexcept;
   [[nodiscard]] std::size_t ThreadCount() const noexcept;
 
@@ -113,10 +116,12 @@ class OffloadPool {
   [[nodiscard]] EventLoop& Loop() const noexcept;
   static bool Withdraw(const std::weak_ptr<Impl>& pool,
                        const std::shared_ptr<detail::OffloadJobTicket>& ticket);
-  bool SubmitJob(std::shared_ptr<detail::OffloadJobTicket> ticket, JobKind kind,
-                 bool limit_worker_wait, std::vector<std::string> write_paths,
-                 std::move_only_function<void()> compute,
-                 std::move_only_function<void()> complete_on_loop);
+  Status SubmitJob(std::shared_ptr<detail::OffloadJobTicket> ticket,
+                   JobKind kind, bool limit_worker_wait,
+                   std::size_t queued_bytes,
+                   std::vector<std::string> write_paths,
+                   std::move_only_function<void()> compute,
+                   std::move_only_function<void()> complete_on_loop);
 
   template <typename R, typename Fn>
   class Awaiter {
@@ -194,17 +199,20 @@ class OffloadPool {
             // A queued publication can be withdrawn conclusively. Only work
             // that a worker has claimed needs a settlement window.
             const bool queued = Withdraw(pool, st->ticket);
-            if (!timeout || queued) {
+            const bool expired = st->ticket->expired;
+            if (!timeout || queued || expired) {
               st->ticket->abandoned.store(true, std::memory_order_release);
-              st->failure =
-                  MakeError(ErrorCode::kCancelled, "offload task cancelled");
+              if (!expired)
+                st->failure =
+                    MakeError(ErrorCode::kCancelled, "offload task cancelled");
             }
             st->cancel_timer = st->loop.ScheduleTimerAfter(
-                queued ? EventLoop::Milliseconds{0}
-                       : timeout.value_or(EventLoop::Milliseconds{0}),
+                queued || expired
+                    ? EventLoop::Milliseconds{0}
+                    : timeout.value_or(EventLoop::Milliseconds{0}),
                 [st] {
                   st->cancel_timer = 0;
-                  if (!st->failure) {
+                  if (!st->failure && !st->ticket->expired) {
                     st->failure =
                         MakeError(ErrorCode::kTimeout,
                                   "offload task did not settle in time");
@@ -214,20 +222,19 @@ class OffloadPool {
           });
         }
       }
-      if (pool_.SubmitJob(
-              st->ticket, kind_, kCanFail, std::move(write_paths_),
-              [st] {
-                if constexpr (std::is_void_v<R>) {
-                  st->work();
-                  st->output.emplace(std::monostate{});
-                } else {
-                  st->output.emplace(st->work());
-                }
-              },
-              [st] { st->Resume(); })) {
-        return true;
-      }
-      st->failure = MakeError(ErrorCode::kIoError, "offload pool is stopping");
+      const auto queued = pool_.SubmitJob(
+          st->ticket, kind_, kCanFail, sizeof(Fn), std::move(write_paths_),
+          [st] {
+            if constexpr (std::is_void_v<R>) {
+              st->work();
+              st->output.emplace(std::monostate{});
+            } else {
+              st->output.emplace(st->work());
+            }
+          },
+          [st] { st->Resume(); });
+      if (queued) return true;
+      st->failure = std::move(queued.error());
       return false;
     }
 

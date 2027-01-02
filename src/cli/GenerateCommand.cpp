@@ -850,6 +850,7 @@ pike::frontend::SessionChannel::Options BuildInvestigateChannelOptions(
       .prepare_exec_catalog = !options.offline,
       .has_ui = false,
       .shared_http_client = options.shared_http_client,
+      .shared_offload_pool = options.shared_offload_pool,
   };
 }
 

@@ -102,28 +102,64 @@ TEST_CASE("Host stays responsive with held search files") {
                ::fcntl(two.Get(), F_GETLEASE) == F_RDLCK;
       },
       5s));
-  host.SendRequest("interrupt", "interrupt_run");
-  REQUIRE(ParseJson(host.WaitResponse("interrupt")).GetBool("success") == true);
-  (void)host.WaitPatch("run_finished");
-  SUBCASE("an ordinary read can use the reserved worker") {
-    host.SendRequest("next", "submit_prompt", [](json::Writer& w) {
-      w.Field("prompt", "Read ordinary.txt");
-    });
-    REQUIRE(ParseJson(host.WaitResponse("next")).GetBool("success") == true);
-    const auto ordinary = host.ReadUntil(
-        [](json::View frame) {
+  SUBCASE("a queued search expires before the held open returns") {
+    // The kernel lease keeps the first grep blocked while the second waits
+    // for a search slot. Release after the production worker deadline and
+    // inspect both public results from the completed batch.
+    bool release = false;
+    (void)loop.ScheduleTimerAfter(31s, [&] { release = true; });
+    REQUIRE(PumpUntil(loop, [&] { return release; }, 35s));
+    const bool first_held = ::fcntl(one.Get(), F_GETLEASE) == F_RDLCK;
+    const bool second_held = ::fcntl(two.Get(), F_GETLEASE) == F_RDLCK;
+    REQUIRE(first_held != second_held);
+    const auto waiting_id = first_held ? "two" : "one";
+    (void)one.Close();
+    (void)two.Close();
+    const auto timed_out = host.ReadUntil(
+        [waiting_id](json::View frame) {
           const auto patch = frame.Find("patch");
           return patch.GetString("kind") == "tool_completed" &&
-                 patch.Find("record").GetString("tool_call_id") == "ordinary";
+                 patch.GetString("tool_call_id") == waiting_id;
         },
         nullptr, 5s);
-    REQUIRE(ordinary.has_value());
-    const auto result = ParseJson(*ordinary);
-    CHECK(JsonPath(result, "patch", "record").GetBool("success") == true);
-  }
-  SUBCASE("closing stdin bounds cleanup even if a worker is still blocked") {
+    REQUIRE(timed_out.has_value());
+    const auto result = ParseJson(*timed_out);
+    const auto& record = JsonPath(result, "patch", "record");
+    CHECK(record.GetString("effect") == "not_started");
+    CHECK(record.GetString("error_code") == "Busy");
+    CheckHas(record.GetString("error_message").value_or(""), "did not run");
     host.CloseStdin();
-    CHECK(host.WaitForExit(5s).has_value());
+    REQUIRE(host.WaitForExit(5s).has_value());
+  }
+  SUBCASE("after interrupting the searches") {
+    host.SendRequest("interrupt", "interrupt_run");
+    REQUIRE(ParseJson(host.WaitResponse("interrupt")).GetBool("success") ==
+            true);
+    (void)host.WaitPatch("run_finished");
+    SUBCASE("an ordinary read can use the reserved worker") {
+      host.SendRequest("next", "submit_prompt", [](json::Writer& w) {
+        w.Field("prompt", "Read ordinary.txt");
+      });
+      REQUIRE(ParseJson(host.WaitResponse("next")).GetBool("success") == true);
+      const auto ordinary = host.ReadUntil(
+          [](json::View frame) {
+            const auto patch = frame.Find("patch");
+            return patch.GetString("kind") == "tool_completed" &&
+                   patch.Find("record").GetString("tool_call_id") == "ordinary";
+          },
+          nullptr, 5s);
+      REQUIRE(ordinary.has_value());
+      const auto result = ParseJson(*ordinary);
+      CHECK(JsonPath(result, "patch", "record").GetBool("success") == true);
+    }
+    SUBCASE("closing stdin bounds cleanup even if a worker is still blocked") {
+      const auto start = EventLoop::Now();
+      host.CloseStdin();
+      const auto exit = host.WaitForExit(5s);
+      REQUIRE(exit.has_value());
+      CHECK(exit->reason == ProcDriver::ExitReason::kExited);
+      CHECK(EventLoop::Now() - start < 4s);
+    }
   }
   REQUIRE(::sigaction(SIGIO, &previous, nullptr) == 0);
 }

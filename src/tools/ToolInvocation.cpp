@@ -547,10 +547,11 @@ constexpr std::string_view kWriteUnsettledMessage =
   return detail::OffloadFailure(req, std::move(err));
 }
 
-std::vector<std::string> EditPaths(const detail::EditManyArgs& args) {
+std::vector<std::string> EditPaths(const detail::ValidatedCall& call) {
   std::vector<std::string> paths;
-  paths.reserve(args.files.size());
-  for (const auto& entry : args.files) paths.push_back(entry.path);
+  paths.reserve(call.edit_many_targets.size());
+  for (const auto& target : call.edit_many_targets)
+    paths.push_back(target.resolved_path);
   return paths;
 }
 
@@ -1210,7 +1211,7 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
           pool, call.request, token,
           [req = call.request, args = write_args, target = call.approved_target,
            token]() { return detail::ExecuteWrite(req, args, target, token); },
-          kWriteUnsettledMessage, write_args.path);
+          kWriteUnsettledMessage, call.resolved_path);
       RecordOrDeferWrittenFile(owner, call.resolved_path, out.success,
                                deferred_observed);
       co_return out;
@@ -1229,7 +1230,7 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
            max_read = impl->config.max_read_bytes, token]() {
             return detail::ExecuteEdit(req, args, target, max_read, token);
           },
-          kWriteUnsettledMessage, edit_args.path);
+          kWriteUnsettledMessage, call.resolved_path);
       RecordOrDeferWrittenFile(owner, call.resolved_path, out.success,
                                deferred_observed);
       co_return out;
@@ -1347,7 +1348,7 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
            token]() -> pike::Result<detail::MultiFileOutcome> {
             return detail::ExecuteEditMany(req, args, targets, max_read, token);
           },
-          /*is_read_only=*/false, deferred_observed, EditPaths(args));
+          /*is_read_only=*/false, deferred_observed, EditPaths(call));
     }
   }
   co_return detail::FailOutcome(

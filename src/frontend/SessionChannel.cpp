@@ -136,10 +136,17 @@ struct SessionChannel::Impl {
     coordinator.reset();
     pipeline.reset();
     offload_pool = nullptr;
+    if (owned_pool && owned_loop && !loop.IsPumping()) {
+      const auto stopped = owned_pool->BeginShutdown();
+      if (stopped != 0) (void)loop.RunUntil(stopped, loop.CleanupDeadline());
+    }
     owned_pool.reset();
     model_runtime.reset();
     http_client = nullptr;
     owned_http_client.reset();
+    if (owned_loop && !loop.IsPumping() && loop.PendingCleanup() != 0) {
+      (void)loop.RunUntil(loop.PendingCleanup(), loop.CleanupDeadline());
+    }
   }
 
   pike::Status RunPrepareForExecutionSync(const Options& options) {
@@ -449,7 +456,9 @@ pike::Result<std::unique_ptr<SessionChannel>> SessionChannel::OpenInternal(
   session_config.host_instructions = options.spec.host_instructions;
   session_config.host_system_suffix = options.spec.host_system_suffix;
   session_config.user_bash_working_directory = open_spec.cwd;
-  session_config.offload_pool = impl->offload_pool;
+  // Scripted model fixtures observe resource changes synchronously. File tools
+  // still run on the shared worker pool, including in scripted sessions.
+  session_config.offload_pool = is_mock ? nullptr : impl->offload_pool;
 
   auto tool_config =
       impl->BuildToolConfig(options, initial_resources, open_spec.cwd);

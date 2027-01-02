@@ -312,6 +312,33 @@ TEST_CASE("ProcDriver: exit/signal, streaming, limits, merged stderr, stdin") {
   }
 }
 
+TEST_CASE("ProcDriver shares final cleanup across stdio services") {
+  EventLoop loop;
+  TempDir dir;
+  const auto marker = dir.Path() + "/eof";
+  {
+    ProcDriver driver{loop};
+    bool ready = false;
+    auto child = driver.Spawn(
+        {"/bin/sh", "-c", "echo ready; cat >/dev/null; echo closed >\"$1\"",
+         "sh", marker},
+        {.stdin_pipe = true, .final_eof_grace = 500ms},
+        [&](ProcDriver::Stream, std::string_view) { ready = true; }, {});
+    REQUIRE(child.has_value());
+    REQUIRE(PumpUntil(loop, [&] { return ready; }, 2s));
+    loop.BeginCleanup();
+    const auto deadline = loop.CleanupDeadline();
+    loop.BeginCleanup();
+    CHECK(loop.CleanupDeadline() == deadline);
+    CheckErr(driver.Spawn({"/bin/true"}, {}, {}, {}), ErrorCode::kCancelled);
+  }
+  REQUIRE(loop.PendingCleanup() != 0);
+  REQUIRE(
+      loop.RunUntil(loop.PendingCleanup(), loop.CleanupDeadline()).has_value());
+  CHECK(loop.PendingCleanup() == 0);
+  CHECK(ReadFileOrEmpty(marker) == "closed\n");
+}
+
 TEST_CASE("ProcDriver shutdown isolates teardown from unrelated callbacks") {
   bool called = false;
   {

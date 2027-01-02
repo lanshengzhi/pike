@@ -954,6 +954,10 @@ class PosixTerminalPort final : public TerminalPort {
         lifetime_op_(lifetime_op) {}
 
   void WriteOutput(std::string_view bytes) override {
+    if (loop_.IsCleaningUp()) {
+      pike::EventLoop::WriteCleanupOutput(STDOUT_FILENO, bytes);
+      return;
+    }
     for (std::size_t off = 0; off < bytes.size();) {
       const ssize_t n =
           ::write(STDOUT_FILENO, bytes.data() + off, bytes.size() - off);

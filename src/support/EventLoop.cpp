@@ -2,6 +2,7 @@
 
 #include "pike/support/ProcDriver.hpp"
 
+#include <fcntl.h>
 #include <sys/epoll.h>
 #include <sys/timerfd.h>
 #include <unistd.h>
@@ -114,8 +115,8 @@ EventLoop::~EventLoop() {
   }
   for (const OpId id : stale_timers) (void)CancelTimer(id);
 
-  constexpr Milliseconds kCleanupBudget{3000};
-  const auto deadline = DeadlineAfter(kCleanupBudget);
+  BeginCleanup();
+  const auto deadline = CleanupDeadline();
   while (!closing_drivers_.empty()) {
     if (!RunUntil(closing_drivers_.begin()->first, deadline)) break;
   }
@@ -322,7 +323,8 @@ void EventLoop::DrainTimerFd() {
 void EventLoop::FireExpiredTimers() {
   // Leave all but the current timer in the queue so callbacks can inspect or
   // cancel subsequent timers even when they are already overdue.
-  while (!timers_.empty() && timers_.begin()->deadline <= Now()) {
+  while (!timers_.empty() && timers_.begin()->deadline <= Now() &&
+         Now() < CleanupDeadline()) {
     auto node = timers_.extract(timers_.begin());
     timer_index_.erase(node.value().id);
     ArmTimerFd();
@@ -353,6 +355,27 @@ int EventLoop::ComputeWaitMs(Deadline deadline) const noexcept {
     wait_ms = deadline_ms;
   }
   return wait_ms;
+}
+
+void EventLoop::TrackCleanup() {
+  if (cleanup_pending_++ == 0) cleanup_op_ = CreateOp();
+}
+
+void EventLoop::FinishCleanup() noexcept {
+  if (--cleanup_pending_ == 0) Complete(std::exchange(cleanup_op_, 0));
+}
+
+void EventLoop::WriteCleanupOutput(int fd, std::string_view text) noexcept {
+  const int flags = ::fcntl(fd, F_GETFL);
+  if (flags < 0) return;
+  const bool change = (flags & O_NONBLOCK) == 0;
+  if (change && ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) return;
+  while (!text.empty()) {
+    const ssize_t n = ::write(fd, text.data(), text.size());
+    if (n <= 0) break;
+    text.remove_prefix(static_cast<std::size_t>(n));
+  }
+  if (change && ::fcntl(fd, F_SETFL, flags) != 0) return;
 }
 
 void EventLoop::BeginCleanup() noexcept {
@@ -418,7 +441,7 @@ Status EventLoop::RunUntil(OpId target, Deadline deadline) {
       return Fail(ErrorCode::kIoError, std::strerror(err))
           .WithSysOrHttpCode(err);
     }
-    for (int i = 0; i < n; ++i) {
+    for (int i = 0; i < n && Now() < CleanupDeadline(); ++i) {
       const auto idx = static_cast<std::size_t>(i);
       const int fd = events[idx].data.fd;
       if (fd == timer_fd_.Get() && (events[idx].events & EPOLLIN) != 0) {

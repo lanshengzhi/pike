@@ -321,7 +321,16 @@ class ReapEntry {
   ~ReapEntry() {
     // The registry is tearing down or the watch was already removed.
     // Only a nonblocking reap is safe here.
-    ReapBestEffort();
+    if (final_cleanup_ && !reaped_) {
+      (void)SignalGroup(SIGKILL);
+      ReapBestEffort();
+      if (!reaped_) {
+        EventLoop::WriteCleanupOutput(
+            STDERR_FILENO, "Unreaped child " + std::to_string(pid_) + "\n");
+      }
+    } else {
+      ReapBestEffort();
+    }
   }
 
   ReapEntry(const ReapEntry&) = delete;
@@ -363,7 +372,41 @@ class ReapEntry {
     if (observed_) ReapBestEffort();
   }
 
+  // The pidfd watch owns the reaper after its driver disappears. Keep the
+  // leader's identity through the final group signal, even on early exit.
+  static void FinishOnExit(const std::shared_ptr<ReapEntry>& entry,
+                           EventLoop::Milliseconds eof_grace) {
+    entry->hook_ = nullptr;
+    entry->final_cleanup_ = true;
+    entry->loop_.TrackCleanup();
+    if (eof_grace <= EventLoop::Milliseconds{0} || entry->observed_) {
+      entry->KillAndReap();
+      return;
+    }
+    (void)entry->loop_.ScheduleTimerAfter(eof_grace, [entry] {
+      if (!entry->final_cleanup_) return;
+      entry->waiting_for_kill_ = true;
+      (void)entry->SignalGroup(SIGTERM);
+      (void)entry->loop_.ScheduleTimerAfter(std::chrono::seconds{2},
+                                            [entry] { entry->KillAndReap(); });
+    });
+  }
+
  private:
+  void KillAndReap() noexcept {
+    waiting_for_kill_ = false;
+    (void)SignalGroup(SIGKILL);
+    if (observed_) FinishReap();
+  }
+
+  void FinishReap() noexcept {
+    ReapBestEffort();
+    if (final_cleanup_) {
+      final_cleanup_ = false;
+      loop_.FinishCleanup();
+    }
+  }
+
   void OnReady() {
     siginfo_t info{};
     if (WaitForExit(pidfd_.Get(), info, WNOWAIT) != 0) {
@@ -383,8 +426,8 @@ class ReapEntry {
     Hook hook = std::move(hook_);
     if (hook) {
       hook();
-    } else {
-      ReapBestEffort();
+    } else if (!waiting_for_kill_) {
+      FinishReap();
     }
   }
 
@@ -406,6 +449,8 @@ class ReapEntry {
   UniqueFd pidfd_;
   bool observed_{false};
   bool reaped_{false};
+  bool final_cleanup_{false};
+  bool waiting_for_kill_{false};
   siginfo_t status_{};
   Hook hook_{};
 };
@@ -550,8 +595,12 @@ ProcDriver::~ProcDriver() {
   lifetime_.Invalidate();
   for (auto& [op, child] : children_) {
     (void)op;
-    if (!child->sigkill_sent) child->reaper->SignalGroup(SIGKILL);
-    child->reaper->Detach();
+    if (loop_.IsCleaningUp()) {
+      ReapEntry::FinishOnExit(child->reaper, child->config.final_eof_grace);
+    } else {
+      if (!child->sigkill_sent) child->reaper->SignalGroup(SIGKILL);
+      child->reaper->Detach();
+    }
   }
   // Destroying each Child cancels all ScopedLoopTimers and unregisters and
   // closes all WatchedFds before returning. Destruction never waits for a
@@ -799,6 +848,9 @@ bool BuildChildEnvironment(
 Result<OpId> ProcDriver::Spawn(std::vector<std::string> argv,
                                SpawnConfig config, OutputCallback on_output,
                                ExitCallback on_exit) {
+  if (loop_.IsCleaningUp()) {
+    return Fail(ErrorCode::kCancelled, "process cleanup has started");
+  }
   if (argv.empty() || argv[0].empty()) {
     return Fail(ErrorCode::kInvalidArgument,
                 "ProcDriver::Spawn requires a non-empty argv");

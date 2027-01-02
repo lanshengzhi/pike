@@ -872,7 +872,7 @@ namespace {
 pike::Task<pike::Result<WorkspaceFileIndex>> ScanWorkspaceFilesTask(
     pike::OffloadPool& pool, std::string root, FileSearchLimits limits,
     pike::CancelToken token) {
-  co_return co_await pool.Run(
+  co_return co_await pool.RunSearch(
       [r = std::move(root), limits]() -> pike::Result<WorkspaceFileIndex> {
         return ScanWorkspaceFiles(r, limits);
       },

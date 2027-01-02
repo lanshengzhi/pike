@@ -12,6 +12,7 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -98,6 +99,14 @@ class EventLoop {
     return cleanup_deadline_.load(std::memory_order_acquire);
   }
 
+  // Detached child reapers share one operation on final exit. The outer
+  // reactor owner may wait for this operation within CleanupDeadline().
+  void TrackCleanup();
+  void FinishCleanup() noexcept;
+  [[nodiscard]] OpId PendingCleanup() const noexcept { return cleanup_op_; }
+  // Best-effort cleanup diagnostics and terminal recovery must never wait on
+  // a full pipe or terminal. Restore any changed file status flags on return.
+  static void WriteCleanupOutput(int fd, std::string_view text) noexcept;
   // ---- Operation completion registry ----
   // An OpId identifies an asynchronous operation. CreateOp() registers the
   // operation as pending; drivers call Complete() when it resolves, erasing
@@ -222,6 +231,8 @@ class EventLoop {
 
   // Non-reentrant RunUntil() active-pump state.
   std::atomic<Deadline> cleanup_deadline_{Deadline::max()};
+  OpId cleanup_op_{0};
+  std::size_t cleanup_pending_{0};
   bool pumping_{false};
   OpId active_target_{0};
   bool active_target_completed_{false};
