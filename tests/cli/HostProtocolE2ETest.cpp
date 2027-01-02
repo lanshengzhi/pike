@@ -593,7 +593,7 @@ TEST_CASE(
     client.SendHostResponseOk(hid, [](json::Writer& w) {
       w.Field("action", "accept");
       w.Field("content_json",
-              R"({"confirm":true,"reason":"approved-by-host"})");
+              R"({"confirm":true,"note":"approved-by-host"})");
     });
 
     std::vector<std::string> frames;

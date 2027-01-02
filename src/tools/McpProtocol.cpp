@@ -3,6 +3,7 @@
 #include "pike/config/AgentPaths.hpp"
 #include "pike/support/Json.hpp"
 #include "pike/support/StringUtils.hpp"
+#include "pike/tools/McpForm.hpp"
 
 #include <algorithm>
 #include <array>
@@ -484,6 +485,9 @@ McpResult<McpElicitationRequest> ParseElicitationCreateParams(
     return std::unexpected(
         ProtocolError("elicitation/create \"message\" must be a string"));
   }
+  if (msg->size() > 4096U) {
+    return std::unexpected(ProtocolError("MCP form message exceeds 4 KiB"));
+  }
   // Pike advertises form mode only, so MCP has it refuse any other.
   if (const View mode_v = root.Find("mode");
       mode_v && !mode_v.IsNull() && mode_v.AsString() != "form") {
@@ -504,6 +508,9 @@ McpResult<McpElicitationRequest> ParseElicitationCreateParams(
           "elicitation/create \"requestedSchema\" must be a JSON object"));
     }
     req.requested_schema_json = schema_v.AsRawJson();
+    if (req.requested_schema_json.size() > 64U * 1024U) {
+      return std::unexpected(ProtocolError("MCP form schema exceeds 64 KiB"));
+    }
   }
   return req;
 }
@@ -540,15 +547,17 @@ std::string EncodeFileUriPath(std::string_view path) {
 
 McpResult<std::string> EncodeMcpElicitationResult(
     McpIdKind id_kind, std::string_view id,
-    const McpElicitationResponse& response) {
+    const McpElicitationResponse& response, std::string_view schema = {}) {
   std::string content_raw;
-  if (response.action == McpElicitationAction::kAccept &&
-      response.content_json.has_value() && !response.content_json->empty()) {
-    auto doc = ParseObjectDoc(*response.content_json, "elicitation content");
-    if (!doc.has_value()) {
-      return std::unexpected(std::move(doc.error()));
+  if (response.action == McpElicitationAction::kAccept) {
+    const std::string_view content =
+        response.content_json.has_value()
+            ? std::string_view{*response.content_json}
+            : std::string_view{};
+    if (auto valid = ValidateElicitationContent(schema, content); !valid) {
+      return std::unexpected(ProtocolError(std::move(valid.error().message)));
     }
-    content_raw = doc->Root().AsRawJson();
+    content_raw = pike::TrimAscii(content);
   }
   pike::json::Writer w;
   w.BeginObject();
@@ -988,9 +997,10 @@ pike::AsyncOp McpPeer::HandleServerRequest(
   if (!parsed.has_value()) {
     return reply_error(kMcpInvalidParams, parsed.error().message);
   }
+  const std::string schema = parsed->requested_schema_json;
   return handler(
       std::move(*parsed),
-      [id_kind = frame.id_kind, id = std::move(frame.id),
+      [id_kind = frame.id_kind, id = std::move(frame.id), schema,
        cb = std::move(send_reply)](Result<McpElicitationResponse> res) mutable {
         if (!cb) return;
         if (!res.has_value()) {
@@ -1005,7 +1015,7 @@ pike::AsyncOp McpPeer::HandleServerRequest(
                                     res.error().message));
           return;
         }
-        auto encoded = EncodeMcpElicitationResult(id_kind, id, *res);
+        auto encoded = EncodeMcpElicitationResult(id_kind, id, *res, schema);
         if (!encoded.has_value()) {
           cb(EncodeMcpErrorResponse(id_kind, id, kMcpInternalError,
                                     encoded.error().message));
