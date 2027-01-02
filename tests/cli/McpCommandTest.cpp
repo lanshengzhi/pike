@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <filesystem>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -37,6 +38,71 @@ using pike::test::TryWriteFileWithParents;
 using pike::test::WriteFile;
 
 }  // namespace
+
+TEST_CASE("McpCommand: local servers shut down in parallel stages") {
+  TempDir dir;
+  const std::string config = dir.Path() + "/mcp.json";
+  const std::string script = dir.Path() + "/server.py";
+  WriteFile(script, R"py(
+import json, os, signal, sys, time
+name = sys.argv[1]
+with open(name + '.pid', 'w') as log:
+    log.write(str(os.getpid()))
+def record(event):
+    with open(name + '.' + event, 'w') as log:
+        log.write(str(time.monotonic_ns()))
+def terminate(*args):
+    record('term')
+    if name == 'term':
+        sys.exit(0)
+signal.signal(signal.SIGTERM, terminate)
+for line in sys.stdin:
+    request = json.loads(line)
+    if 'id' not in request:
+        continue
+    result = {'tools': []}
+    if request['method'] == 'initialize':
+        result = {'protocolVersion': '2025-06-18', 'capabilities': {'tools': {}},
+                  'serverInfo': {'name': name, 'version': '1'}}
+    print(json.dumps({'jsonrpc': '2.0', 'id': request['id'], 'result': result}), flush=True)
+record('eof')
+if name != 'eof':
+    time.sleep(10)
+)py");
+  for (const std::string name : {"eof", "term", "first", "second"}) {
+    pike::tools::McpServerDefinition server;
+    server.transport = pike::tools::McpTransport::kStdio;
+    server.stdio.name = name;
+    server.stdio.argv = {"python3", script, name};
+    REQUIRE(pike::tools::AddMcpServerConfig(config, server).has_value());
+  }
+  pike::EventLoop loop;
+  const auto result = pike::test::RunPikeOnLoop(
+      loop, {"mcp", "list", "--json"},
+      {"PIKE_MCP_CONFIG=" + config, "PIKE_DATA_DIR=" + dir.Path()}, dir.Path());
+  const auto finished = pike::EventLoop::Now().time_since_epoch();
+  REQUIRE(result.exit_code == 0);
+  const auto stamp = [&](const std::string& event) {
+    const auto path = dir.Path() + "/" + event;
+    REQUIRE(std::filesystem::exists(path));
+    return std::chrono::nanoseconds{std::stoll(ReadFile(path))};
+  };
+  REQUIRE(std::filesystem::exists(dir.Path() + "/eof.eof"));
+  const auto start = stamp("eof.eof");
+  CHECK_FALSE(std::filesystem::exists(dir.Path() + "/eof.term"));
+  for (const std::string name : {"term", "first", "second"}) {
+    const auto eof = stamp(name + ".eof");
+    const auto term = stamp(name + ".term");
+    CHECK(eof - start < 500ms);
+    CHECK(term - eof >= 450ms);
+    if (name != "term") CHECK(finished - term >= 1950ms);
+  }
+  CHECK(finished - start < 4s);
+  for (const std::string name : {"eof", "term", "first", "second"}) {
+    const auto pid = ReadFile(dir.Path() + "/" + name + ".pid");
+    CHECK_FALSE(std::filesystem::exists("/proc/" + pid));
+  }
+}
 
 TEST_CASE("McpCommand: add/list/remove/logout/login, JSON, and validation") {
   TempDir dir;

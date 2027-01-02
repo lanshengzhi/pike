@@ -1,5 +1,7 @@
 #include "pike/support/EventLoop.hpp"
 
+#include "pike/support/ProcDriver.hpp"
+
 #include <sys/epoll.h>
 #include <sys/timerfd.h>
 #include <unistd.h>
@@ -92,7 +94,14 @@ EventLoop::EventLoop()
   }
 }
 
-EventLoop::~EventLoop() = default;
+EventLoop::~EventLoop() {
+  // All children are already closing. Pump once for the whole batch, with
+  // one deadline for stdin closure, TERM, final pipe drain and reaping.
+  const auto deadline = DeadlineAfter(Milliseconds{3000});
+  while (!closing_processes_.empty()) {
+    if (!RunUntil(closing_processes_.begin()->first, deadline)) break;
+  }
+}
 
 EventLoop::CallFrame::CallFrame(EventLoop& loop) noexcept : loop_(loop) {
   ++loop_.frame_depth_;
@@ -136,6 +145,7 @@ void EventLoop::Complete(OpId op) noexcept {
   if (op == 0) {
     return;
   }
+  closing_processes_.erase(op);
   pending_ops_.erase(op);
   if (pending_ops_.empty() && pending_ops_.bucket_count() > 64) {
     std::unordered_set<OpId>{}.swap(pending_ops_);

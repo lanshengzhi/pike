@@ -1076,11 +1076,10 @@ void ProcDriver::OnStdinWritable(OpId op) {
   if (!weak.Alive()) {
     return;
   }
-  // Restore it unless the callback replaced or cleared it (or finalized the
-  // child, in which case there is nothing left to restore).
+  // A re-entrant close removes the pipe and its callback together.
   const auto again = children_.find(op);
-  if (again != children_.end() && !again->second->on_stdin_writable &&
-      callback) {
+  if (again != children_.end() && again->second->in_write.Valid() &&
+      !again->second->on_stdin_writable && callback) {
     again->second->on_stdin_writable = std::move(callback);
   }
 }
@@ -1093,6 +1092,23 @@ void ProcDriver::CloseChildStdin(OpId op) {
   Child& child = *it->second;
   child.in_write.Close();
   child.on_stdin_writable = nullptr;
+}
+
+void ProcDriver::Shutdown(std::unique_ptr<ProcDriver> driver, OpId op,
+                          EventLoop::Milliseconds input_grace) noexcept {
+  const auto it = driver->children_.find(op);
+  if (it == driver->children_.end()) return;
+  Child& child = *it->second;
+  child.on_output = nullptr;
+  child.on_exit = nullptr;
+  driver->CloseChildStdin(op);
+  if (!child.termination_started && !child.spawn_failed) {
+    child.deadline_timer.Reset();
+    child.orphan_drain_timer.Reset();
+    child.grace_timer.ScheduleAfter(
+        input_grace, [owner = driver.get(), op] { (void)owner->Cancel(op); });
+  }
+  driver->loop_.closing_processes_.emplace(op, std::move(driver));
 }
 
 std::size_t ProcDriver::CancelAll() noexcept {
@@ -1426,7 +1442,8 @@ void ProcDriver::DrainStream(OpId op, Stream stream) {
         return false;
       }
       const auto again = children_.find(op);
-      if (again != children_.end() && !again->second->on_output) {
+      if (again != children_.end() && !again->second->on_output &&
+          !loop_.closing_processes_.contains(op)) {
         again->second->on_output = std::move(cb);
       }
       return true;
@@ -1519,6 +1536,9 @@ void ProcDriver::TryFinish(OpId op) {
     Finalize(op);
     return;
   }
+  // A descendant holding a pipe open must get the same grace periods as
+  // the leader. Defer the normal orphan drain until the last group signal.
+  if (loop_.closing_processes_.contains(op) && !child.sigkill_sent) return;
   if (!child.orphan_drain_timer.Active()) {
     const auto delay = std::clamp(
         child.config.orphan_pipe_drain_window.value_or(kMaxPipeDrain),

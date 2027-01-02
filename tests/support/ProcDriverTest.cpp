@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <optional>
 #include <string>
 #include <thread>
@@ -313,32 +314,38 @@ TEST_CASE("ProcDriver: exit/signal, streaming, limits, merged stderr, stdin") {
 
 TEST_CASE("ProcDriver closes input and settles the first cancellation once") {
   namespace property = pike::test::property;
-  enum class Action { kWrite, kClose, kCancel, kCancelAll };
+  enum class Action { kWrite, kClose, kCancel, kCancelAll, kShutdown };
   const property::Property<Action> lifecycle{
       .generate =
-          [](property::Rng& rng) { return static_cast<Action>(rng.Below(4)); },
+          [](property::Rng& rng) { return static_cast<Action>(rng.Below(5)); },
       .run =
           [](const std::vector<Action>& actions) -> std::optional<std::string> {
         EventLoop loop;
         Cap result;
-        ProcDriver procs(loop);
-        auto op = procs.Spawn({"/bin/sh", "-c", "cat >/dev/null; exit 7"},
-                              {.stdin_pipe = true, .termination_grace = 5ms},
-                              {}, OnExit(result));
+        auto procs = std::make_unique<ProcDriver>(loop);
+        auto op = procs->Spawn({"/bin/sh", "-c", "cat >/dev/null; exit 7"},
+                               {.stdin_pipe = true, .termination_grace = 5ms},
+                               {}, OnExit(result));
         if (!op) return "spawn failed";
         bool input_open = true;
         bool cancelled = false;
+        bool detached = false;
         for (const Action action : actions) {
+          if (action == Action::kShutdown) {
+            ProcDriver::Shutdown(std::move(procs), *op, 5ms);
+            detached = true;
+            break;
+          }
           if (action == Action::kWrite) {
-            const auto write = procs.WriteStdin(*op, "x");
+            const auto write = procs->WriteStdin(*op, "x");
             if (write.has_value() != input_open) return "input state differs";
           } else if (action == Action::kClose) {
-            if (!procs.CloseStdin(*op)) return "close failed";
+            if (!procs->CloseStdin(*op)) return "close failed";
             input_open = false;
           } else {
             const bool accepted = action == Action::kCancel
-                                      ? procs.Cancel(*op)
-                                      : procs.CancelAll() == 1;
+                                      ? procs->Cancel(*op)
+                                      : procs->CancelAll() == 1;
             if (accepted == cancelled)
               return "cancellation accepted twice or lost";
             cancelled = true;
@@ -346,11 +353,15 @@ TEST_CASE("ProcDriver closes input and settles the first cancellation once") {
           }
           if (result.done) return "completion ran inline";
         }
-        if (!procs.CloseStdin(*op) ||
-            !loop.RunUntil(*op, EventLoop::Now() + 3s)) {
+        if (!detached && !procs->CloseStdin(*op)) return "close failed";
+        if (!loop.RunUntil(*op, EventLoop::Now() + 3s)) {
           return "operation did not settle";
         }
-        if (result.calls != 1 || procs.Cancel(*op))
+        if (detached) {
+          if (result.calls != 0) return "callback after shutdown";
+          return std::nullopt;
+        }
+        if (result.calls != 1 || procs->Cancel(*op))
           return "operation still active";
         if (result.out.reason != (cancelled ? ER::kCancelled : ER::kExited)) {
           return "wrong terminal cause";
@@ -361,14 +372,14 @@ TEST_CASE("ProcDriver closes input and settles the first cancellation once") {
       .print =
           [](Action action) {
             return std::string{
-                std::array{"write", "close", "cancel",
-                           "cancel all"}[static_cast<std::size_t>(action)]};
+                std::array{"write", "close", "cancel", "cancel all",
+                           "shutdown"}[static_cast<std::size_t>(action)]};
           }};
   property::Check(lifecycle, {.max_ops = 12});
-  property::CheckExhaustive(
-      lifecycle,
-      {Action::kWrite, Action::kClose, Action::kCancel, Action::kCancelAll},
-      {.depth = 3});
+  property::CheckExhaustive(lifecycle,
+                            {Action::kWrite, Action::kClose, Action::kCancel,
+                             Action::kCancelAll, Action::kShutdown},
+                            {.depth = 3});
 }
 
 TEST_CASE("ProcDriver retains group escalation after leader exit and EOF") {

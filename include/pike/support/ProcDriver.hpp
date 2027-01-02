@@ -182,6 +182,13 @@ class ProcDriver {
                                    SpawnConfig config, OutputCallback on_output,
                                    ExitCallback on_exit);
 
+  // Hand a dedicated driver over to the reactor for orderly shutdown. Stop
+  // delivering callbacks, close stdin immediately and allow the child to
+  // exit before applying its configured termination grace. The reactor keeps
+  // the driver alive until the operation completes or teardown expires.
+  static void Shutdown(std::unique_ptr<ProcDriver> driver, OpId op,
+                       EventLoop::Milliseconds input_grace) noexcept;
+
   // Requests termination of an in-flight child: signals its process group
   // (including orphaned group members that survived the leader) with SIGKILL
   // immediately when termination_grace <= 0ms, or SIGTERM followed by SIGKILL
