@@ -8,6 +8,7 @@
 #include "pike/support/Json.hpp"
 #include "pike/support/ProcDriver.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <csignal>
 #include <filesystem>
@@ -941,10 +942,13 @@ TEST_CASE(
   push("g0",
        pike::session::SessionGenesisRecord{.content = "sys", .timestamp_ms = 1},
        "turn-0");
+  push("store",
+       pike::session::CodemodeStoreRecord{.writes = {{"turn_id", "42"}}});
   const std::string payload(16384U, 'h');
   std::string first_kept;
   for (int i = 0; i < 72; ++i) {
-    const std::string tid = "turn-" + std::to_string(i);
+    const std::string tid =
+        i == 2 ? "escaped-\"turn" : "turn-" + std::to_string(i);
     const std::string uid = "u" + std::to_string(i);
     if (i == 70) first_kept = uid;
     push(uid,
@@ -1017,6 +1021,38 @@ TEST_CASE(
   CHECK(RequireArray(s0, "lineage").empty());
   CHECK(RequireArray(s0, "labels").empty());
 
+  const auto retained_ids = [](const json::Value& snapshot) {
+    std::vector<std::string> ids;
+    for (const auto& id : RequireArray(snapshot, "retained_turn_ids")) {
+      REQUIRE(id.AsString() != nullptr);
+      ids.push_back(*id.AsString());
+    }
+    return ids;
+  };
+  const auto first_ids = retained_ids(s0);
+  c.SendRequest("window", "get_snapshot", [](json::Writer& w) {
+    w.Field("history_projection", "active_window");
+  });
+  const auto window =
+      JsonPath(ParseJson(c.WaitResponse("window")), "data", "snapshot");
+  CHECK(window.GetBool("has_deferred_prefix") == true);
+  CHECK(retained_ids(window) == first_ids);
+  CHECK(std::ranges::find(first_ids, "42") == first_ids.end());
+
+  c.SendRequest("new", "new_session");
+  REQUIRE(ParseJson(c.WaitResponse("new")).GetBool("success") == true);
+  const auto fresh =
+      JsonPath(ParseJson(c.WaitPatch("session_replaced")), "patch");
+  CHECK(retained_ids(fresh).empty());
+  c.SendRequest("resume", "resume_session", [&](json::Writer& w) {
+    w.Field("session_path_or_id", locator);
+  });
+  REQUIRE(ParseJson(c.WaitResponse("resume")).GetBool("success") == true);
+  const auto resumed =
+      JsonPath(ParseJson(c.WaitPatch("session_replaced")), "patch");
+  CHECK(resumed.GetBool("has_deferred_prefix") == true);
+  const auto resumed_ids = retained_ids(resumed);
+
   // On-demand get_history invokes EnsureFullHistoryLoaded() and returns full
   // active-branch records, lineage, labels, and pending_interactions.
   c.SendRequest("gh", "get_history");
@@ -1026,6 +1062,12 @@ TEST_CASE(
   const auto full_s = JsonPath(gh_r, "data", "snapshot");
   CHECK(full_s.GetBool("has_deferred_prefix") == false);
   CHECK(full_s.GetString("active_cursor") == "a_tail");
+  const auto full_ids = retained_ids(full_s);
+  REQUIRE(full_ids.size() == 74U);
+  CHECK(full_ids[2] == "escaped-\"turn");
+  CHECK(first_ids.size() == full_ids.size());
+  CHECK(first_ids == full_ids);
+  CHECK(resumed_ids == full_ids);
   const auto full_records = RequireArray(full_s, "records");
   const auto full_lineage = RequireArray(full_s, "lineage");
   CHECK(full_records.size() >= 218U);
@@ -1040,6 +1082,8 @@ TEST_CASE(
   REQUIRE(gs_r.GetBool("success") == true);
   CHECK(JsonPath(gs_r, "data").GetString("history_projection") ==
         "metadata_only");
-  CHECK(RequireArray(JsonPath(gs_r, "data", "snapshot"), "records").empty());
-  CHECK(RequireArray(JsonPath(gs_r, "data", "snapshot"), "lineage").empty());
+  const auto current = JsonPath(gs_r, "data", "snapshot");
+  CHECK(RequireArray(current, "records").empty());
+  CHECK(RequireArray(current, "lineage").empty());
+  CHECK(retained_ids(current) == first_ids);
 }
