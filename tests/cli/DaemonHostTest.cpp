@@ -183,30 +183,48 @@ TEST_CASE(
   ScopedTestDaemon daemon{loop, cli};
   HostTestClient client{loop};
   REQUIRE(client.ConnectUnix(daemon.sock));
-  for (const auto command :
-       {"daemon_ping", "daemon_list_sessions", "daemon_open_session",
-        "daemon_close_session", "daemon_run", "daemon_attach",
-        "daemon_fork_session", "daemon_probe", "daemon_workspace_snapshot",
-        "daemon_generate_text", "daemon_shutdown"}) {
-    CAPTURE(command);
-    client.SendRequest("bad", command,
-                       [](json::Writer& w) { w.Field("typo", true); });
+  SUBCASE("unknown command fields") {
+    for (const auto command :
+         {"daemon_ping", "daemon_list_sessions", "daemon_open_session",
+          "daemon_close_session", "daemon_run", "daemon_attach",
+          "daemon_fork_session", "daemon_probe", "daemon_workspace_snapshot",
+          "daemon_generate_text", "daemon_shutdown"}) {
+      CAPTURE(command);
+      client.SendRequest("bad", command,
+                         [](json::Writer& w) { w.Field("typo", true); });
+      const auto reply = ParseJson(client.WaitResponse("bad"));
+      CHECK(reply.GetBool("success") == false);
+      CheckHas(reply.GetString("error").value_or(""), "typo");
+    }
+  }
+  SUBCASE("nested session spec") {
+    client.SendRequest("bad", "daemon_attach", [](json::Writer& w) {
+      w.BeginObject("session_spec");
+      w.Field("typo", true);
+      w.EndObject();
+    });
     CHECK(ParseJson(client.WaitResponse("bad")).GetBool("success") == false);
   }
-  client.SendRequest("bad", "daemon_ping",
-                     [](json::Writer& w) { w.Field("force", true); });
-  CHECK(ParseJson(client.WaitResponse("bad")).GetBool("success") == false);
-  client.SendRequest("bad", "daemon_attach", [](json::Writer& w) {
-    w.BeginObject("session_spec");
-    w.Field("typo", true);
-    w.EndObject();
-  });
-  CHECK(ParseJson(client.WaitResponse("bad")).GetBool("success") == false);
-  client.SendLine(
-      R"({"type":"request","id":"bad","command":"daemon_ping","key":"unused"})");
-  CHECK(ParseJson(client.WaitResponse("bad")).GetBool("success") == false);
-  client.SendLine(R"({"type":"daemon_ping","id":"bad","params":{}})");
-  CHECK(ParseJson(client.WaitResponse("bad")).GetBool("success") == false);
+  SUBCASE("fields from another command or envelope") {
+    client.SendRequest("bad", "daemon_ping",
+                       [](json::Writer& w) { w.Field("force", true); });
+    CHECK(ParseJson(client.WaitResponse("bad")).GetBool("success") == false);
+    client.SendLine(
+        R"({"type":"request","id":"bad","command":"daemon_ping","key":"unused"})");
+    CHECK(ParseJson(client.WaitResponse("bad")).GetBool("success") == false);
+    client.SendLine(R"({"type":"daemon_ping","id":"bad","params":{}})");
+    CHECK(ParseJson(client.WaitResponse("bad")).GetBool("success") == false);
+  }
+  SUBCASE("invalid wrapped IDs") {
+    for (const auto line :
+         {R"({"type":"request","id":42,"command":"daemon_ping"})",
+          R"({"type":"request","id":{"typo":1},"command":"daemon_ping"})"}) {
+      client.SendLine(line);
+      const auto reply = client.ReadNextLine();
+      REQUIRE(reply.has_value());
+      CHECK(ParseJson(*reply).GetBool("success") == false);
+    }
+  }
   client.SendRequest("ok", "daemon_ping");
   CHECK(ParseJson(client.WaitResponse("ok")).GetBool("success") == true);
 }

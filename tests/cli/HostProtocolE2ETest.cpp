@@ -131,69 +131,98 @@ TEST_CASE("Host Protocol E2E: unknown fields reject every request") {
   client.SendRequest("init", "initialize");
   REQUIRE(ParseJson(client.WaitResponse("init")).GetBool("success") == true);
 
-  for (const auto command : {"get_snapshot",
-                             "get_history",
-                             "has_turn_on_active_branch",
-                             "get_session_stats",
-                             "get_available_models",
-                             "get_available_thinking_levels",
-                             "get_commands",
-                             "submit_prompt",
-                             "steer_prompt",
-                             "follow_up_prompt",
-                             "interrupt_run",
-                             "resume_run",
-                             "clear_queued_prompts",
-                             "switch_model",
-                             "cycle_model",
-                             "set_thinking_level",
-                             "cycle_thinking_level",
-                             "set_cache_policy",
-                             "set_execution_policy",
-                             "set_disabled_skills",
-                             "resolve_interaction",
-                             "reconcile_mcp_servers",
-                             "manage_mcp",
-                             "set_project_trust",
-                             "reload_resources",
-                             "set_queue_mode",
-                             "set_auto_compaction",
-                             "set_auto_retry",
-                             "abort_retry",
-                             "run_user_bash",
-                             "abort_user_bash",
-                             "compact_session",
-                             "set_session_name",
-                             "set_entry_label",
-                             "new_session",
-                             "resume_session",
-                             "switch_branch",
-                             "fork_session",
-                             "clone_session",
-                             "export_session",
-                             "import_session",
-                             "inject_history",
-                             "close_session"}) {
-    reject(command, R"({"typo":true})");
+  SUBCASE("command parameters") {
+    for (const auto command : {"get_snapshot",
+                               "get_history",
+                               "has_turn_on_active_branch",
+                               "get_session_stats",
+                               "get_available_models",
+                               "get_available_thinking_levels",
+                               "get_commands",
+                               "submit_prompt",
+                               "steer_prompt",
+                               "follow_up_prompt",
+                               "interrupt_run",
+                               "resume_run",
+                               "clear_queued_prompts",
+                               "switch_model",
+                               "cycle_model",
+                               "set_thinking_level",
+                               "cycle_thinking_level",
+                               "set_cache_policy",
+                               "set_execution_policy",
+                               "set_disabled_skills",
+                               "reconcile_mcp_servers",
+                               "manage_mcp",
+                               "set_project_trust",
+                               "reload_resources",
+                               "set_queue_mode",
+                               "set_auto_compaction",
+                               "set_auto_retry",
+                               "abort_retry",
+                               "run_user_bash",
+                               "abort_user_bash",
+                               "compact_session",
+                               "set_session_name",
+                               "set_entry_label",
+                               "new_session",
+                               "resume_session",
+                               "switch_branch",
+                               "fork_session",
+                               "clone_session",
+                               "export_session",
+                               "import_session",
+                               "inject_history",
+                               "close_session"}) {
+      reject(command, R"({"typo":true})");
+    }
+    reject(
+        "resolve_interaction",
+        R"({"interaction_id":"1","kind":"tool_approval","decision":"decline","typo":1})");
   }
-  reject("inject_history",
-         R"({"context":"prior","messages":[{"role":"user","typo":"lost"}]})");
-  reject("submit_prompt",
-         R"({"prompt":"hello","attachments":[{"path":"x","typo":1}]})");
-  reject("set_execution_policy",
-         R"({"policy":{"preset":"approval_required","typo":1}})");
-  reject("reconcile_mcp_servers",
-         R"({"operations":[{"op":"upsert","server":{"name":"s","typo":1}}]})");
-  reject(
-      "resolve_interaction",
-      R"({"kind":"tool_approval","interaction_id":"1","decision":"accept","session_grants":[{"kind":"bash","typo":1}]})");
-  reject(
-      "resolve_interaction",
-      R"({"kind":"tool_approval","interaction_id":"1","decision":"accept","action":"cancel"})",
-      "action");
-  client.SendLine(
-      R"({"type":"request","id":"bad","command":"get_history","ok":true})");
-  CHECK(ParseJson(client.WaitResponse("bad")).GetBool("success") == false);
+  SUBCASE("nested fields") {
+    reject("inject_history",
+           R"({"context":"prior","messages":[{"role":"user","typo":"lost"}]})");
+    reject("submit_prompt",
+           R"({"prompt":"hello","attachments":[{"path":"x","typo":1}]})");
+    reject("set_execution_policy",
+           R"({"policy":{"preset":"approval_required","typo":1}})");
+    reject(
+        "reconcile_mcp_servers",
+        R"({"operations":[{"op":"upsert","server":{"name":"s","typo":1}}]})");
+    reject(
+        "resolve_interaction",
+        R"({"kind":"tool_approval","interaction_id":"1","decision":"accept","session_grants":[{"kind":"bash","typo":1}]})");
+    reject(
+        "resolve_interaction",
+        R"({"kind":"tool_approval","interaction_id":"1","decision":"accept","action":"cancel"})",
+        "action");
+  }
+  SUBCASE("wrong envelope fields and repeated keys") {
+    for (
+        const auto frame :
+        {R"({"type":"request","id":"bad","command":"get_history","ok":true})",
+         R"({"type":"request","id":"bad","command":"inject_history","params":{"context":"first"},"params":{"typo":"lost"}})",
+         R"({"type":"request","id":"bad","command":"inject_history","params":{"messages":[{"role":"user","role":"assistant","text":"x"}]}})"}) {
+      client.SendLine(frame);
+      CHECK(ParseJson(client.WaitResponse("bad")).GetBool("success") == false);
+    }
+  }
+  SUBCASE("malformed parameters and incompatible command fields") {
+    for (
+        const auto frame :
+        {R"({"type":"request","id":"bad","command":"get_history","params":null})",
+         R"({"type":"request","id":"bad","command":"cycle_model","params":{"backward":{"typo":1}}})",
+         R"({"type":"request","id":"bad","command":"export_session","params":{"output_path":{"typo":1}}})",
+         R"({"type":"request","id":"bad","command":"compact_session","params":{"instructions":null}})"}) {
+      client.SendLine(frame);
+      CHECK(ParseJson(client.WaitResponse("bad")).GetBool("success") == false);
+    }
+    reject("steer_prompt", R"({"prompt":"hi","reject_if_busy":true})",
+           "reject_if_busy");
+    reject("follow_up_prompt", R"({"prompt":"hi","delivery":"steer"})",
+           "delivery");
+  }
   client.SendRequest("history", "get_history");
   CHECK(ParseJson(client.WaitResponse("history")).GetBool("success") == true);
 }

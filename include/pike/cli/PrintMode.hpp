@@ -27,9 +27,9 @@ struct PrintOptions {
   // Output format: `kText` (default, final assistant text only) or `kJson`
   // (`--mode json`, JSONL session header and agent event stream).
   PrintOutputMode output_mode{PrintOutputMode::kText};
-  // Ordered prompts for one print invocation. Piped text starts the first
-  // prompt.
+  // Ordered prompts for one print invocation.
   std::vector<std::string> prompts{};
+  // Treat built-in Session Commands in the first prompt as text.
   bool literal_first_prompt{false};
   // Image and PDF attachments from `@file` arguments attached to `prompts[0]`.
   std::vector<pike::AttachmentInput> initial_attachments{};

@@ -31,7 +31,7 @@ struct SubmitPrompt {
   // When true, fail with ErrorCode::kBusy if any work is active or any queued
   // prompt remains instead of enqueuing into Prompt Queue.
   bool reject_if_busy{false};
-  // Piped input is prompt text even when it resembles a Session Command.
+  // Bypass built-in Session Command dispatch for this prompt.
   bool literal_text{false};
 };
 

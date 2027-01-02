@@ -1,6 +1,7 @@
 #include "pike/cli/HostProtocol.hpp"
 
 #include "CliUtils.hpp"
+#include "HostInput.hpp"
 #include "StdoutLineWriter.hpp"
 #include "pike/ai/InferenceRequest.hpp"
 #include "pike/ai/ModelInfo.hpp"
@@ -58,31 +59,6 @@
 
 namespace pike::cli {
 namespace host_wire {
-
-struct EnvelopeWire {
-  std::string type{};
-  std::optional<std::string> id{};
-  std::string command{};
-  std::optional<pike::json::RawJson> params{};
-  // `host_response` fields:
-  bool ok{true};
-  std::optional<pike::json::RawJson> result{};
-  std::string error{};
-
-  static constexpr auto JsonFields() noexcept {
-    using pike::json::Field;
-    using T = EnvelopeWire;
-    return std::tuple{
-        Field("type", &T::type, {.required = true, .non_empty = true}),
-        Field("id", &T::id),
-        Field("command", &T::command),
-        Field("params", &T::params),
-        Field("ok", &T::ok),
-        Field("result", &T::result),
-        Field("error", &T::error),
-    };
-  }
-};
 
 struct InitializeParamsWire {
   std::string client_name{};
@@ -259,35 +235,6 @@ struct McpAuthRefreshResultWire {
         Field("refreshed", &T::refreshed),
         Field("headers", &T::headers),
         Field("error_message", &T::error_message),
-    };
-  }
-};
-
-struct ResolveInteractionParamsWire {
-  std::string interaction_id{};
-  std::string kind{};
-  // tool_approval fields:
-  std::string decision{};
-  std::string feedback{};
-  std::vector<pike::tools::SessionGrant> session_grants{};
-  // mcp_elicitation fields:
-  std::string action{};
-  std::optional<std::string> content_json{};
-  std::optional<pike::json::RawJson> content{};
-
-  static constexpr auto JsonFields() noexcept {
-    using pike::json::Field;
-    using T = ResolveInteractionParamsWire;
-    return std::tuple{
-        Field("interaction_id", &T::interaction_id,
-              {.required = true, .non_empty = true}),
-        Field("kind", &T::kind, {.required = true, .non_empty = true}),
-        Field("decision", &T::decision),
-        Field("feedback", &T::feedback),
-        Field("session_grants", &T::session_grants),
-        Field("action", &T::action),
-        Field("content_json", &T::content_json),
-        Field("content", &T::content),
     };
   }
 };
@@ -2024,7 +1971,7 @@ struct HostSessionEndpoint::Impl {
     NotifyIfIdle();
   }
 
-  void HandleHostResponse(const host_wire::EnvelopeWire& env) {
+  void HandleHostResponse(const host_wire::ResponseWire& env) {
     if (!env.id.has_value() || env.id->empty()) {
       SendError(std::nullopt, "host_response",
                 pike::ErrorCode::kInvalidArgument,
@@ -2194,9 +2141,9 @@ struct HostSessionEndpoint::Impl {
   }
 
   // Commands with no parameters or one field read directly from a JSON view.
-  pike::Result<pike::json::Doc> ReadParams(const host_wire::EnvelopeWire& env,
-                                           std::string_view key = {}) {
-    auto doc = pike::json::ParseDoc(env.params ? env.params->str : "{}");
+  pike::Result<pike::json::Doc> ParseAllowedParams(
+      const host_wire::EnvelopeWire& env, std::string_view key = {}) {
+    auto doc = pike::json::ParseDoc(env.Params());
     if (!doc) {
       SendError(env.id, env.command, doc.error());
       return doc;
@@ -2204,7 +2151,16 @@ struct HostSessionEndpoint::Impl {
     const auto fields = key.empty()
                             ? std::span<const std::string_view>{}
                             : std::span<const std::string_view>{&key, 1};
-    if (auto status = doc->Root().RejectUnknownKeys(fields); !status) {
+    auto status = doc->Root().RejectUnknownKeys(fields);
+    if (status && !key.empty()) {
+      const auto field = doc->Root().Find(key);
+      const bool boolean = key == "enabled" || key == "backward";
+      if (field && !(boolean ? field.IsBool() : field.IsString())) {
+        status = pike::Fail(pike::ErrorCode::kInvalidArgument,
+                            "invalid type for '" + std::string{key} + "'");
+      }
+    }
+    if (!status) {
       SendError(env.id, env.command, status.error());
       return std::unexpected(std::move(status.error()));
     }
@@ -2258,7 +2214,7 @@ struct HostSessionEndpoint::Impl {
     }
 
     if (cmd == "get_history") {
-      if (env.params && !ReadParams(env)) return;
+      if (env.params && !ParseAllowedParams(env)) return;
       if (channel.Snapshot().has_deferred_prefix) {
         if (const auto st = channel.EnsureFullHistoryLoaded();
             !st.has_value()) {
@@ -2281,7 +2237,7 @@ struct HostSessionEndpoint::Impl {
     }
 
     if (cmd == "has_turn_on_active_branch") {
-      auto doc = ReadParams(env, "turn_id");
+      auto doc = ParseAllowedParams(env, "turn_id");
       if (!doc) return;
       const auto tid = doc->Root().GetString("turn_id");
       if (!tid.has_value() || tid->empty()) {
@@ -2310,7 +2266,7 @@ struct HostSessionEndpoint::Impl {
     const auto weak = lifetime.Weak();
 
     if (cmd == "get_session_stats") {
-      if (env.params && !ReadParams(env)) return;
+      if (env.params && !ParseAllowedParams(env)) return;
       if (channel.Snapshot().has_deferred_prefix) {
         if (const auto st = channel.EnsureFullHistoryLoaded();
             !st.has_value()) {
@@ -2357,7 +2313,7 @@ struct HostSessionEndpoint::Impl {
     }
 
     if (cmd == "get_available_models") {
-      if (env.params && !ReadParams(env)) return;
+      if (env.params && !ParseAllowedParams(env)) return;
       const auto& snap = channel.Snapshot();
       const auto models = channel.Models().Catalog().AvailableModels();
       SendOk(env.id, cmd, [&](pike::json::Writer& w) {
@@ -2371,7 +2327,7 @@ struct HostSessionEndpoint::Impl {
     }
 
     if (cmd == "get_available_thinking_levels") {
-      if (env.params && !ReadParams(env)) return;
+      if (env.params && !ParseAllowedParams(env)) return;
       const auto& snap = channel.Snapshot();
       const auto levels =
           channel.Models().Catalog().AvailableThinkingLevels(snap.model);
@@ -2387,7 +2343,7 @@ struct HostSessionEndpoint::Impl {
     }
 
     if (cmd == "get_commands") {
-      if (env.params && !ReadParams(env)) return;
+      if (env.params && !ParseAllowedParams(env)) return;
       const auto cmds = pike::session::ListResourceCommands(channel.Snapshot());
       SendOk(env.id, cmd, [&](pike::json::Writer& w) {
         w.BeginArray("commands");
@@ -2419,7 +2375,13 @@ struct HostSessionEndpoint::Impl {
     if (cmd == "submit_prompt" || cmd == "steer_prompt" ||
         cmd == "follow_up_prompt") {
       host_wire::SubmitPromptParamsWire p{};
-      if (const auto st = pike::json::FromJsonString(params_json, p);
+      pike::json::DecodePolicy policy{};
+      if (cmd != "submit_prompt") {
+        policy.include_root_field = [](std::string_view key) {
+          return key != "reject_if_busy" && key != "delivery";
+        };
+      }
+      if (const auto st = pike::json::FromJsonString(params_json, p, policy);
           !st.has_value()) {
         SendError(env.id, cmd, st.error());
         return;
@@ -2484,7 +2446,7 @@ struct HostSessionEndpoint::Impl {
     }
 
     if (cmd == "resume_run") {
-      if (env.params && !ReadParams(env)) return;
+      if (env.params && !ParseAllowedParams(env)) return;
       const auto st = channel.Submit(
           pike::session::SessionCommand{pike::session::ResumeRun{}});
       if (!weak.Alive()) return;
@@ -2502,7 +2464,7 @@ struct HostSessionEndpoint::Impl {
     }
 
     if (cmd == "clear_queued_prompts") {
-      if (env.params && !ReadParams(env)) return;
+      if (env.params && !ParseAllowedParams(env)) return;
       const auto st = channel.Submit(
           pike::session::SessionCommand{pike::session::ClearQueuedPrompts{}});
       if (!weak.Alive()) return;
@@ -2523,7 +2485,7 @@ struct HostSessionEndpoint::Impl {
     const auto weak = lifetime.Weak();
 
     if (cmd == "switch_model") {
-      auto doc = ReadParams(env, "model");
+      auto doc = ParseAllowedParams(env, "model");
       if (!doc) return;
       const auto model = doc->Root().GetString("model");
       if (!model.has_value() || model->empty()) {
@@ -2547,7 +2509,7 @@ struct HostSessionEndpoint::Impl {
     }
 
     if (cmd == "cycle_model") {
-      auto doc = ReadParams(env, "backward");
+      auto doc = ParseAllowedParams(env, "backward");
       if (!doc) return;
       const bool backward = doc->Root().GetBool("backward").value_or(false);
       const auto res = channel.CycleModel(backward);
@@ -2567,7 +2529,7 @@ struct HostSessionEndpoint::Impl {
     }
 
     if (cmd == "set_thinking_level") {
-      auto doc = ReadParams(env, "level");
+      auto doc = ParseAllowedParams(env, "level");
       if (!doc) return;
       const auto raw = doc->Root().GetString("level");
       if (!raw.has_value() || raw->empty()) {
@@ -2595,7 +2557,7 @@ struct HostSessionEndpoint::Impl {
     }
 
     if (cmd == "cycle_thinking_level") {
-      if (env.params && !ReadParams(env)) return;
+      if (env.params && !ParseAllowedParams(env)) return;
       const auto res = channel.CycleThinkingLevel();
       if (!weak.Alive()) return;
       if (!res.has_value()) {
@@ -2711,41 +2673,49 @@ struct HostSessionEndpoint::Impl {
     }
 
     if (cmd == "resolve_interaction") {
-      host_wire::ResolveInteractionParamsWire p{};
       const auto doc = pike::json::ParseDoc(params_json);
       if (!doc) {
         SendError(env.id, cmd, doc.error());
         return;
       }
-      pike::json::DecodePolicy policy{};
-      const auto kind = doc->Root().GetString("kind");
-      if (kind == "tool_approval") {
-        policy.include_root_field = [](std::string_view key) {
-          return key != "action" && key != "content" && key != "content_json";
-        };
-      } else if (kind == "mcp_elicitation") {
-        policy.include_root_field = [](std::string_view key) {
-          return key != "decision" && key != "feedback" &&
-                 key != "session_grants";
-        };
-      }
-      if (const auto st = pike::json::FromJson(doc->Root(), p, policy); !st) {
-        SendError(env.id, cmd, st.error());
+      const auto root = doc->Root();
+      const auto interaction_id = root.GetString("interaction_id").value_or("");
+      if (interaction_id.empty()) {
+        SendError(env.id, cmd, pike::ErrorCode::kInvalidArgument,
+                  "resolve_interaction requires non-empty 'interaction_id'");
         return;
       }
-      pike::session::ResolveInteraction ri{.interaction_id = p.interaction_id};
-      if (p.kind == "tool_approval") {
+      const auto kind = root.GetString("kind").value_or("");
+      constexpr std::array<std::string_view, 2> kInteractionKeys{
+          "interaction_id", "kind"};
+      const pike::json::DecodePolicy policy{.ignored_root_keys =
+                                                kInteractionKeys};
+      pike::session::ResolveInteraction ri{.interaction_id =
+                                               std::string{interaction_id}};
+      if (kind == "tool_approval") {
+        auto p = pike::json::FromJson<host_wire::ToolApprovalResultWire>(
+            root, policy);
+        if (!p) {
+          SendError(env.id, cmd, p.error());
+          return;
+        }
         auto dec = host_detail::ParseToolApprovalDecision(
-            p.decision, p.feedback, p.session_grants);
+            p->decision, p->feedback, p->session_grants);
         if (!dec.has_value()) {
           SendError(env.id, cmd, dec.error());
           return;
         }
         ri.resolution =
             pike::session::ToolApprovalResolution{.decision = std::move(*dec)};
-      } else if (p.kind == "mcp_elicitation") {
+      } else if (kind == "mcp_elicitation") {
+        auto p = pike::json::FromJson<host_wire::McpElicitationResultWire>(
+            root, policy);
+        if (!p) {
+          SendError(env.id, cmd, p.error());
+          return;
+        }
         auto resp = host_detail::ParseMcpElicitationResponse(
-            p.action, p.content_json, p.content);
+            p->action, p->content_json, p->content);
         if (!resp.has_value()) {
           SendError(env.id, cmd, resp.error());
           return;
@@ -2754,7 +2724,7 @@ struct HostSessionEndpoint::Impl {
             .response = std::move(*resp)};
       } else {
         SendError(env.id, cmd, pike::ErrorCode::kInvalidArgument,
-                  "invalid interaction kind '" + p.kind + "'");
+                  "invalid interaction kind '" + std::string{kind} + "'");
         return;
       }
       const auto st = channel.Submit(pike::session::SessionCommand{ri});
@@ -2870,7 +2840,7 @@ struct HostSessionEndpoint::Impl {
     }
 
     if (cmd == "set_project_trust") {
-      auto doc = ReadParams(env, "action");
+      auto doc = ParseAllowedParams(env, "action");
       if (!doc) return;
       const auto raw = doc->Root().GetString("action");
       if (!raw.has_value() || raw->empty()) {
@@ -2890,7 +2860,7 @@ struct HostSessionEndpoint::Impl {
     }
 
     if (cmd == "reload_resources") {
-      if (env.params && !ReadParams(env)) return;
+      if (env.params && !ParseAllowedParams(env)) return;
       const auto st = channel.Submit(pike::session::SessionCommand{
           pike::session::ReloadResources{.on_validated = reply}});
       if (!st) reply(st);
@@ -2945,7 +2915,7 @@ struct HostSessionEndpoint::Impl {
     }
 
     if (cmd == "set_auto_compaction" || cmd == "set_auto_retry") {
-      auto doc = ReadParams(env, "enabled");
+      auto doc = ParseAllowedParams(env, "enabled");
       if (!doc) return;
       const auto enabled = doc->Root().GetBool("enabled");
       if (!enabled.has_value()) {
@@ -2976,7 +2946,7 @@ struct HostSessionEndpoint::Impl {
     }
 
     if (cmd == "abort_retry") {
-      if (env.params && !ReadParams(env)) return;
+      if (env.params && !ParseAllowedParams(env)) return;
       const auto st = channel.Submit(
           pike::session::SessionCommand{pike::session::AbortRetry{}});
       if (!weak.Alive()) return;
@@ -3026,7 +2996,7 @@ struct HostSessionEndpoint::Impl {
     }
 
     if (cmd == "abort_user_bash") {
-      if (env.params && !ReadParams(env)) return;
+      if (env.params && !ParseAllowedParams(env)) return;
       const auto st = channel.Submit(
           pike::session::SessionCommand{pike::session::AbortUserBash{}});
       if (!weak.Alive()) return;
@@ -3039,7 +3009,7 @@ struct HostSessionEndpoint::Impl {
     }
 
     if (cmd == "compact_session") {
-      auto doc = ReadParams(env, "instructions");
+      auto doc = ParseAllowedParams(env, "instructions");
       if (!doc) return;
       std::string instructions{
           doc->Root().GetString("instructions").value_or("")};
@@ -3069,7 +3039,7 @@ struct HostSessionEndpoint::Impl {
     const auto weak = lifetime.Weak();
 
     if (cmd == "set_session_name") {
-      auto doc = ReadParams(env, "name");
+      auto doc = ParseAllowedParams(env, "name");
       if (!doc) return;
       const auto name = doc->Root().GetString("name");
       if (!name.has_value()) {
@@ -3134,7 +3104,7 @@ struct HostSessionEndpoint::Impl {
     }
 
     if (cmd == "resume_session") {
-      auto doc = ReadParams(env, "session_path_or_id");
+      auto doc = ParseAllowedParams(env, "session_path_or_id");
       if (!doc) return;
       const auto target = doc->Root().GetString("session_path_or_id");
       if (!target.has_value() || target->empty()) {
@@ -3272,7 +3242,7 @@ struct HostSessionEndpoint::Impl {
     }
 
     if (cmd == "clone_session") {
-      if (env.params && !ReadParams(env)) return;
+      if (env.params && !ParseAllowedParams(env)) return;
       const auto st = channel.Submit(
           pike::session::SessionCommand{pike::session::CloneSession{}});
       if (!weak.Alive()) return;
@@ -3289,7 +3259,7 @@ struct HostSessionEndpoint::Impl {
     }
 
     if (cmd == "export_session") {
-      auto doc = ReadParams(env, "output_path");
+      auto doc = ParseAllowedParams(env, "output_path");
       if (!doc) return;
       std::string out_path{doc->Root().GetString("output_path").value_or("")};
       const auto st = channel.Submit(pike::session::SessionCommand{
@@ -3306,7 +3276,7 @@ struct HostSessionEndpoint::Impl {
     }
 
     if (cmd == "import_session") {
-      auto doc = ReadParams(env, "input_path");
+      auto doc = ParseAllowedParams(env, "input_path");
       if (!doc) return;
       const auto in_path = doc->Root().GetString("input_path");
       if (!in_path.has_value() || in_path->empty()) {
@@ -3362,7 +3332,7 @@ struct HostSessionEndpoint::Impl {
     }
 
     if (cmd == "close_session") {
-      if (env.params && !ReadParams(env)) return;
+      if (env.params && !ParseAllowedParams(env)) return;
       const auto st = channel.Submit(
           pike::session::SessionCommand{pike::session::CloseSession{}});
       if (!weak.Alive()) return;
@@ -3383,10 +3353,7 @@ struct HostSessionEndpoint::Impl {
                 "request requires non-empty 'command'");
       return;
     }
-    const std::string_view params_json =
-        (env.params.has_value() && !env.params->str.empty())
-            ? std::string_view{env.params->str}
-            : std::string_view{"{}"};
+    const std::string_view params_json = env.Params();
 
     if (cmd == "initialize") {
       HandleInitialize(env.id, params_json);
@@ -3436,25 +3403,26 @@ struct HostSessionEndpoint::Impl {
     }
     const auto root = doc->Root();
     const auto type = root.GetString("type");
-    pike::json::DecodePolicy policy{};
-    if (type == "request") {
-      policy.include_root_field = [](std::string_view key) {
-        return key == "type" || key == "id" || key == "command" ||
-               key == "params";
-      };
-    } else if (type == "host_response") {
-      policy.include_root_field = root.GetBool("ok").value_or(true)
-          ? +[](std::string_view key) { return key != "command" && key != "params" && key != "error"; }
-          : +[](std::string_view key) { return key != "command" && key != "params" && key != "result"; };
-    }
-    host_wire::EnvelopeWire env{};
-    if (const auto st = pike::json::FromJson(root, env, policy); !st) {
-      const auto id = root.GetString("id");
+    const auto id = root.GetString("id");
+    const auto reject = [&](const pike::Error& err) {
       SendError(id ? std::optional<std::string>{*id} : std::nullopt, "parse",
-                st.error());
+                err);
+    };
+    if (const auto st = host_wire::CheckUniqueKeys(root); !st) {
+      reject(st.error());
       return;
     }
-    if (env.type == "request") {
+    if (type == "request") {
+      host_wire::EnvelopeWire env{};
+      if (const auto st = pike::json::FromJson(root, env); !st) {
+        reject(st.error());
+        return;
+      }
+      if (root.Contains("params") && !root.Find("params").IsObject()) {
+        SendError(env.id, env.command, pike::ErrorCode::kInvalidArgument,
+                  "params must be a JSON object");
+        return;
+      }
       const auto weak = lifetime.Weak();
       const bool prev_defer = defer_async_emits;
       defer_async_emits = true;
@@ -3466,12 +3434,21 @@ struct HostSessionEndpoint::Impl {
         if (!weak.Alive()) return;
         NotifyIfIdle();
       }
-    } else if (env.type == "host_response") {
+    } else if (type == "host_response") {
+      host_wire::ResponseWire env{};
+      if (const auto st = pike::json::FromJson(root, env); !st) {
+        reject(st.error());
+        return;
+      }
+      if (!env.ok && root.Contains("result")) {
+        SendError(env.id, "host_response", pike::ErrorCode::kInvalidArgument,
+                  "unexpected result on failed host_response");
+        return;
+      }
       HandleHostResponse(env);
     } else {
-      SendError(env.id, env.type, pike::ErrorCode::kInvalidArgument,
-                "unsupported inbound frame type '" + env.type +
-                    "' (expected 'request' or 'host_response')");
+      reject(pike::MakeError(pike::ErrorCode::kInvalidArgument,
+                             "expected 'request' or 'host_response'"));
     }
   }
 
@@ -3624,8 +3601,7 @@ class StdioHostRunner {
     stdin_eof_ = true;
     if (!stdin_framer_.PendingInboundView().empty()) {
       input_failed_ = true;
-      detail::EmitErr(
-          "Error: incomplete Host command at EOF (missing newline)");
+      detail::EmitErr(pike::StrCat({"Error: ", host_wire::kIncompleteFrame}));
     }
     if (stdin_registered_) {
       (void)loop_.RemoveFd(STDIN_FILENO);
