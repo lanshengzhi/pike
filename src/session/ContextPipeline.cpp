@@ -1887,7 +1887,9 @@ pike::Task<Result<StreamedSummary>> StreamSummary(
     co_return Fail(ErrorCode::kCancelled, std::string{label} + " cancelled");
   }
   if (!status.has_value()) {
-    co_return std::unexpected(status.error());
+    auto failure = status.error();
+    failure.message = std::string{label} + " failed: " + failure.message;
+    co_return std::unexpected(std::move(failure));
   }
   if (finish_reason == pike::ai::FinishReason::kLength) {
     co_return Fail(ErrorCode::kProtocolError,

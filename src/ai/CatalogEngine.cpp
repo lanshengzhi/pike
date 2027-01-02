@@ -1,4 +1,5 @@
 #include "AiInternal.hpp"
+#include "GatewayErrors.hpp"
 #include "pike/support/FileUtils.hpp"
 #include "pike/support/Json.hpp"
 #include "pike/support/JsonCodec.hpp"
@@ -1034,7 +1035,7 @@ bool CatalogEngine::ApplyRefreshResponse(
     slot.error_message = std::move(msg);
     return false;
   };
-  if (!resp) return fail(resp.error().message);
+  if (!resp) return fail("Gateway discovery " + resp.error().message);
   slot.http_status = resp->http_status;
   if (resp->http_status == 304) {
     auto it = remote_by_provider_.find(prov_name);
@@ -1053,8 +1054,10 @@ bool CatalogEngine::ApplyRefreshResponse(
     return true;
   }
   if (resp->http_status < 200 || resp->http_status >= 300) {
-    return fail("remote /models returned HTTP " +
-                std::to_string(resp->http_status));
+    return fail(proto_detail::GatewayHttpError(
+                    "discovery", resp->http_status, resp->body,
+                    proto_detail::ParseRetryAfterMs(resp->headers))
+                    .message);
   }
   if (resp->truncated) {
     return fail("remote /models response exceeded maximum buffer size");
@@ -1066,7 +1069,7 @@ bool CatalogEngine::ApplyRefreshResponse(
   auto parsed = catalog_detail::ParseRemoteCatalogPayload(
       prov_name, *route.protocol, resp->body);
   if (!parsed) {
-    return fail("remote /models response is not a valid model list JSON");
+    return fail("Gateway discovery returned an invalid /models response");
   }
   ProviderRemoteState next{
       .endpoint_url = endpoint_url,

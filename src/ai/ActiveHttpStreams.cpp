@@ -1,6 +1,6 @@
 #include "ActiveHttpStreams.hpp"
 
-#include "pike/support/Json.hpp"
+#include "GatewayErrors.hpp"
 #include "pike/support/SseParser.hpp"
 
 #include <cstdint>
@@ -14,14 +14,8 @@
 
 namespace pike::ai::proto_detail {
 
-std::uint64_t ParseRetryAfterMs(
-    std::span<const pike::HttpHeader> headers) noexcept;
-pike::Error ClassifyProviderError(long http_status, std::string_view body,
-                                  std::uint64_t retry_after_ms,
-                                  std::string_view provider_name);
-
 struct ActiveHttpStreams::Ctx {
-  std::string provider_name{}, error_body{};
+  std::string error_body{};
   pike::HttpClient* http{nullptr};
   pike::OpId op{0};
   long http_status{0};
@@ -75,8 +69,8 @@ void ActiveHttpStreams::CompleteTransfer(
       failure = res.error;
     }
   } else if (ctx->http_status >= 400) {
-    failure = ClassifyProviderError(ctx->http_status, ctx->error_body,
-                                    ctx->retry_after_ms, ctx->provider_name);
+    failure = GatewayHttpError("inference", ctx->http_status, ctx->error_body,
+                               ctx->retry_after_ms);
   } else {
     // parser->Complete() may still deliver a trailing event through on_event,
     // so keep ctx->on_complete and callbacks alive until after it runs.
@@ -91,9 +85,15 @@ void ActiveHttpStreams::CompleteTransfer(
     if (ctx->decode_error) failure = std::move(*ctx->decode_error);
   }
 
-  if (failure.has_value() && ctx->retry_after_ms > 0 &&
-      failure->retry_after_ms == 0) {
-    failure->retry_after_ms = ctx->retry_after_ms;
+  if (failure && ctx->http_status < 400) {
+    if (ctx->http_status >= 100) {
+      failure->message += " (HTTP " + std::to_string(ctx->http_status) + ")";
+    }
+    if (ctx->retry_after_ms > 0 && failure->retry_after_ms == 0) {
+      failure->retry_after_ms = ctx->retry_after_ms;
+      failure->message +=
+          " retry after " + std::to_string(ctx->retry_after_ms) + " ms";
+    }
   }
 
   auto cb = std::move(ctx->on_complete);
@@ -110,14 +110,12 @@ void ActiveHttpStreams::CompleteTransfer(
 }
 
 pike::Result<pike::OpId> ActiveHttpStreams::StartSseStream(
-    pike::HttpRequest request, std::string provider_name,
-    FeedEventFn feed_sse_event, FinalizeFn on_eof,
+    pike::HttpRequest request, FeedEventFn feed_sse_event, FinalizeFn on_eof,
     detail::StreamCompletionCallback on_complete,
     std::size_t max_sse_buffer_bytes,
     detail::StreamLiveness::Config liveness_cfg,
     detail::TerminalSignal& terminal_signal) {
   auto ctx = std::make_shared<Ctx>();
-  ctx->provider_name = std::move(provider_name);
   ctx->http = &http_;
   ctx->feed_event = std::move(feed_sse_event);
   ctx->finalize = std::move(on_eof);

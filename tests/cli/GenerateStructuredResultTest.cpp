@@ -527,6 +527,101 @@ void CheckRejectedStructured(LoopProtocol p, const CliCall& call) {
 
 }  // namespace
 
+TEST_CASE("Generate reports Gateway failures without echoed request data") {
+  pike::test::TempDir cwd;
+  for (const auto protocol : kProtocols) {
+    CAPTURE(ProtocolLabel(protocol));
+    LoopbackGatewayFixture gateway{protocol, cwd.Path()};
+    constexpr std::string_view echo =
+        "DIAGNOSTIC-FIXTURE test-gateway-key PROMPT-FIXTURE";
+    const std::string json =
+        R"({"error":{"code":"unknown-FIXTURE","message":")" +
+        std::string{echo} + "\"}}";
+    const auto check = [&](HttpResponseScript reply, std::string_view code,
+                           std::string_view fact) {
+      const auto call = gateway.RunJson(
+          BuildRequest("PROMPT-FIXTURE", std::nullopt), std::move(reply));
+      CheckRejectedStructured(protocol, call);
+      CHECK(call.last_body.contains("PROMPT-FIXTURE"));
+      const auto error = pike::test::JsonPath(
+          pike::test::ParseJson(call.proc.stdout_text), "error");
+      CHECK(error.GetString("code") == code);
+      CHECK(error.GetString("message").value_or("").contains(fact));
+      if (code == "auth_error") {
+        CHECK(error.GetInt64("http_status") == 401);
+        CHECK_FALSE(call.proc.stdout_text.contains("retry after"));
+      }
+      if (code == "rate_limited") CHECK(error.GetInt64("http_status") == 429);
+      for (const auto marker : {"DIAGNOSTIC-FIXTURE", "test-gateway-key",
+                                "PROMPT-FIXTURE", "unknown-FIXTURE"}) {
+        CHECK_FALSE(call.proc.stdout_text.contains(marker));
+        CHECK_FALSE(call.proc.stderr_text.contains(marker));
+      }
+    };
+    check({.status = 400, .chunks = {json}}, "invalid_argument", "HTTP 400");
+    check({.status = 400, .chunks = {std::string{echo}}}, "invalid_argument",
+          "HTTP 400");
+    check({.status = 413, .chunks = {json}}, "context_length_exceeded",
+          "HTTP 413");
+    check({.status = 413, .chunks = {std::string{echo}}},
+          "context_length_exceeded", "HTTP 413");
+    check(SseScript({"data: {\"type\":\"error\"," + json.substr(1) + "\n\n"}),
+          protocol == LoopProtocol::kChatCompletions ? "upstream_bad_request"
+                                                     : "upstream_server_error",
+          "Gateway stream");
+    if (protocol == LoopProtocol::kResponses) {
+      check(SseScript({"data: {\"type\":\"response.failed\",\"response\":" +
+                       json + "}\n\n"}),
+            "upstream_server_error", "Gateway stream");
+    }
+    check(
+        {.status = 429,
+         .headers = {{"Retry-After", "1.25"}},
+         .chunks =
+             {R"({"error":{"code":"rate_limit_exceeded","message":"DIAGNOSTIC-FIXTURE"}})"}},
+        "rate_limited", "rate_limit_exceeded) retry after 1250 ms");
+    check(
+        {.status = 401,
+         .headers = {{"Retry-After", "1e100"}},
+         .chunks =
+             {R"({"error":{"type":"invalid_api_key","message":"test-gateway-key"}})"}},
+        "auth_error", "invalid_api_key");
+    check(
+        SseScript(
+            {protocol == LoopProtocol::kChatCompletions
+                 ? R"(data: {"choices":[{"finish_reason":"DIAGNOSTIC-FIXTURE"}]})"
+                   "\n\n"
+                 : R"(data: {"type":"response.completed","response":{"status":"DIAGNOSTIC-FIXTURE"}})"
+                   "\n\n"}),
+        "protocol_error",
+        protocol == LoopProtocol::kChatCompletions ? "finish_reason"
+                                                   : "unexpected status");
+  }
+}
+
+TEST_CASE("Discovery reports Gateway status without the error body") {
+  pike::test::TempDir cwd;
+  for (const auto protocol : kProtocols) {
+    CAPTURE(ProtocolLabel(protocol));
+    LoopbackGatewayFixture gateway{protocol, cwd.Path()};
+    const auto call = gateway.RunArgs(
+        {"--list-models", "--refresh"}, "",
+        {.status = 429,
+         .headers = {{"Retry-After-Ms", "750"}},
+         .chunks = {
+             R"({"error":{"code":"rate_limit_exceeded","message":"test-gateway-key"}})"}});
+    CHECK(call.requests == 1U);
+    CHECK(call.posts == 0U);
+    CHECK(call.proc.exit_code == 0);
+    CHECK(call.proc.stdout_text.contains("gen-1"));
+    CHECK_FALSE(call.proc.stdout_text.contains("test-gateway-key"));
+    CHECK_FALSE(call.proc.stderr_text.contains("test-gateway-key"));
+    CHECK(call.proc.stderr_text.contains("Gateway discovery HTTP 429"));
+    CHECK(call.proc.stderr_text.contains("rate_limit_exceeded"));
+    CHECK(call.proc.stderr_text.contains("retry after 750 ms"));
+  }
+}
+
 TEST_CASE(
     "Generate structured result accepts one complete JSON value of any JSON "
     "type") {

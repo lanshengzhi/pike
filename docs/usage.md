@@ -80,6 +80,10 @@ Plain `generate` uses `--prompt`, space-joined positional text or, if neither is
 
 The standalone command contacts the configured provider directly. Applications using a Resident Daemon can send [`daemon_generate_text`](host-protocol.md#generate-text) over its control socket. Both use the same [Generate request fields](../include/pike/cli/GenerateCommand.hpp).
 
+### Gateway errors
+
+For Model Discovery, Generate, Agent and summaries, Pike reports the failed step and error category. It includes the HTTP status, a recognized Gateway code and a validated retry delay when available. For example, a rate limit can appear as `Gateway inference HTTP 429 RateLimited (rate_limit_exceeded) retry after 750 ms`. The CLI, TUI and Host use the same facts. Pike omits Gateway error bodies and free-form messages, including echoed prompts and credentials.
+
 ## Select a model and manage Pike
 
 Use `pike --list-models --offline` to inspect the local Model Catalog. Combine the provider and full model ID as `pike --model 'provider/model-id'`. The agent also accepts model patterns, `--provider NAME` with `--model`, and a thinking suffix such as `:high`. An explicit `--thinking low` overrides that suffix. Use `--models 'provider/a,provider/b'` to limit cycling, or `/model` and `/thinking` in the UI.

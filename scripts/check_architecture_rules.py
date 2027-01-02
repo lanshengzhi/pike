@@ -58,7 +58,7 @@ VERSION_SSOT_HEADER = 'include/pike/support/Version.hpp'
 MAX_FILE_LINES = 2000
 FILE_LINE_BUDGETS = {
     'src/ai/ModelRuntime.cpp': 2900,
-    'src/ai/ProtocolAdapters.cpp': 3900,
+    'src/ai/ProtocolAdapters.cpp': 3800,
     'src/cli/DaemonCommand.cpp': 4200,
     'src/cli/HostProtocol.cpp': 3800,
     'src/session/ContextPipeline.cpp': 3000,

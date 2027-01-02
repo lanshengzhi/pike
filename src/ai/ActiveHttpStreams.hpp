@@ -34,8 +34,7 @@ class ActiveHttpStreams {
   using FinalizeFn = std::move_only_function<pike::Status()>;
 
   [[nodiscard]] pike::Result<pike::OpId> StartSseStream(
-      pike::HttpRequest request, std::string provider_name,
-      FeedEventFn feed_sse_event, FinalizeFn on_eof,
+      pike::HttpRequest request, FeedEventFn feed_sse_event, FinalizeFn on_eof,
       detail::StreamCompletionCallback on_complete,
       std::size_t max_sse_buffer_bytes,
       detail::StreamLiveness::Config liveness_cfg,
