@@ -1,0 +1,865 @@
+#include "LoopbackHttpServer.hpp"
+#include "TestDsl.hpp"
+#include "TestLauncher.hpp"
+#include "TestUtils.hpp"
+#include "pike/cli/HostProtocol.hpp"
+#include "pike/support/EventLoop.hpp"
+#include "pike/support/Json.hpp"
+#include "pike/support/ProcDriver.hpp"
+
+#include <sys/syscall.h>
+#include <unistd.h>
+
+#include <chrono>
+#include <cstdint>
+#include <filesystem>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <utility>
+#include <vector>
+
+namespace workspace_write_cancellation_test {
+
+using namespace std::chrono_literals;
+using pike::EventLoop;
+using pike::ProcDriver;
+using pike::json::Value;
+using pike::test::IsolatedSafetyEnv;
+using pike::test::PikeBin;
+using pike::test::ReadFileOrEmpty;
+using pike::test::TestLauncherBin;
+using pike::test::TryWriteFile;
+using pike::testing::LoopbackHttpServer;
+namespace testing = pike::testing;
+
+constexpr std::string_view kBeforeContent = "before-body\n";
+constexpr std::string_view kAfterContent = "after-body!\n";
+constexpr std::string_view kCallId = "c_mut";
+
+#if defined(__linux__) && defined(__NR_fsync) && \
+    (defined(__x86_64__) || defined(__aarch64__))
+constexpr bool kDenyFsyncSupported = true;
+#else
+constexpr bool kDenyFsyncSupported = false;
+#endif
+
+struct MutationVariant {
+  std::string tool{};
+  std::string args_json{};
+};
+
+MutationVariant WriteVariant() {
+  pike::json::Writer w;
+  w.BeginObject();
+  w.Field("path", "target.txt");
+  w.Field("content", std::string{kAfterContent});
+  w.EndObject();
+  return {.tool = "write", .args_json = w.Finish()};
+}
+
+MutationVariant EditVariant() {
+  pike::json::Writer w;
+  w.BeginObject();
+  w.Field("path", "target.txt");
+  w.Field("old_text", "before-body");
+  w.Field("new_text", "after-body!");
+  w.EndObject();
+  return {.tool = "edit", .args_json = w.Finish()};
+}
+
+struct HostChild {
+  std::string stdout_text{};
+  std::string stderr_text{};
+  std::optional<pike::ProcDriver::Outcome> outcome{};
+  pike::OpId op{0};
+};
+
+std::vector<Value> ParseFrames(std::string_view text) {
+  std::vector<Value> out;
+  std::size_t pos = 0U;
+  while (pos < text.size()) {
+    const std::size_t nl = text.find('\n', pos);
+    if (nl == std::string_view::npos) break;
+    const std::string_view line = text.substr(pos, nl - pos);
+    pos = nl + 1U;
+    if (line.empty()) continue;
+    if (auto parsed = pike::json::Parse(line); parsed.has_value()) {
+      out.push_back(std::move(*parsed));
+    }
+  }
+  return out;
+}
+
+std::optional<Value> FindResponse(std::string_view text, std::string_view id) {
+  for (const auto& frame : ParseFrames(text)) {
+    if (frame.GetString("type") ==
+            std::optional<std::string_view>{"response"} &&
+        frame.GetString("id") == std::optional<std::string_view>{id}) {
+      return frame;
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<Value> FindPatch(std::string_view text, std::string_view kind) {
+  for (const auto& frame : ParseFrames(text)) {
+    if (frame.GetString("type") != std::optional<std::string_view>{"event"} ||
+        frame.GetString("event") != std::optional<std::string_view>{"patch"}) {
+      continue;
+    }
+    const auto* patch = frame.Find("patch");
+    if (patch != nullptr &&
+        patch->GetString("kind") == std::optional<std::string_view>{kind}) {
+      return *patch;
+    }
+  }
+  return std::nullopt;
+}
+
+std::vector<Value> FindToolCompleted(std::string_view text,
+                                     std::string_view call_id) {
+  std::vector<Value> out;
+  for (const auto& frame : ParseFrames(text)) {
+    if (frame.GetString("type") != std::optional<std::string_view>{"event"} ||
+        frame.GetString("event") != std::optional<std::string_view>{"patch"}) {
+      continue;
+    }
+    const auto* patch = frame.Find("patch");
+    if (patch == nullptr ||
+        patch->GetString("kind") !=
+            std::optional<std::string_view>{"tool_completed"}) {
+      continue;
+    }
+    const auto* record = patch->Find("record");
+    if (record != nullptr && record->GetString("tool_call_id") ==
+                                 std::optional<std::string_view>{call_id}) {
+      out.push_back(*record);
+    }
+  }
+  return out;
+}
+
+std::optional<std::string> FindSessionLocator(std::string_view text) {
+  for (const auto& frame : ParseFrames(text)) {
+    if (frame.GetString("type") != std::optional<std::string_view>{"event"} ||
+        frame.GetString("event") !=
+            std::optional<std::string_view>{"snapshot"}) {
+      continue;
+    }
+    const auto* snap = frame.Find("snapshot");
+    if (snap != nullptr) {
+      if (auto loc = snap->GetString("session_locator")) {
+        return std::string{*loc};
+      }
+    }
+  }
+  return std::nullopt;
+}
+
+bool FileExists(const std::string& path) {
+  return ::access(path.c_str(), F_OK) == 0;
+}
+
+bool WorkspaceHasTempResidue(const std::string& ws) {
+  std::error_code ec;
+  for (const auto& entry : std::filesystem::directory_iterator(ws, ec)) {
+    if (entry.path().filename().string().starts_with(".pike-tmp-")) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool WriteStdinLine(ProcDriver& procs, pike::OpId op, std::string_view line) {
+  std::string data{line};
+  data.push_back('\n');
+  const auto written = procs.WriteStdin(op, data);
+  return written.has_value() && *written == data.size();
+}
+
+struct LoopbackModel {
+  std::vector<std::string> post_bodies{};
+  std::size_t post_count{0U};
+  std::string first_tool_name{};
+  std::string first_tool_args{};
+  bool hang_after_first{false};
+
+  testing::HttpResponseScript Handle(std::string_view req) {
+    if (req.starts_with("GET ")) {
+      return pike::test::sse::JsonResponse(R"({"data":[]})");
+    }
+    if (const std::size_t sep = req.find("\r\n\r\n");
+        sep != std::string_view::npos) {
+      post_bodies.emplace_back(req.substr(sep + 4U));
+    }
+    const std::size_t idx = post_count++;
+    if (idx == 0U) {
+      return pike::test::sse::SseResponse(
+          {pike::test::sse::ToolCallTurn({{.id = std::string{kCallId},
+                                           .name = first_tool_name,
+                                           .arguments = first_tool_args}})});
+    }
+    if (hang_after_first) {
+      testing::HttpResponseScript hang{};
+      hang.hang = true;
+      hang.stream_tag = "after-first-" + std::to_string(idx);
+      return hang;
+    }
+    return pike::test::sse::SseResponse(
+        {pike::test::sse::ChatTurn("model saw tool result")});
+  }
+
+  std::optional<Value> FindToolMessage(std::string_view call_id) const {
+    for (auto it = post_bodies.rbegin(); it != post_bodies.rend(); ++it) {
+      auto parsed = pike::json::Parse(*it);
+      if (!parsed.has_value()) continue;
+      const auto* msgs = parsed->Find("messages");
+      if (msgs == nullptr || msgs->AsArray() == nullptr) continue;
+      for (const auto& m : *msgs->AsArray()) {
+        if (m.GetString("role") == std::optional<std::string_view>{"tool"} &&
+            m.GetString("tool_call_id") ==
+                std::optional<std::string_view>{call_id}) {
+          return m;
+        }
+      }
+    }
+    return std::nullopt;
+  }
+};
+
+void WriteProviderConfig(const IsolatedSafetyEnv& env, std::string_view url) {
+  pike::json::Writer w;
+  w.BeginObject();
+  w.Field("default_model", "oai/test-m");
+  w.Key("providers");
+  w.BeginObject();
+  w.Key("oai");
+  w.BeginObject();
+  w.Field("protocol", "openai_chat_completions");
+  w.Field("base_url", std::string{url});
+  w.Key("models");
+  w.BeginArray();
+  w.BeginObject();
+  w.Field("id", "test-m");
+  w.Field("context_window", std::int64_t{10000000});
+  w.EndObject();
+  w.EndArray();
+  w.EndObject();
+  w.EndObject();
+  w.EndObject();
+  pike::test::WriteFileWithParents(env.config + "/config.json", w.Finish());
+}
+
+void StartHostChild(ProcDriver& procs, const IsolatedSafetyEnv& env,
+                    HostChild& child,
+                    const std::vector<std::string>& launcher_args,
+                    const std::string& session_dir) {
+  auto cfg = env.SpawnConfig();
+  cfg.deadline = EventLoop::Now() + 30s;
+  cfg.env_unset.insert(cfg.env_unset.end(),
+                       {"PIKE_OFFLINE", "PIKE_MOCK_SSE_DIR",
+                        "PIKE_MOCK_CAPTURE_DIR", "PIKE_MOCK_MODELS"});
+
+  std::vector<std::string> argv;
+  if (!launcher_args.empty()) {
+    argv.push_back(TestLauncherBin());
+    argv.insert(argv.end(), launcher_args.begin(), launcher_args.end());
+    argv.push_back("--");
+  }
+  argv.insert(argv.end(), {PikeBin(), "--mode", "host", "--session-dir",
+                           session_dir, "--no-mcp", "--no-hooks", "--provider",
+                           "oai", "--model", "oai/test-m"});
+
+  auto spawned = procs.Spawn(
+      std::move(argv), std::move(cfg),
+      [&](pike::ProcDriver::Stream stream, std::string_view chunk) {
+        if (stream == pike::ProcDriver::Stream::kStdout) {
+          child.stdout_text.append(chunk);
+        } else {
+          child.stderr_text.append(chunk);
+        }
+      },
+      [&](pike::OpId, const pike::ProcDriver::Outcome& result) {
+        child.outcome = result;
+      });
+  REQUIRE(spawned.has_value());
+  child.op = *spawned;
+}
+
+void PumpBriefly(pike::EventLoop& loop, std::chrono::milliseconds ms) {
+  bool done = false;
+  (void)loop.ScheduleTimerAfter(ms, [&] { done = true; });
+  REQUIRE(pike::test::PumpUntil(loop, [&] { return done; }, ms + 5s));
+}
+
+void OpenInitializedSession(pike::EventLoop& loop, ProcDriver& procs,
+                            HostChild& child) {
+  CAPTURE(child.stderr_text);
+  REQUIRE(WriteStdinLine(
+      procs, child.op,
+      R"({"type":"request","id":"init","command":"initialize","params":{"protocol_version":)" +
+          std::to_string(pike::cli::kHostProtocolVersion) +
+          R"(,"history_projection":"full"}})"));
+  REQUIRE(pike::test::PumpUntil(
+      loop,
+      [&] {
+        return (FindResponse(child.stdout_text, "init").has_value() &&
+                FindSessionLocator(child.stdout_text).has_value()) ||
+               child.outcome.has_value();
+      },
+      10s));
+  const auto init = FindResponse(child.stdout_text, "init");
+  REQUIRE(init.has_value());
+  CHECK(init->GetBool("success") == std::optional<bool>{true});
+
+  REQUIRE(WriteStdinLine(
+      procs, child.op,
+      R"({"type":"request","id":"pol","command":"set_execution_policy","params":{"policy":{"preset":"full_access"}}})"));
+  REQUIRE(pike::test::PumpUntil(
+      loop,
+      [&] {
+        return FindResponse(child.stdout_text, "pol").has_value() ||
+               child.outcome.has_value();
+      },
+      10s));
+  const auto pol = FindResponse(child.stdout_text, "pol");
+  REQUIRE(pol.has_value());
+  REQUIRE(pol->GetBool("success") == std::optional<bool>{true});
+}
+
+void SubmitPromptOk(pike::EventLoop& loop, ProcDriver& procs, HostChild& child,
+                    std::string_view id, std::string_view prompt) {
+  CAPTURE(child.stderr_text);
+  pike::json::Writer w;
+  w.BeginObject();
+  w.Field("type", "request");
+  w.Field("id", std::string{id});
+  w.Field("command", "submit_prompt");
+  w.BeginObject("params");
+  w.Field("prompt", std::string{prompt});
+  w.EndObject();
+  w.EndObject();
+  REQUIRE(WriteStdinLine(procs, child.op, w.Finish()));
+  REQUIRE(pike::test::PumpUntil(
+      loop,
+      [&] {
+        return FindResponse(child.stdout_text, id).has_value() ||
+               child.outcome.has_value();
+      },
+      10s));
+  const auto resp = FindResponse(child.stdout_text, id);
+  REQUIRE(resp.has_value());
+  REQUIRE(resp->GetBool("success") == std::optional<bool>{true});
+}
+
+void InterruptRun(pike::EventLoop& loop, ProcDriver& procs, HostChild& child,
+                  std::string_view id = "int1") {
+  CAPTURE(child.stderr_text);
+  pike::json::Writer w;
+  w.BeginObject();
+  w.Field("type", "request");
+  w.Field("id", std::string{id});
+  w.Field("command", "interrupt_run");
+  w.BeginObject("params");
+  w.EndObject();
+  w.EndObject();
+  REQUIRE(WriteStdinLine(procs, child.op, w.Finish()));
+  REQUIRE(pike::test::PumpUntil(
+      loop,
+      [&] {
+        return FindResponse(child.stdout_text, id).has_value() ||
+               child.outcome.has_value();
+      },
+      10s));
+  const auto resp = FindResponse(child.stdout_text, id);
+  REQUIRE(resp.has_value());
+  REQUIRE(resp->GetBool("success") == std::optional<bool>{true});
+}
+
+std::optional<Value> FetchSnapshot(pike::EventLoop& loop, ProcDriver& procs,
+                                   HostChild& child, std::string_view req_id) {
+  pike::json::Writer w;
+  w.BeginObject();
+  w.Field("type", "request");
+  w.Field("id", std::string{req_id});
+  w.Field("command", "get_snapshot");
+  w.BeginObject("params");
+  w.Field("history_projection", "full");
+  w.Field("ensure_full_history", true);
+  w.EndObject();
+  w.EndObject();
+  REQUIRE(WriteStdinLine(procs, child.op, w.Finish()));
+  REQUIRE(pike::test::PumpUntil(
+      loop,
+      [&] {
+        return FindResponse(child.stdout_text, req_id).has_value() ||
+               child.outcome.has_value();
+      },
+      10s));
+  return FindResponse(child.stdout_text, req_id);
+}
+
+std::vector<Value> SnapshotToolResults(const Value& response,
+                                       std::string_view call_id) {
+  std::vector<Value> out;
+  const auto* data = response.Find("data");
+  const Value* snap = data != nullptr ? data->Find("snapshot") : nullptr;
+  const auto* records = snap != nullptr ? snap->Find("records") : nullptr;
+  if (records == nullptr || records->AsArray() == nullptr) return out;
+  for (const auto& rec : *records->AsArray()) {
+    if (rec.GetString("type") ==
+            std::optional<std::string_view>{"tool_result"} &&
+        rec.GetString("tool_call_id") ==
+            std::optional<std::string_view>{call_id}) {
+      out.push_back(rec);
+    }
+  }
+  return out;
+}
+
+void CloseChildCleanly(pike::EventLoop& loop, ProcDriver& procs,
+                       HostChild& child) {
+  if (child.op != 0U && !child.outcome.has_value()) {
+    (void)procs.CloseStdin(child.op);
+    (void)pike::test::PumpUntil(
+        loop, [&] { return child.outcome.has_value(); }, 5s);
+  }
+}
+
+void CheckSingleToolResult(const std::vector<Value>& completed,
+                           const std::vector<Value>& persisted, bool success,
+                           std::string_view effect) {
+  REQUIRE(completed.size() == 1U);
+  CHECK(completed[0].GetBool("success").value_or(!success) == success);
+  const std::string got_effect{completed[0].GetString("effect").value_or("")};
+  CAPTURE(got_effect);
+  CHECK(got_effect == effect);
+  REQUIRE(persisted.size() == 1U);
+  CHECK(persisted[0].GetBool("success").value_or(!success) == success);
+  const std::string persisted_effect{
+      persisted[0].GetString("effect").value_or("")};
+  CAPTURE(persisted_effect);
+  CHECK(persisted_effect == effect);
+}
+
+// Real OpenAI HTTP requests carry uncertainty in the tool message content
+// (typed `effect` is pinned on Host Protocol records above and in reopen
+// checks).
+void CheckNextModelToolMessage(const LoopbackModel& model, bool success,
+                               std::string_view effect, bool expect_unknown) {
+  (void)effect;
+  const auto msg = model.FindToolMessage(kCallId);
+  CAPTURE(model.post_bodies.size());
+  REQUIRE(msg.has_value());
+  const std::string content{msg->GetString("content").value_or("")};
+  CAPTURE(content);
+  CHECK(content.contains("may have taken effect") == expect_unknown);
+  if (success) {
+    CHECK_FALSE(content.starts_with("Error["));
+  }
+}
+
+void WaitForToolReportAndRunFinished(pike::EventLoop& loop, HostChild& child) {
+  CAPTURE(child.stderr_text);
+  REQUIRE(pike::test::PumpUntil(
+      loop,
+      [&] {
+        return (!FindToolCompleted(child.stdout_text, kCallId).empty() &&
+                FindPatch(child.stdout_text, "run_finished").has_value()) ||
+               child.outcome.has_value();
+      },
+      10s));
+}
+
+void VerifyNextModelCarriesToolResult(pike::EventLoop& loop, ProcDriver& procs,
+                                      HostChild& child, LoopbackModel& model,
+                                      bool success, std::string_view effect,
+                                      bool expect_unknown) {
+  SubmitPromptOk(loop, procs, child, "p2", "inspect current file bytes");
+  CHECK(pike::test::PumpUntil(
+      loop,
+      [&] {
+        return model.FindToolMessage(kCallId).has_value() ||
+               child.outcome.has_value();
+      },
+      10s));
+  CheckNextModelToolMessage(model, success, effect, expect_unknown);
+}
+
+void RunBeforeReplacementCase(const MutationVariant& variant) {
+  CAPTURE(variant.tool);
+  IsolatedSafetyEnv env;
+  const std::string target = env.ws + "/target.txt";
+  REQUIRE(TryWriteFile(target, kBeforeContent));
+  const std::string sync_dir = env.root.Path() + "/sync-before";
+  REQUIRE(std::filesystem::create_directories(sync_dir));
+  const std::string marker = sync_dir + "/marker";
+  const std::string arrived = sync_dir + "/arrived";
+  const std::string release = sync_dir + "/release";
+
+  EventLoop loop;
+  LoopbackModel model;
+  model.first_tool_name = variant.tool;
+  model.first_tool_args = variant.args_json;
+  model.hang_after_first = true;
+  LoopbackHttpServer srv{
+      loop, [&](std::string_view req) { return model.Handle(req); }};
+  REQUIRE(srv.ok());
+  WriteProviderConfig(env, srv.BaseUrl());
+
+  ProcDriver procs{loop};
+  HostChild child{};
+  StartHostChild(procs, env, child,
+                 {"--pause-fchmod-after-file=" + marker, "--pause-ordinal=1",
+                  "--arrived-file=" + arrived, "--release-file=" + release},
+                 env.state + "/sessions");
+  OpenInitializedSession(loop, procs, child);
+  REQUIRE(TryWriteFile(marker, "go\n"));
+  SubmitPromptOk(loop, procs, child, "p1", "mutate target file");
+
+  CAPTURE(child.stderr_text);
+  REQUIRE(pike::test::PumpUntil(
+      loop, [&] { return FileExists(arrived) || child.outcome.has_value(); },
+      10s));
+  REQUIRE(FileExists(arrived));
+  REQUIRE(ReadFileOrEmpty(target) == kBeforeContent);
+
+  InterruptRun(loop, procs, child);
+  // Filesystem responds promptly once allowed: replacement must be skipped.
+  REQUIRE(TryWriteFile(release, "go\n"));
+  WaitForToolReportAndRunFinished(loop, child);
+  PumpBriefly(loop, 200ms);
+
+  const auto completed = FindToolCompleted(child.stdout_text, kCallId);
+  const auto snap = FetchSnapshot(loop, procs, child, "snap1");
+  REQUIRE(snap.has_value());
+  CheckSingleToolResult(completed, SnapshotToolResults(*snap, kCallId),
+                        /*success=*/false, "definitely_no_effect");
+  CHECK(std::string{completed[0].GetString("error_code").value_or("")} ==
+        std::string{"Cancelled"});
+  CHECK(ReadFileOrEmpty(target) == kBeforeContent);
+  CHECK_FALSE(WorkspaceHasTempResidue(env.ws));
+  const auto finished = FindPatch(child.stdout_text, "run_finished");
+  REQUIRE(finished.has_value());
+  CHECK(finished->GetString("outcome") ==
+        std::optional<std::string_view>{"aborted"});
+
+  VerifyNextModelCarriesToolResult(loop, procs, child, model, /*success=*/false,
+                                   "definitely_no_effect",
+                                   /*expect_unknown=*/false);
+  CloseChildCleanly(loop, procs, child);
+}
+
+void RunAtReplacementCase(const MutationVariant& variant) {
+  CAPTURE(variant.tool);
+  IsolatedSafetyEnv env;
+  const std::string target = env.ws + "/target.txt";
+  REQUIRE(TryWriteFile(target, kBeforeContent));
+  const std::string sync_dir = env.root.Path() + "/sync-at-rename";
+  REQUIRE(std::filesystem::create_directories(sync_dir));
+  const std::string marker = sync_dir + "/marker";
+  const std::string arrived = sync_dir + "/arrived";
+  const std::string release = sync_dir + "/release";
+
+  EventLoop loop;
+  LoopbackModel model;
+  model.first_tool_name = variant.tool;
+  model.first_tool_args = variant.args_json;
+  model.hang_after_first = true;
+  LoopbackHttpServer srv{
+      loop, [&](std::string_view req) { return model.Handle(req); }};
+  REQUIRE(srv.ok());
+  WriteProviderConfig(env, srv.BaseUrl());
+
+  ProcDriver procs{loop};
+  HostChild child{};
+  StartHostChild(procs, env, child,
+                 {"--pause-rename-after-file=" + marker, "--pause-ordinal=1",
+                  "--arrived-file=" + arrived, "--release-file=" + release},
+                 env.state + "/sessions");
+  OpenInitializedSession(loop, procs, child);
+  REQUIRE(TryWriteFile(marker, "go\n"));
+  SubmitPromptOk(loop, procs, child, "p1", "mutate target file");
+
+  CAPTURE(child.stderr_text);
+  REQUIRE(pike::test::PumpUntil(
+      loop, [&] { return FileExists(arrived) || child.outcome.has_value(); },
+      10s));
+  REQUIRE(FileExists(arrived));
+  REQUIRE(ReadFileOrEmpty(target) == kBeforeContent);
+
+  InterruptRun(loop, procs, child);
+  // Replacement is paused in the test supervisor, but in flight: cancelling
+  // must not report a definite outcome ahead of what rename will do.
+  PumpBriefly(loop, 150ms);
+  CHECK(FindToolCompleted(child.stdout_text, kCallId).empty());
+  CHECK_FALSE(FindPatch(child.stdout_text, "run_finished").has_value());
+
+  // Let the paused replacement complete within the bounded settle window.
+  REQUIRE(TryWriteFile(release, "go\n"));
+  WaitForToolReportAndRunFinished(loop, child);
+
+  const auto completed = FindToolCompleted(child.stdout_text, kCallId);
+  const auto snap = FetchSnapshot(loop, procs, child, "snap1");
+  REQUIRE(snap.has_value());
+  CheckSingleToolResult(completed, SnapshotToolResults(*snap, kCallId),
+                        /*success=*/true, "took_effect");
+  CHECK(ReadFileOrEmpty(target) == kAfterContent);
+  CHECK_FALSE(WorkspaceHasTempResidue(env.ws));
+  const auto finished = FindPatch(child.stdout_text, "run_finished");
+  REQUIRE(finished.has_value());
+  CHECK(finished->GetString("outcome") ==
+        std::optional<std::string_view>{"aborted"});
+
+  VerifyNextModelCarriesToolResult(loop, procs, child, model, /*success=*/true,
+                                   "took_effect", /*expect_unknown=*/false);
+  CloseChildCleanly(loop, procs, child);
+}
+
+void RunAfterPublicationCase(const MutationVariant& variant) {
+  CAPTURE(variant.tool);
+  IsolatedSafetyEnv env;
+  const std::string target = env.ws + "/target.txt";
+  REQUIRE(TryWriteFile(target, kBeforeContent));
+
+  EventLoop loop;
+  LoopbackModel model;
+  model.first_tool_name = variant.tool;
+  model.first_tool_args = variant.args_json;
+  model.hang_after_first = true;
+  LoopbackHttpServer srv{
+      loop, [&](std::string_view req) { return model.Handle(req); }};
+  REQUIRE(srv.ok());
+  WriteProviderConfig(env, srv.BaseUrl());
+
+  ProcDriver procs{loop};
+  HostChild child{};
+  StartHostChild(procs, env, child, {}, env.state + "/sessions");
+  OpenInitializedSession(loop, procs, child);
+  SubmitPromptOk(loop, procs, child, "p1", "mutate target file");
+
+  CAPTURE(child.stderr_text);
+  REQUIRE(pike::test::PumpUntil(
+      loop,
+      [&] {
+        return !FindToolCompleted(child.stdout_text, kCallId).empty() ||
+               child.outcome.has_value();
+      },
+      10s));
+  REQUIRE(ReadFileOrEmpty(target) == kAfterContent);
+  // Ensure run 1's next Inference Request (carrying the tool result) has
+  // actually left Pike and is held open by the loopback server.
+  REQUIRE(pike::test::PumpUntil(
+      loop,
+      [&] {
+        return model.post_bodies.size() >= 2U || child.outcome.has_value();
+      },
+      10s));
+
+  InterruptRun(loop, procs, child);
+  REQUIRE(pike::test::PumpUntil(
+      loop,
+      [&] {
+        return FindPatch(child.stdout_text, "run_finished").has_value() ||
+               child.outcome.has_value();
+      },
+      10s));
+
+  const auto completed = FindToolCompleted(child.stdout_text, kCallId);
+  const auto snap = FetchSnapshot(loop, procs, child, "snap1");
+  REQUIRE(snap.has_value());
+  CheckSingleToolResult(completed, SnapshotToolResults(*snap, kCallId),
+                        /*success=*/true, "took_effect");
+  CHECK(ReadFileOrEmpty(target) == kAfterContent);
+  const auto finished = FindPatch(child.stdout_text, "run_finished");
+  REQUIRE(finished.has_value());
+  CHECK(finished->GetString("outcome") ==
+        std::optional<std::string_view>{"aborted"});
+
+  // Run 1 already started its next Inference Request (held open by the
+  // loopback server) with the published write in its history.
+  CheckNextModelToolMessage(model, /*success=*/true, "took_effect",
+                            /*expect_unknown=*/false);
+  CloseChildCleanly(loop, procs, child);
+}
+
+void RunStuckAtReplacementCase(const MutationVariant& variant) {
+  CAPTURE(variant.tool);
+  IsolatedSafetyEnv env;
+  const std::string target = env.ws + "/target.txt";
+  REQUIRE(TryWriteFile(target, kBeforeContent));
+  const std::string sync_dir = env.root.Path() + "/sync-stuck";
+  REQUIRE(std::filesystem::create_directories(sync_dir));
+  const std::string marker = sync_dir + "/marker";
+  const std::string arrived = sync_dir + "/arrived";
+  const std::string release = sync_dir + "/release";
+
+  EventLoop loop;
+  LoopbackModel model;
+  model.first_tool_name = variant.tool;
+  model.first_tool_args = variant.args_json;
+  model.hang_after_first = true;
+  LoopbackHttpServer srv{
+      loop, [&](std::string_view req) { return model.Handle(req); }};
+  REQUIRE(srv.ok());
+  WriteProviderConfig(env, srv.BaseUrl());
+
+  ProcDriver procs{loop};
+  HostChild child{};
+  StartHostChild(procs, env, child,
+                 {"--pause-rename-after-file=" + marker, "--pause-ordinal=1",
+                  "--arrived-file=" + arrived, "--release-file=" + release},
+                 env.state + "/sessions");
+  OpenInitializedSession(loop, procs, child);
+  REQUIRE(TryWriteFile(marker, "go\n"));
+  SubmitPromptOk(loop, procs, child, "p1", "mutate target file");
+
+  CAPTURE(child.stderr_text);
+  REQUIRE(pike::test::PumpUntil(
+      loop, [&] { return FileExists(arrived) || child.outcome.has_value(); },
+      10s));
+  REQUIRE(FileExists(arrived));
+
+  InterruptRun(loop, procs, child);
+  const auto after_ack = EventLoop::Now();
+  // Keep the paused rename stuck in the test supervisor across the bounded
+  // settle window; do not release it yet.
+  REQUIRE(pike::test::PumpUntil(
+      loop,
+      [&] {
+        return !FindToolCompleted(child.stdout_text, kCallId).empty() ||
+               child.outcome.has_value();
+      },
+      10s));
+  const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              EventLoop::Now() - after_ack)
+                              .count();
+  CAPTURE(elapsed_ms);
+
+  const auto completed = FindToolCompleted(child.stdout_text, kCallId);
+  REQUIRE_FALSE(completed.empty());
+  CHECK(elapsed_ms >= 1500);
+  CHECK(ReadFileOrEmpty(target) == kBeforeContent);
+  CHECK(completed[0].GetBool("success") == std::optional<bool>{false});
+  CHECK(completed[0].GetString("effect") ==
+        std::optional<std::string_view>{"unknown"});
+  CHECK(std::string{completed[0].GetString("error_code").value_or("")} !=
+        std::string{"Cancelled"});
+
+  REQUIRE(pike::test::PumpUntil(
+      loop,
+      [&] {
+        return FindPatch(child.stdout_text, "run_finished").has_value() ||
+               child.outcome.has_value();
+      },
+      5s));
+  const auto finished = FindPatch(child.stdout_text, "run_finished");
+  REQUIRE(finished.has_value());
+  CHECK(finished->GetString("outcome") ==
+        std::optional<std::string_view>{"aborted"});
+
+  // Late completion after the unknown report: the write really does land
+  // on disk afterwards, so reporting definite no effect earlier would lie.
+  REQUIRE(TryWriteFile(release, "go\n"));
+  REQUIRE(pike::test::PumpUntil(
+      loop, [&] { return ReadFileOrEmpty(target) == kAfterContent; }, 5s));
+  PumpBriefly(loop, 200ms);
+
+  const auto completed_after_late =
+      FindToolCompleted(child.stdout_text, kCallId);
+  CHECK(completed_after_late.size() == 1U);
+  const auto snap = FetchSnapshot(loop, procs, child, "snap1");
+  REQUIRE(snap.has_value());
+  CheckSingleToolResult(completed_after_late,
+                        SnapshotToolResults(*snap, kCallId),
+                        /*success=*/false, "unknown");
+
+  model.hang_after_first = false;
+  VerifyNextModelCarriesToolResult(loop, procs, child, model, /*success=*/false,
+                                   "unknown", /*expect_unknown=*/true);
+  CloseChildCleanly(loop, procs, child);
+}
+
+void RunOrdinaryWriteWithoutFsyncCase(const MutationVariant& variant) {
+  CAPTURE(variant.tool);
+  IsolatedSafetyEnv env;
+  const std::string target = env.ws + "/target.txt";
+  REQUIRE(TryWriteFile(target, kBeforeContent));
+
+  EventLoop loop;
+  LoopbackModel model;
+  model.first_tool_name = variant.tool;
+  model.first_tool_args = variant.args_json;
+  model.hang_after_first = true;
+  LoopbackHttpServer srv{
+      loop, [&](std::string_view req) { return model.Handle(req); }};
+  REQUIRE(srv.ok());
+  WriteProviderConfig(env, srv.BaseUrl());
+
+  ProcDriver procs{loop};
+  HostChild child{};
+  StartHostChild(procs, env, child, {"--deny-fsync"}, env.state + "/sessions");
+  OpenInitializedSession(loop, procs, child);
+  SubmitPromptOk(loop, procs, child, "p1", "mutate target file");
+
+  CAPTURE(child.stderr_text);
+  REQUIRE(pike::test::PumpUntil(
+      loop,
+      [&] {
+        return !FindToolCompleted(child.stdout_text, kCallId).empty() ||
+               child.outcome.has_value();
+      },
+      10s));
+
+  const auto completed = FindToolCompleted(child.stdout_text, kCallId);
+  REQUIRE(completed.size() == 1U);
+  CHECK(completed[0].GetBool("success") == std::optional<bool>{true});
+  CHECK(completed[0].GetString("effect") ==
+        std::optional<std::string_view>{"took_effect"});
+  CHECK(ReadFileOrEmpty(target) == kAfterContent);
+  CHECK_FALSE(WorkspaceHasTempResidue(env.ws));
+  CloseChildCleanly(loop, procs, child);
+}
+
+}  // namespace workspace_write_cancellation_test
+
+TEST_CASE(
+    "Workspace write cancellation before replacement cleans up and reports no "
+    "effect") {
+  using namespace workspace_write_cancellation_test;
+  SUBCASE("write") { RunBeforeReplacementCase(WriteVariant()); }
+  SUBCASE("edit") { RunBeforeReplacementCase(EditVariant()); }
+}
+
+TEST_CASE(
+    "Workspace write cancellation at replacement reports the published write") {
+  using namespace workspace_write_cancellation_test;
+  SUBCASE("write") { RunAtReplacementCase(WriteVariant()); }
+  SUBCASE("edit") { RunAtReplacementCase(EditVariant()); }
+}
+
+TEST_CASE("Interrupt after workspace publication keeps the reported write") {
+  using namespace workspace_write_cancellation_test;
+  SUBCASE("write") { RunAfterPublicationCase(WriteVariant()); }
+  SUBCASE("edit") { RunAfterPublicationCase(EditVariant()); }
+}
+
+TEST_CASE(
+    "Workspace write stuck at replacement reports unknown after a bounded "
+    "wait") {
+  using namespace workspace_write_cancellation_test;
+  SUBCASE("write") { RunStuckAtReplacementCase(WriteVariant()); }
+  SUBCASE("edit") { RunStuckAtReplacementCase(EditVariant()); }
+}
+
+TEST_CASE("Ordinary workspace writes do not fsync before replacement") {
+  using namespace workspace_write_cancellation_test;
+  if constexpr (!kDenyFsyncSupported) {
+    MESSAGE("--deny-fsync is only supported on Linux x86_64/aarch64");
+  } else {
+    SUBCASE("write") { RunOrdinaryWriteWithoutFsyncCase(WriteVariant()); }
+    SUBCASE("edit") { RunOrdinaryWriteWithoutFsyncCase(EditVariant()); }
+  }
+}

@@ -112,6 +112,25 @@ class OffloadPool {
                                          std::move(token)};
   }
 
+  // Runs `work` for operations whose effect has an atomic publication point
+  // (such as file replacement). Unlike Run(), cancelling `token` never
+  // abandons the pool job or treats job abandonment as proof of cancellation:
+  // `work` observes `token` itself (cleaning up before publication) and its
+  // result is awaited. Only when `token` has been cancelled and the worker has
+  // still not completed after `settle_timeout` does the coroutine resume with
+  // ErrorCode::kTimeout (an unknown outcome). Late worker completions after
+  // timeout or coroutine teardown are ignored safely and never resume the
+  // coroutine a second time. If `token` is already cancelled before submission,
+  // `work` never runs and the coroutine resumes with ErrorCode::kCancelled.
+  template <typename Fn>
+    requires detail::IsPikeExpected<std::invoke_result_t<Fn&>>::value
+  Task<std::invoke_result_t<Fn&>> RunSettled(
+      Fn work, CancelToken token, EventLoop::Milliseconds settle_timeout) {
+    using R = std::invoke_result_t<Fn&>;
+    co_return co_await SettledAwaiter<R, Fn>{*this, std::move(work),
+                                             std::move(token), settle_timeout};
+  }
+
  private:
   struct Impl;
   struct PassKey {
@@ -123,7 +142,7 @@ class OffloadPool {
 
  private:
   [[nodiscard]] EventLoop& Loop() const noexcept;
-  void SubmitJob(std::shared_ptr<detail::OffloadJobTicket> ticket,
+  bool SubmitJob(std::shared_ptr<detail::OffloadJobTicket> ticket,
                  std::move_only_function<void()> compute,
                  std::move_only_function<void()> complete_on_loop);
 
@@ -259,6 +278,129 @@ class OffloadPool {
     CancelToken::Registration cancel_reg_{};
     OpId cancel_timer_id_{0};
     bool cancelled_{false};
+  };
+
+  template <typename R, typename Fn>
+  class SettledAwaiter {
+   public:
+    struct SharedState {
+      EventLoop* loop{nullptr};
+      std::shared_ptr<detail::OffloadJobTicket> ticket{
+          std::make_shared<detail::OffloadJobTicket>()};
+      Fn work;
+      std::optional<R> output{};
+      std::coroutine_handle<> continuation{};
+      CancelToken::Registration cancel_reg{};
+      OpId timer_id{0};
+      bool resumed{false};
+      bool timed_out{false};
+
+      SharedState(EventLoop& loop_ref, Fn&& fn)
+          : loop(&loop_ref), work(std::move(fn)) {}
+    };
+
+    SettledAwaiter(OffloadPool& pool, Fn&& work, CancelToken token,
+                   EventLoop::Milliseconds settle_timeout)
+        : pool_(pool),
+          state_(std::make_shared<SharedState>(pool.Loop(), std::move(work))),
+          token_(std::move(token)),
+          settle_timeout_(settle_timeout) {}
+
+    ~SettledAwaiter() {
+      const std::shared_ptr<SharedState> st = state_;
+      if (!st) return;
+      st->cancel_reg.Reset();
+      if (st->timer_id != 0) {
+        (void)st->loop->CancelTimer(st->timer_id);
+        st->timer_id = 0;
+      }
+      st->resumed = true;
+      st->continuation = {};
+      st->ticket->abandoned.store(true, std::memory_order_release);
+    }
+
+    SettledAwaiter(const SettledAwaiter&) = delete;
+    SettledAwaiter& operator=(const SettledAwaiter&) = delete;
+    SettledAwaiter(SettledAwaiter&&) = delete;
+    SettledAwaiter& operator=(SettledAwaiter&&) = delete;
+
+    [[nodiscard]] bool await_ready() noexcept { return token_.IsCancelled(); }
+
+    bool await_suspend(std::coroutine_handle<> awaiting) {
+      const std::shared_ptr<SharedState> st = state_;
+      st->continuation = awaiting;
+      if (token_.CanBeCancelled()) {
+        st->cancel_reg = token_.OnCancel([st, timeout = settle_timeout_] {
+          if (st->resumed || st->timer_id != 0) return;
+          st->timer_id = st->loop->ScheduleTimerAfter(timeout, [st] {
+            // Keep SharedState alive across resuming the coroutine, which may
+            // destroy this callback mid-call.
+            // NOLINTNEXTLINE(performance-unnecessary-copy-initialization)
+            auto keep = st;
+            if (keep->resumed) return;
+            keep->resumed = true;
+            keep->timed_out = true;
+            keep->timer_id = 0;
+            keep->cancel_reg.Reset();
+            keep->ticket->abandoned.store(true, std::memory_order_release);
+            auto continuation = std::exchange(keep->continuation, {});
+            if (continuation) continuation.resume();
+          });
+        });
+      }
+
+      const bool queued = pool_.SubmitJob(
+          st->ticket, [st]() { st->output.emplace(st->work()); },
+          [st]() {
+            // Keep SharedState alive even if resuming destroys this callback.
+            // NOLINTNEXTLINE(performance-unnecessary-copy-initialization)
+            auto keep = st;
+            if (keep->resumed) return;
+            keep->resumed = true;
+            if (keep->timer_id != 0) {
+              (void)keep->loop->CancelTimer(keep->timer_id);
+              keep->timer_id = 0;
+            }
+            keep->cancel_reg.Reset();
+            auto continuation = std::exchange(keep->continuation, {});
+            if (continuation) continuation.resume();
+          });
+      if (!queued) {
+        st->resumed = true;
+        if (st->timer_id != 0) {
+          (void)st->loop->CancelTimer(st->timer_id);
+          st->timer_id = 0;
+        }
+        st->cancel_reg.Reset();
+        st->continuation = {};
+        return false;
+      }
+      return true;
+    }
+
+    R await_resume() {
+      const std::shared_ptr<SharedState> st = state_;
+      st->cancel_reg.Reset();
+      if (st->timer_id != 0) {
+        (void)st->loop->CancelTimer(st->timer_id);
+        st->timer_id = 0;
+      }
+      if (st->output.has_value()) {
+        return std::move(*st->output);
+      }
+      if (st->timed_out) {
+        return std::unexpected(MakeError(
+            ErrorCode::kTimeout, "offload task did not settle in time"));
+      }
+      return std::unexpected(MakeError(ErrorCode::kCancelled,
+                                       "offload task cancelled before start"));
+    }
+
+   private:
+    OffloadPool& pool_;
+    std::shared_ptr<SharedState> state_{};
+    CancelToken token_{};
+    EventLoop::Milliseconds settle_timeout_{};
   };
 
   std::unique_ptr<Impl> impl_{};

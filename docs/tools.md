@@ -36,6 +36,18 @@ A script's public error diagnostic in its tool result is limited to 4 KiB (4096 
 
 Use `pike hooks list` to inspect Lifecycle Hooks. `--hooks /absolute/path/to/hooks.json` replaces discovery for a run. `--no-hooks` disables Hooks. Treat Hook programs as trusted code. They can inspect or change inputs and results. See [Lifecycle Hooks](adr/0013-lifecycle-hooks.md) for ordering and failure behavior, and the [Host Protocol](host-protocol.md) for handling approvals, MCP questions and credential renewal.
 
+## Workspace file replacement and cancellation
+
+`write`, `edit` and each published entry of `edit_many` stage a temporary file alongside the target and publish it by [Atomic Replacement](../GLOSSARY.md) (`rename`). Ordinary workspace writes need process-crash consistency, not a per-write stable-media flush: they do not call `fsync`, so power loss can lose recent changes while a process crash leaves a complete old or new file. There is no durability setting. [Project Trust and stored MCP credentials](configuration.md) keep their `fsync` synchronization before atomic rename.
+
+Atomic replacement is the cancellation boundary for a workspace write:
+
+- **Before replacement:** cancellation stops the write, unlinks its staged temporary file and reports `success: false` with `effect` `definitely_no_effect`. The target's bytes are unchanged and no later completion replaces the file.
+- **After or during replacement that completes:** cancellation cannot undo a completed rename. The call reports the write (`success: true`, `effect` `took_effect`), even when the operator interrupted the **Prompt Run**.
+- **Stuck past the bounded wait:** if cancellation arrives while publication is in flight and the filesystem does not settle within 2 seconds, Pike reports `success: false` with `effect` `unknown` rather than claiming definite cancellation or no effect. A late replacement may still change the file afterwards; Pike reports at most one outcome for the call. Check the target's bytes before issuing a new write.
+
+Interrupting a Prompt Run still ends that run with an Aborted (`aborted`) `run_finished` outcome; each tool result's own `effect` and `success` record what happened to that file.
+
 ## Output Spill
 
 When Bash output, Codemode script output, `grep` output or Lifecycle Hook context exceeds its inline budget, Pike can save the overflow to an Output Spill file and return a bounded preview with a recovery path (`spill_path` or a `read` hint). These four writers place spill files in a private `0700` session directory under the state `artifacts/` directory (`<state>/artifacts/<session-id>/`), or in a private `mkdtemp` (`0700`) directory under the system temp directory when no artifacts directory is configured. MCP tools save temporary artifacts separately under `mcp-...` names.

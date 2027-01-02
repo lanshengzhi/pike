@@ -369,9 +369,12 @@ bool ParallelWorkQueue::PopInitialOrWait(std::shared_ptr<void>& out_item,
 
 EventLoop& OffloadPool::Loop() const noexcept { return impl_->loop; }
 
-void OffloadPool::SubmitJob(std::shared_ptr<detail::OffloadJobTicket> ticket,
+bool OffloadPool::SubmitJob(std::shared_ptr<detail::OffloadJobTicket> ticket,
                             std::move_only_function<void()> compute,
                             std::move_only_function<void()> complete_on_loop) {
+  if (impl_->stopping) {
+    return false;
+  }
   if (impl_->inline_mode) {
     impl_->inline_pending.push_back(Impl::PendingJob{
         .ticket = std::move(ticket),
@@ -379,13 +382,13 @@ void OffloadPool::SubmitJob(std::shared_ptr<detail::OffloadJobTicket> ticket,
         .complete_on_loop = std::move(complete_on_loop),
     });
     impl_->SignalEventFd();
-    return;
+    return true;
   }
 
   {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     if (impl_->stopping) {
-      return;
+      return false;
     }
     impl_->pending.push_back(Impl::PendingJob{
         .ticket = std::move(ticket),
@@ -394,6 +397,7 @@ void OffloadPool::SubmitJob(std::shared_ptr<detail::OffloadJobTicket> ticket,
     });
   }
   impl_->cv.notify_one();
+  return true;
 }
 
 }  // namespace pike

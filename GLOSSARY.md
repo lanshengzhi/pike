@@ -356,6 +356,10 @@ _Avoid_: File handle, content hash
 A fallback match for an edit when the target text differs only in minor typography or whitespace.
 _Avoid_: Regex replacement, best-effort patch
 
+**Atomic Replacement**:
+Publishing a staged workspace file by an atomic rename, which is the cancellation boundary for workspace writes. Before it, cancellation cleans up staging and reports `definitely_no_effect`; after it, the write reports `took_effect`; a filesystem that stays stuck past the bounded wait reports `unknown`. Ordinary workspace writes use atomic rename without a per-write `fsync`.
+_Avoid_: File version check, fsync barrier
+
 **Command Execution**:
 A single foreground shell command whose result includes its outcome and a bounded view of its output.
 _Avoid_: Persistent shell, background job

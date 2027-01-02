@@ -243,11 +243,13 @@ struct ReadExecutionOptions {
                                       pike::CancelToken cancel_token = {});
 [[nodiscard]] ToolOutcome ExecuteWrite(const ToolCallRequest& request,
                                        const WriteArgs& args,
-                                       const ApprovedTarget& target);
+                                       const ApprovedTarget& target,
+                                       pike::CancelToken cancel_token = {});
 [[nodiscard]] ToolOutcome ExecuteEdit(const ToolCallRequest& request,
                                       const EditArgs& args,
                                       const ApprovedTarget& target,
-                                      std::size_t max_read_bytes);
+                                      std::size_t max_read_bytes,
+                                      pike::CancelToken cancel_token = {});
 
 struct MultiFileOutcome {
   ToolOutcome outcome{};
@@ -264,7 +266,8 @@ struct MultiFileOutcome {
 // `targets` is index-aligned with `args.files`.
 [[nodiscard]] MultiFileOutcome ExecuteEditMany(
     const ToolCallRequest& request, const EditManyArgs& args,
-    std::span<const ApprovedTarget> targets, std::size_t max_read_bytes);
+    std::span<const ApprovedTarget> targets, std::size_t max_read_bytes,
+    pike::CancelToken cancel_token = {});
 
 [[nodiscard]] pike::Result<std::string> ExecuteLs(
     const std::string& resolved_dir, std::uint64_t limit);
