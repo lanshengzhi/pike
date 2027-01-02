@@ -1,6 +1,7 @@
 #include "pike/cli/CliApp.hpp"
 
 #include "CliUtils.hpp"
+#include "ProviderSubcommands.hpp"
 #include "pike/ai/Thinking.hpp"
 #include "pike/cli/SessionCliCommand.hpp"
 #include "pike/config/AgentPaths.hpp"
@@ -105,7 +106,8 @@ std::vector<ArgSpec> BuildPikeSpecs(RawCliOptions* o) {
         "Set thinking level: off, minimal, low, medium, high, xhigh, max",
         o ? &o->thinking_arg : nullptr),
       v("--mode", "", "MODE",
-        "Output/interaction mode: text (default), json, host, or agents",
+        "Output/interaction mode: text (default) and json take prompts/stdin; "
+        "host and agents read requests on stdin",
         o ? &o->mode_arg : nullptr),
       v("--max-concurrency", "", "N",
         "Maximum simultaneous tasks for --mode agents (default: 4)",
@@ -539,22 +541,65 @@ std::string FormatPikeVersion() { return StrCat({"pike ", pike::kVersion}); }
 
 std::string FormatPikeHelp() {
   using detail::ArgKind;
+  struct TopCommandDecl {
+    std::string_view name;
+    std::string_view subcommands;
+    std::string_view summary;
+  };
   const auto specs = cli_app_detail::BuildPikeSpecs(nullptr);
+  const std::string provider_subs = FormatProviderSubcommandList();
+  // One declaration per command drives both its Usage line and its
+  // Subcommands row so the two summaries cannot drift apart.
+  const std::array<TopCommandDecl, 7> commands = {{
+      {"session", "list|search|export|import|delete",
+       "Manage persisted sessions"},
+      {"daemon", "start|status|stop|sessions|exec",
+       "Run or query resident Unix-socket daemon"},
+      {"generate", "",
+       "Run direct single-shot or read-only investigative text generation"},
+      {"probe", "",
+       "Emit offline-first JSON health, provider, and Model Catalog probe"},
+      {"provider", provider_subs, "Manage LLM providers and credentials"},
+      {"mcp", "add|remove|list|login|logout", "Manage MCP servers"},
+      {"hooks", "list", "Inspect effective Lifecycle Hooks"},
+  }};
+
   std::string out =
       "pike — deterministic C++23 coding-agent runtime\n\n"
       "Usage:\n"
       "  pike [OPTIONS] [--] [@files...] [prompt...]\n"
       "  pike -p [OPTIONS] [--] [@files...] <prompt...>\n"
-      "  pike --mode <text|json|host|agents> [OPTIONS] [prompt...]\n"
-      "  pike --list-models [SEARCH] [--offline] [--refresh] [--all]\n"
-      "  pike session <list|search|export|import|delete> [OPTIONS]\n"
-      "  pike daemon <start|status|stop|sessions|exec> [OPTIONS]\n"
-      "  pike generate [OPTIONS]\n"
-      "  pike probe [OPTIONS]\n"
-      "  pike provider <list|add|remove|login|logout|test>\n"
-      "  pike mcp <add|remove|list|login|logout>\n"
-      "  pike hooks list\n\n"
-      "Options:\n"
+      "  pike --mode <text|json> [OPTIONS] [--] [@files...] [prompt...]\n"
+      "  pike --mode host [OPTIONS]\n"
+      "  pike --mode agents [OPTIONS]\n"
+      "  pike --list-models [SEARCH] [--offline] [--refresh] [--all]\n";
+  for (const auto& cmd : commands) {
+    out += "  pike ";
+    out += cmd.name;
+    if (!cmd.subcommands.empty()) {
+      out += ' ';
+      if (cmd.subcommands.find('|') != std::string_view::npos) {
+        out += '<';
+        out += cmd.subcommands;
+        out += '>';
+      } else {
+        out += cmd.subcommands;
+      }
+    }
+    out += " [OPTIONS]\n";
+  }
+  out += "\nInput modes:\n";
+  detail::AppendHelpRow(out, "text, json",
+                        "Agent input (prompts, @files or piped stdin); text "
+                        "prints last answer, json emits events");
+  detail::AppendHelpRow(out, "host",
+                        "Reads Host Protocol frames on stdin; no positional "
+                        "prompts or -p");
+  detail::AppendHelpRow(out, "agents",
+                        "Reads one JSON task per line on stdin; no positional "
+                        "prompts or -p");
+  out +=
+      "\nOptions:\n"
       "  -h, --help                 Show this help message and exit\n"
       "  -v, --version              Print version and exit\n";
   auto fmt = [](const detail::ArgSpec& s) {
@@ -576,27 +621,18 @@ std::string FormatPikeHelp() {
     }
   }
   out += "\nSubcommands:\n";
-  detail::AppendHelpRow(
-      out, "session",
-      "Manage persisted sessions (list|search|export|import|delete)");
-  detail::AppendHelpRow(
-      out, "daemon",
-      "Run or query resident Unix-socket daemon (start|status|stop|sessions|"
-      "exec)");
-  detail::AppendHelpRow(
-      out, "generate",
-      "Run direct single-shot or read-only investigative text generation");
-  detail::AppendHelpRow(
-      out, "probe",
-      "Emit offline-first JSON health, provider, and Model Catalog probe");
-  detail::AppendHelpRow(
-      out, "provider",
-      "Manage LLM providers and credentials (list|add|remove|login|logout|"
-      "test)");
-  detail::AppendHelpRow(out, "mcp",
-                        "Manage MCP servers (add|remove|list|login|logout)");
-  detail::AppendHelpRow(out, "hooks",
-                        "Inspect effective Lifecycle Hooks (list)");
+  for (const auto& cmd : commands) {
+    std::string desc{cmd.summary};
+    if (!cmd.subcommands.empty()) {
+      desc += " (";
+      desc += cmd.subcommands;
+      desc += ')';
+    }
+    detail::AppendHelpRow(out, cmd.name, desc);
+  }
+  out +=
+      "\nRun 'pike <command> --help' for a subcommand's arguments and "
+      "options.\n";
   return out;
 }
 
