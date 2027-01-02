@@ -18,6 +18,10 @@ _Avoid_: Message role, terminal interface
 An operation that returns a text or structured result without keeping a conversation for later use. It can use direct inference or a temporary **Session** for read-only investigation.
 _Avoid_: Output format, Prompt Run
 
+**Structured Result**:
+The single JSON value produced by a **Generate** call that requests an output schema, returned only on normal completion and with only JSON whitespace around the value. Pike checks JSON syntax and returns that value; the caller validates schema conformance. It is separate from the output envelope of the **Generate** response, which can itself be JSON while model text is ordinary prose.
+_Avoid_: Output format, extracted JSON
+
 **Headless Core**:
 The conversation, tool orchestration and session management that Pike provides independently of any user interface.
 _Avoid_: Terminal interface, host application

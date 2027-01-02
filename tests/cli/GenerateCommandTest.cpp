@@ -371,19 +371,10 @@ TEST_CASE(
     REQUIRE_FALSE(res->warnings.empty());
   }
 
-  SUBCASE(
-      "output_schema native success and HTTP 400 prompt-enforced JSON "
-      "fallback") {
+  SUBCASE("output_schema native success forwards schema natively in one POST") {
     const std::string schema =
         R"({"type":"object","properties":{"branch":{"type":"string"}},"required":["branch"]})";
-
-    // Attempt 1: custom gateway rejects response_format with HTTP 400.
-    // Attempt 2: succeeds with fenced JSON reply; extractor validates & strips
-    // fence into `response.json`.
-    queue.push_back(MakeHttp400(
-        R"({"error":{"message":"unknown field response_format"}})"));
-    queue.push_back(
-        MakeOpenAiChatSse("```json\n{\"branch\":\"feat/blob-store\"}\n```"));
+    queue.push_back(MakeOpenAiChatSse(R"({"branch":"feat/native"})"));
 
     GenerateTextRequest req{};
     req.prompt = "Generate a git branch name";
@@ -399,21 +390,71 @@ TEST_CASE(
     REQUIRE(res->json.has_value());
     const auto parsed_json = pike::json::ParseDoc(res->json->str);
     REQUIRE(parsed_json.has_value());
-    CHECK(parsed_json->Root().GetString("branch") == "feat/blob-store");
-    REQUIRE(captured_bodies.size() == 2U);
+    CHECK(parsed_json->Root().GetString("branch") == "feat/native");
+    REQUIRE(captured_bodies.size() == 1U);
 
-    // Attempt 1 carried native response_format; attempt 2 dropped it and added
-    // prompt-enforced JSON instructions.
     const auto d1 = pike::json::ParseDoc(captured_bodies[0]);
     REQUIRE(d1.has_value());
     CHECK(d1->Root().Find("response_format").IsObject());
+    // Native path does not inject prompt-enforced schema instructions: with no
+    // caller system prompt, only the single user message is sent.
+    CHECK(d1->Root().Find("messages").Size() == 1U);
+  }
 
-    const auto d2 = pike::json::ParseDoc(captured_bodies[1]);
-    REQUIRE(d2.has_value());
-    CHECK_FALSE(static_cast<bool>(d2->Root().Find("response_format")));
-    CHECK(captured_bodies[1].find("Respond ONLY with valid JSON") !=
-          std::string::npos);
-    REQUIRE_FALSE(res->warnings.empty());
+  SUBCASE("HTTP 400 schema fallback still requires one complete JSON value") {
+    // Existing HTTP 400 fallback mechanics remain until #254 removes them
+    // (decision: final reconciliation Q57 keeps fallback removal separate).
+    // However, every structured reply -- including a fallback reply -- must
+    // satisfy L1 §3 single-value JSON and normal completion (#349).
+    const std::string schema =
+        R"({"type":"object","properties":{"branch":{"type":"string"}},"required":["branch"]})";
+
+    GenerateTextRequest req{};
+    req.prompt = "Generate a git branch name";
+    req.output_schema = GenerateOutputSchemaWire{
+        .name = "branch_name",
+        .json_schema = pike::json::RawJson{schema},
+        .strict = true,
+    };
+
+    SUBCASE("clean JSON reply on fallback succeeds") {
+      queue.push_back(MakeHttp400(
+          R"({"error":{"message":"unknown field response_format"}})"));
+      queue.push_back(MakeOpenAiChatSse(R"({"branch":"feat/blob-store"})"));
+
+      const auto res =
+          RunGenerateSync(loop, std::move(req), {.shared_runtime = &rt});
+      REQUIRE(res.has_value());
+      REQUIRE(res->json.has_value());
+      const auto parsed_json = pike::json::ParseDoc(res->json->str);
+      REQUIRE(parsed_json.has_value());
+      CHECK(parsed_json->Root().GetString("branch") == "feat/blob-store");
+      REQUIRE(captured_bodies.size() == 2U);
+
+      const auto d1 = pike::json::ParseDoc(captured_bodies[0]);
+      REQUIRE(d1.has_value());
+      CHECK(d1->Root().Find("response_format").IsObject());
+
+      const auto d2 = pike::json::ParseDoc(captured_bodies[1]);
+      REQUIRE(d2.has_value());
+      CHECK_FALSE(static_cast<bool>(d2->Root().Find("response_format")));
+      CHECK(captured_bodies[1].find("Respond ONLY with valid JSON") !=
+            std::string::npos);
+      REQUIRE_FALSE(res->warnings.empty());
+    }
+
+    SUBCASE("fenced JSON reply on fallback is rejected without a third POST") {
+      queue.push_back(MakeHttp400(
+          R"({"error":{"message":"unknown field response_format"}})"));
+      queue.push_back(
+          MakeOpenAiChatSse("```json\n{\"branch\":\"feat/blob-store\"}\n```"));
+
+      const auto res =
+          RunGenerateSync(loop, std::move(req), {.shared_runtime = &rt});
+      REQUIRE_FALSE(res.has_value());
+      CHECK(res.error().code == pike::ErrorCode::kParseError);
+      CHECK(captured_bodies.size() == 2U);
+    }
   }
 
   SUBCASE("timeout_ms aborts hung request and redacts upstream errors") {
