@@ -1582,6 +1582,7 @@ std::size_t FirstUnanswered(std::span<const ActiveWindow::Entry> entries) {
   bool failed = false;
   bool truncated = false;
   for (std::size_t i = 0; i < entries.size(); ++i) {
+    if (!entries[i].record) return i;
     const auto& record = *entries[i].record;
     if (const auto* assistant = std::get_if<AssistantTurnRecord>(&record)) {
       failed = detail::IsAbortedOrErrorAssistant(record);
@@ -1597,16 +1598,23 @@ std::size_t FirstUnanswered(std::span<const ActiveWindow::Entry> entries) {
     const auto* delta = std::get_if<RuntimeContextDeltaRecord>(&record);
     if (std::holds_alternative<UserPromptRecord>(record) ||
         std::holds_alternative<CustomMessageRecord>(record)) {
-      if (pending < i &&
-          (failed || entries[pending].turn_id != entries[i].turn_id)) {
+      if (pending < i && (failed || entries[pending].turn_id.empty() ||
+                          entries[pending].turn_id != entries[i].turn_id)) {
         return pending;
       }
       truncated = false;
       pending = std::min(pending, i);
     } else if ((detail::IsToolResult(record) && !truncated) ||
                (delta && delta->kind == "hook_context")) {
+      truncated = false;
       pending = std::min(pending, i);
     }
+  }
+  // A blocking Stop hook or follow-up can reopen a turn after an assistant
+  // reply. Retain its original prompt along with the continuation.
+  if (pending < entries.size() && !entries[pending].turn_id.empty()) {
+    const auto turn_id = entries[pending].turn_id;
+    while (pending > 0 && entries[pending - 1].turn_id == turn_id) --pending;
   }
   return pending;
 }
@@ -1934,9 +1942,20 @@ pike::Task<Result<StreamedSummary>> StreamSummary(
 
 pike::Task<Result<StreamedSummary>> StreamSummaryWithRetry(
     pike::EventLoop* loop, pike::ai::ModelRuntime::InferenceView inference,
-    const pike::ai::InferenceRequest& request,
-    const RetryPolicySource& retry_policy, std::string_view label,
-    pike::CancelToken token) {
+    pike::ai::InferenceRequest request, const RetryPolicySource& retry_policy,
+    std::string_view label, pike::CancelToken token, std::size_t window = 0) {
+  if (window != 0) {
+    if (request.input_tokens_estimate >= window) {
+      co_return Fail(ErrorCode::kContextLengthExceeded,
+                     "compaction summary input leaves no room for output");
+    }
+    const auto room = window - request.input_tokens_estimate;
+    const auto cap = request.sampling.max_tokens.value_or(
+        std::numeric_limits<std::int32_t>::max());
+    if (room < static_cast<std::size_t>(cap)) {
+      request.sampling.max_tokens = static_cast<std::int32_t>(room);
+    }
+  }
   std::uint32_t attempt = 0;
   while (true) {
     auto res = co_await StreamSummary(inference, request, label, token);
@@ -2022,8 +2041,8 @@ pike::Task<Result<CompactionBoundaryRecord>> CompactTask(
           request.model, kSummarizationSystemPrompt,
           BuildHistorySummaryPrompt(plan), plan.max_summary_tokens);
       auto hist_res = co_await StreamSummaryWithRetry(
-          request.loop, inference, hist_req, request.retry_policy,
-          "Summarization", token);
+          request.loop, inference, std::move(hist_req), request.retry_policy,
+          "Summarization", token, config.context_window_tokens);
       if (!hist_res.has_value()) {
         co_return std::unexpected(std::move(hist_res.error()));
       }
@@ -2035,8 +2054,8 @@ pike::Task<Result<CompactionBoundaryRecord>> CompactTask(
         request.model, kSummarizationSystemPrompt,
         BuildTurnPrefixSummaryPrompt(plan), plan.max_summary_tokens);
     auto prefix_res = co_await StreamSummaryWithRetry(
-        request.loop, inference, prefix_req, request.retry_policy,
-        "Turn prefix summarization", token);
+        request.loop, inference, std::move(prefix_req), request.retry_policy,
+        "Turn prefix summarization", token, config.context_window_tokens);
     if (!prefix_res.has_value()) {
       co_return std::unexpected(std::move(prefix_res.error()));
     }
@@ -2050,8 +2069,8 @@ pike::Task<Result<CompactionBoundaryRecord>> CompactTask(
         request.model, kSummarizationSystemPrompt,
         BuildHistorySummaryPrompt(plan), plan.max_summary_tokens);
     auto streamed = co_await StreamSummaryWithRetry(
-        request.loop, inference, hist_req, request.retry_policy,
-        "Summarization", std::move(token));
+        request.loop, inference, std::move(hist_req), request.retry_policy,
+        "Summarization", std::move(token), config.context_window_tokens);
     if (!streamed.has_value()) {
       co_return std::unexpected(std::move(streamed.error()));
     }
@@ -2104,7 +2123,7 @@ pike::Task<Result<std::optional<BranchSummaryResult>>> SummarizeBranchTask(
       BuildSummaryInferenceRequest(request.model, kBranchSummarySystemPrompt,
                                    std::move(prompt), plan.max_summary_tokens);
   auto streamed = co_await StreamSummaryWithRetry(
-      request.loop, inference, sum_req, request.retry_policy,
+      request.loop, inference, std::move(sum_req), request.retry_policy,
       "Branch summarization", std::move(token));
   if (!streamed.has_value()) {
     co_return std::unexpected(std::move(streamed.error()));
@@ -2859,12 +2878,16 @@ pike::Task<pike::Result<bool>> RunCompactionCommit(
                                .error_message = std::move(msg)});
   };
 
+  if (token.IsCancelled()) {
+    publish_fail(true, "compaction cancelled");
+    co_return pike::Fail(ErrorCode::kCancelled, "compaction cancelled");
+  }
   const ActiveWindow original = history.ResolveActiveWindow();
   const std::size_t safe_end = ctx_detail::FirstUnanswered(original.records);
   auto plan = ctx_detail::BuildCompactionPlan(compaction.config(), original,
                                               spec, safe_end);
   if (!plan) {
-    if (reason != "manual" || safe_end < original.records.size()) {
+    if (spec.force || safe_end < original.records.size()) {
       const std::string message =
           "context compaction has no safe cut before unanswered input";
       publish_fail(false, message);
@@ -2901,17 +2924,15 @@ pike::Task<pike::Result<bool>> RunCompactionCommit(
     co_return false;
   }
 
-  if (!token.IsCancelled()) {
-    pike::Status hook_st =
-        co_await pre_compact_hook_detail::RunHooks(spec, token);
-    if (is_active && !is_active()) {
-      co_return false;
-    }
-    if (!hook_st.has_value()) {
-      publish_fail(hook_st.error().code == pike::ErrorCode::kCancelled,
-                   hook_st.error().message);
-      co_return std::unexpected(std::move(hook_st.error()));
-    }
+  pike::Status hook_st =
+      co_await pre_compact_hook_detail::RunHooks(spec, token);
+  if (is_active && !is_active()) {
+    co_return false;
+  }
+  if (!hook_st.has_value()) {
+    publish_fail(hook_st.error().code == pike::ErrorCode::kCancelled,
+                 hook_st.error().message);
+    co_return std::unexpected(std::move(hook_st.error()));
   }
   auto boundary = co_await ctx_detail::CompactTask(
       compaction.config(), inference, spec, std::move(*plan), token);

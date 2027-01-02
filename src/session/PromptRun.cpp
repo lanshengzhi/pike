@@ -267,6 +267,11 @@ AssistantTurnRecord BuildAssistantTurnRecord(const EffectiveSettings& settings,
   return rec;
 }
 
+RunOutcome OutcomeForFinish(pike::ai::FinishReason reason) noexcept {
+  return reason == pike::ai::FinishReason::kLength ? RunOutcome::kTruncated
+                                                   : RunOutcome::kCompleted;
+}
+
 }  // namespace prun_detail
 
 struct SessionCoordinator::Impl::PromptRun
@@ -1005,11 +1010,6 @@ struct SessionCoordinator::Impl::PromptRun
           Finish(*host, std::unexpected(std::move(compacted.error())));
           co_return false;
         }
-        if (!*compacted) {
-          Finish(*host, pike::Fail(pike::ErrorCode::kContextLengthExceeded,
-                                   "context overflow has no safe cut"));
-          co_return false;
-        }
         retries_used = 0;
         current_request = BuildTurnRequest(*host);
         continue;
@@ -1425,11 +1425,11 @@ struct SessionCoordinator::Impl::PromptRun
 
       retries_used = 0;
       const auto fr = streamed.finish_reason;
-      const auto committed =
-          Commit(*host, prun_detail::BuildAssistantTurnRecord(
-                            host->settings.Effective(), streamed,
-                            current_request.thinking,
-                            FormatStopReason(fr, RunOutcome::kCompleted)));
+      const auto committed = Commit(
+          *host,
+          prun_detail::BuildAssistantTurnRecord(
+              host->settings.Effective(), streamed, current_request.thinking,
+              FormatStopReason(fr, prun_detail::OutcomeForFinish(fr))));
       if (!committed) {
         Finish(*host, std::unexpected(committed.error()));
         co_return;
@@ -1522,9 +1522,7 @@ struct SessionCoordinator::Impl::PromptRun
     RunFinished finish_patch{};
     std::optional<pike::Error> terminal_error;
     if (result) {
-      finish_patch.outcome = *result == pike::ai::FinishReason::kLength
-                                 ? RunOutcome::kTruncated
-                                 : RunOutcome::kCompleted;
+      finish_patch.outcome = prun_detail::OutcomeForFinish(*result);
       finish_patch.finish_reason = *result;
     } else {
       const pike::Error& err = result.error();

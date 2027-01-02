@@ -165,12 +165,20 @@ struct AgentPool::Impl {
               std::get_if<pike::session::RunFinished>(&patch->payload);
           if (finished == nullptr) return;
           raw->finished = true;
-          raw->result.status =
-              finished->outcome == pike::session::RunOutcome::kCompleted
-                  ? AgentStatus::kCompleted
-              : finished->outcome == pike::session::RunOutcome::kAborted
-                  ? AgentStatus::kAborted
-                  : AgentStatus::kError;
+          switch (finished->outcome) {
+            case pike::session::RunOutcome::kCompleted:
+              raw->result.status = AgentStatus::kCompleted;
+              break;
+            case pike::session::RunOutcome::kAborted:
+              raw->result.status = AgentStatus::kAborted;
+              break;
+            case pike::session::RunOutcome::kTruncated:
+              raw->result.status = AgentStatus::kTruncated;
+              break;
+            case pike::session::RunOutcome::kError:
+              raw->result.status = AgentStatus::kError;
+              break;
+          }
           raw->result.error = finished->error_message;
           if (self->options.warm_prefix_cache) {
             self->MarkGroupWarm(raw->warm_group, /*timed_out=*/false);

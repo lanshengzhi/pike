@@ -42,6 +42,10 @@ _Avoid_: Kill, Aborted
 The outcome of a **Prompt Run** that ended by interruption. Pike distinguishes it from a run that failed with an error.
 _Avoid_: Cancelled, soft failure
 
+**Truncated**:
+The outcome of a **Prompt Run** that reached the model's output limit. Pike retains the partial reply and usage, skips tool execution and holds queued input.
+_Avoid_: Completed, overflow
+
 **Recovery Policy**:
 The rules for deciding whether an inference failure warrants a retry, **Context Compaction** or an end to the **Prompt Run**.
 _Avoid_: Provider retry, error message matching
@@ -171,7 +175,7 @@ The part of Pike that selects and arranges context for one **Inference Request**
 _Avoid_: Session Store, Provider Adapter
 
 **Context Compaction**:
-The replacement of older context with a summary while keeping recent exchanges and pairing each retained **Tool Call** with its result. The original records remain in **Conversation History**.
+The replacement of older context with a summary while keeping the current task, unanswered inputs, recent exchanges and the results of retained **Tool Calls**. The original records remain in **Conversation History**.
 _Avoid_: History deletion, session reset
 
 **Compaction Boundary**:

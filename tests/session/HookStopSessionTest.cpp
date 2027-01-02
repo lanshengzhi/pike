@@ -813,6 +813,24 @@ if not o['stop_hook_active']:
   }
 }
 
+TEST_CASE("Hook stop: overflow during a continuation keeps the whole task") {
+  using namespace hook_stop_test;
+  StopRig rig;
+  const auto script = WriteHookTestScript(
+      rig.root.Path(), "stop.sh",
+      "echo '{\"decision\":\"deny\",\"reason\":\"finish the task\"}'\n");
+  rig.WriteHooks({StopHookJson("stop", script)});
+  rig.Open({.turns = {
+                TextTurn("draft"),
+                ErrorTurn(pike::ErrorCode::kContextLengthExceeded, "too long"),
+                TextTurn("unexpected summary"), TextTurn("unexpected retry")}});
+  const auto result = PromptSync(rig.loop, rig.C(), "original task");
+  CHECK(rig.models->Inference().RecordedRequests().size() == 2);
+  CHECK(Boundaries(rig.C().Snapshot()).empty());
+  REQUIRE_FALSE(result.has_value());
+  CHECK(result.error().code == pike::ErrorCode::kContextLengthExceeded);
+}
+
 TEST_CASE("Hook stop: Aborted and Error runs never trigger stop hooks") {
   using namespace hook_stop_test;
 

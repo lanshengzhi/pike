@@ -208,6 +208,21 @@ void WriteToolContentField(pike::json::Writer& w, std::string_view key,
 
 constexpr std::string_view kContextLengthExceeded = "context_length_exceeded";
 
+bool IsContextOverflow(pike::json::View error) {
+  if (error.GetString("code") != kContextLengthExceeded) return false;
+  // A generic invalid request can carry a specific context error. A different
+  // failure category makes the evidence ambiguous, so do not resend.
+  for (const auto field : {"type", "status"}) {
+    const auto category = error.GetString(field).value_or("");
+    if (!category.empty() && category != kContextLengthExceeded &&
+        category != "invalid_request_error" && category != "invalid_request" &&
+        category != "bad_request" && category != "INVALID_ARGUMENT") {
+      return false;
+    }
+  }
+  return true;
+}
+
 std::uint64_t ParseRetryAfterMs(
     std::span<const pike::HttpHeader> headers) noexcept {
   if (const auto ms_hdr = pike::FindHttpHeader(headers, "retry-after-ms")) {
@@ -236,7 +251,7 @@ pike::Error ClassifyStreamErrorFields(pike::json::View error,
   const auto message = error.GetString("message").value_or(fallback_message);
   const std::string lt = ToLowerAscii(type_or_code);
   pike::ErrorCode code = pike::ErrorCode::kUpstreamServerError;
-  if (error.GetString("code") == kContextLengthExceeded) {
+  if (IsContextOverflow(error)) {
     code = pike::ErrorCode::kContextLengthExceeded;
   } else if (lt.find("rate_limit") != std::string::npos ||
              lt.find("overloaded") != std::string::npos ||
@@ -274,7 +289,7 @@ pike::Error ClassifyProviderError(long http_status, std::string_view body,
       err_obj = FindObj(root.At(0), "error");
     }
     if (err_obj) {
-      context_overflow = err_obj.GetString("code") == kContextLengthExceeded;
+      context_overflow = IsContextOverflow(err_obj);
       err_msg = FindStr(err_obj, "message").value_or("");
       if (const auto s =
               FirstNonEmptyStr(err_obj, {"code", "type", "status"})) {
@@ -669,7 +684,7 @@ class OpenAiChatDecoder {
                                 ParseFinishReason(*fr));
           terminal_.Emit(fr);
           FlushPendingReasoningDetails();
-          PIKE_TRY(FlushToolCalls());
+          PIKE_TRY(FlushToolCalls(reason));
           Emit(StreamFinished{.reason = reason,
                               .response_model = response_model_});
         }
@@ -689,14 +704,14 @@ class OpenAiChatDecoder {
     const std::string_view type = err.GetString("type").value_or("");
     ErrorCode mapped = type == "server_error" ? ErrorCode::kUpstreamServerError
                                               : ErrorCode::kUpstreamBadRequest;
-    constexpr std::array<std::pair<std::string_view, ErrorCode>, 6> kErrs = {{
-        {kContextLengthExceeded, ErrorCode::kContextLengthExceeded},
+    constexpr std::array<std::pair<std::string_view, ErrorCode>, 5> kErrs = {{
         {"invalid_api_key", ErrorCode::kAuthError},
         {"rate_limit_exceeded", ErrorCode::kRateLimited},
         {"slow_down", ErrorCode::kRateLimited},
         {"insufficient_quota", ErrorCode::kUpstreamBadRequest},
         {"credit_balance_exhausted", ErrorCode::kUpstreamBadRequest},
     }};
+    if (IsContextOverflow(err)) mapped = ErrorCode::kContextLengthExceeded;
     for (const auto& [k, v] : kErrs) {
       if (code == k) mapped = v;
     }
@@ -950,8 +965,11 @@ class OpenAiChatDecoder {
     return pike::Ok();
   }
 
-  pike::Status FlushToolCalls() {
+  pike::Status FlushToolCalls(FinishReason reason) {
     for (auto& [_, p] : pending_tools_) {
+      // Keep the fragment as evidence when the output limit cut it short.
+      // Session records the call as not started and stops the run.
+      if (reason == FinishReason::kLength) continue;
       if (p.arguments.empty()) p.arguments = "{}";
       if (!pike::json::ParseDoc(p.arguments)) {
         return pike::Fail(pike::ErrorCode::kParseError,

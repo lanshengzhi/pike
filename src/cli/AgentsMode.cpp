@@ -40,6 +40,8 @@ std::string_view AgentStatusName(pike::agents::AgentStatus status) {
       return "error";
     case pike::agents::AgentStatus::kAborted:
       return "aborted";
+    case pike::agents::AgentStatus::kTruncated:
+      return "truncated";
   }
   return "error";
 }

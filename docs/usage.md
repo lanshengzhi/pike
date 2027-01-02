@@ -56,7 +56,7 @@ Keep stdout separate from stderr, which carries print diagnostics and warnings. 
 | `1` | Failed or aborted run, JSON output error or final answer truncated by the model's output limit. Text mode prints any truncated answer. |
 | `2` | Invalid invocation, unreadable input or startup failure |
 
-With `--mode json`, read the initial `snapshot` and subsequent `patch` events through EOF. For each admitted prompt, match `patch.turn_id` and look for `patch.kind` equal to `run_finished`. Its `outcome` is `completed`, `aborted` or `error`. `finish_reason` describes how model generation ended. Even a completed run can report `length`. A text delta alone gives no completion guarantee.
+With `--mode json`, read the initial `snapshot` and subsequent `patch` events through EOF. For each admitted prompt, match `patch.turn_id` and look for `patch.kind` equal to `run_finished`. Its `outcome` is `completed`, `aborted`, `truncated` or `error`. A reply that reaches the output limit reports `truncated` with `finish_reason` set to `length`. A text delta alone gives no completion guarantee.
 
 To estimate usage for this invocation, take the latest `turn_telemetry_updated` patch carrying `turn_telemetry.billed_usage` for each new turn ID. Exclude earlier history and repeated totals. Context occupancy describes the latest eligible call. Check `cost_source` for estimates. Missing usage or `has_known_cost: false` leaves the charge unknown.
 
@@ -67,7 +67,7 @@ printf '%s\n' '{"id":"a","prompt":"Say hello"}' '{"id":"b","prompt":"Say goodbye
   PIKE_PROVIDER=mock pike --mode agents --max-concurrency 2
 ```
 
-Use a unique nonempty `id` and a `prompt` per task. Optional `cwd` and `model` override the defaults. Pike reads to EOF, runs separate in-memory sessions and emits `agent_result` lines after the batch drains. Match by `id` and check each `status`, `text`, `usage` and optional `error`. Invalid input exits `2`. Any failed or aborted task makes the batch exit `1`.
+Use a unique nonempty `id` and a `prompt` per task. Optional `cwd` and `model` override the defaults. Pike reads to EOF, runs separate in-memory sessions and emits `agent_result` lines after the batch drains. Match by `id` and check each `status`, `text`, `usage` and optional `error`. Invalid input exits `2`. Any failed, aborted or truncated task makes the batch exit `1`.
 
 For live control, start `pike --mode host`, send `initialize` and follow the [Host Protocol](host-protocol.md). A successful prompt response acknowledges submission. Watch events for completion and answer interaction requests on the same connection.
 

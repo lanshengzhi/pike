@@ -383,7 +383,8 @@ pike::Result<std::string> ExtractAndValidateJsonReply(std::string_view raw) {
 
 bool IsHttp400OrBadRequest(const pike::Error& err) noexcept {
   return err.sys_or_http_code == 400 ||
-         err.code == pike::ErrorCode::kUpstreamBadRequest;
+         (err.sys_or_http_code == 0 &&
+          err.code == pike::ErrorCode::kUpstreamBadRequest);
 }
 
 bool LooksLikeMediaRejection(const pike::Error& err) {

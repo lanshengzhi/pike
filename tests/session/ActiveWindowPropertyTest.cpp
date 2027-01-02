@@ -324,8 +324,7 @@ class Run {
   void Submit(const SessionCommand& command) {
     if (const auto done = session_->Submit(command); !done) {
       if (std::holds_alternative<CompactSession>(command) &&
-          done.error().code == ErrorCode::kContextLengthExceeded &&
-          done.error().message.contains("no safe cut")) {
+          done.error().code == ErrorCode::kContextLengthExceeded) {
         return;
       }
       Fail("command failed: " + done.error().message);

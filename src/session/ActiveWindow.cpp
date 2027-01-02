@@ -44,11 +44,11 @@ ActiveWindow ConversationHistory::ResolveActiveWindow(
       window.kept_count = window.records.size();
       continue;
     }
+    const auto& turn_id = branch[i]->turn_id;
     window.records.push_back(
         {.id = branch[i]->id,
          .record = branch[i]->record.get(),
-         .turn_id = branch[i]->turn_id ? std::string_view{*branch[i]->turn_id}
-                                       : std::string_view{}});
+         .turn_id = turn_id ? std::string_view{*turn_id} : std::string_view{}});
   }
   for (const ConversationRecord& record : staged) {
     window.records.push_back({.id = {}, .record = &record});

@@ -25,6 +25,7 @@ enum class AgentStatus : std::uint8_t {
   kCompleted = 0,
   kError,
   kAborted,
+  kTruncated,
 };
 
 struct AgentResult {

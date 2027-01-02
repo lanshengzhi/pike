@@ -329,6 +329,24 @@ TEST_CASE(
     CHECK(captured_bodies.size() == 1U);
   }
 
+  SUBCASE("HTTP 413 does not resend a text-only prompt") {
+    const std::string png = pike::test::MakeMinimalPng(4, 4);
+    const auto data = pike::Base64Encode(
+        {reinterpret_cast<const std::uint8_t*>(png.data()), png.size()});
+    queue.push_back(
+        {.status = 413,
+         .status_text = "Payload Too Large",
+         .chunks = {R"({"error":{"message":"request too large"}})"}});
+    queue.push_back(MakeOpenAiChatSse("unexpected retry"));
+    GenerateTextRequest req{.prompt = "Summarize this screenshot"};
+    req.attachments = {{.data = data, .filename = "image.png"}};
+    const auto res =
+        RunGenerateSync(loop, std::move(req), {.shared_runtime = &rt});
+    REQUIRE_FALSE(res.has_value());
+    CHECK(res.error().sys_or_http_code == 413);
+    CHECK(captured_bodies.size() == 1U);
+  }
+
   SUBCASE("attachments path/inline dedup and HTTP 400 text-only retry") {
     pike::test::TempDir tmp;
     const std::string png = pike::test::MakeMinimalPng(4, 4);
@@ -495,17 +513,17 @@ TEST_CASE("GenerateCommand: standalone pike generate --json E2E") {
 }
 
 TEST_CASE("GenerateCommand: length preserves the partial reply and usage") {
-  pike::test::IsolatedCliEnv cli;
-  const auto path = cli.Root() + "/reply.sse";
+  pike::test::TempDir tmp;
+  const auto path = tmp.Path() + "/reply.sse";
   pike::test::WriteFile(
       path,
       R"(data: {"choices":[{"delta":{"content":"partial"},"finish_reason":"length"}],"usage":{"prompt_tokens":10,"completion_tokens":4,"total_tokens":14}})"
       "\n\ndata: [DONE]\n\n");
-  auto env = cli.Env();
-  env.push_back("PIKE_PROVIDER=mock");
-  env.push_back("PIKE_MOCK_SSE=" + path);
+  const std::vector<std::string> env = {
+      "PATH=/usr/bin:/bin", "PIKE_AGENT_DIR=" + tmp.Path() + "/agent",
+      "PIKE_PROVIDER=mock", "PIKE_MOCK_SSE=" + path};
   const auto result = pike::test::RunPike(
-      {"generate", "--json", "--prompt", "question"}, env, cli.Root());
+      {"generate", "--json", "--prompt", "question"}, env, tmp.Path());
   CHECK(result.exit_code == 1);
   const auto doc = pike::json::ParseDoc(result.stdout_text);
   REQUIRE(doc.has_value());

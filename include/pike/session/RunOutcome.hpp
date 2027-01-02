@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string_view>
 
 namespace pike::session {
 
@@ -12,5 +13,20 @@ enum class RunOutcome : std::uint8_t {
   kError,
   kTruncated,
 };
+
+[[nodiscard]] constexpr std::string_view RunOutcomeName(
+    RunOutcome outcome) noexcept {
+  switch (outcome) {
+    case RunOutcome::kCompleted:
+      return "completed";
+    case RunOutcome::kAborted:
+      return "aborted";
+    case RunOutcome::kError:
+      return "error";
+    case RunOutcome::kTruncated:
+      return "truncated";
+  }
+  return "error";
+}
 
 }  // namespace pike::session

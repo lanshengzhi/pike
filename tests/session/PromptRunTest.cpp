@@ -1050,7 +1050,7 @@ TEST_CASE(
   for (const auto& record : tool_recs) {
     CHECK_FALSE(record.success);
     CHECK(record.effect == ToolEffect::kNotStarted);
-    CheckHas(record.content, "output token limit");
+    CHECK_FALSE(record.error_message.empty());
   }
 }
 

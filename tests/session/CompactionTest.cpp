@@ -116,7 +116,26 @@ TEST_CASE("Compaction: overflow on the first prompt has no safe cut") {
   CHECK(Boundaries(c->Snapshot()).empty());
   REQUIRE_FALSE(result.has_value());
   CHECK(result.error().code == ErrorCode::kContextLengthExceeded);
-  CheckHas(result.error().message, "no safe cut");
+  CHECK_FALSE(result.error().message.empty());
+}
+
+TEST_CASE(
+    "Compaction: a known window too small for the summary stops recovery") {
+  SessionTestFixture f;
+  auto rt = ModelRuntime::CreateMock({
+      .turns = {TextTurn("old answer"),
+                ErrorTurn(ErrorCode::kContextLengthExceeded, "too long"),
+                TextTurn("unexpected summary"), TextTurn("unexpected retry")},
+      .models = {{.id = "small", .provider = "mock", .context_window = 32}},
+  });
+  auto c = OpenInMemorySession(f.loop, rt, f.pipeline, "small-window",
+                               {.model = "small", .provider = "mock"});
+  REQUIRE(PromptSync(f.loop, *c, "old question").has_value());
+  const auto result = PromptSync(f.loop, *c, "new question");
+  CHECK(rt.Inference().RecordedRequests().size() == 2);
+  CHECK(Boundaries(c->Snapshot()).empty());
+  REQUIRE_FALSE(result.has_value());
+  CHECK(result.error().code == ErrorCode::kContextLengthExceeded);
 }
 
 TEST_CASE("Compaction: failed input stays visible across a later prompt") {
