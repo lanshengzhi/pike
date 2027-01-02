@@ -48,6 +48,7 @@ constexpr std::size_t kMaxDrainPerDispatchBytes = std::size_t{64} * 1024;
 // confirmation arrives in microseconds; exceeding it means the child was
 // stopped before exec and the spawn is abandoned.
 constexpr std::chrono::seconds kExecConfirmTimeout{10};
+constexpr EventLoop::Milliseconds kMaxPipeDrain{200};
 
 // RAII owner for a freshly created pipe. Every Spawn setup exit (success,
 // exec failure, registration failure) is a normal scope exit, so the
@@ -152,16 +153,45 @@ int OpenPidfd(pid_t pid) noexcept {
 #endif
 }
 
-// The spawned child is a session and process-group leader (setsid), so a
-// negative pid signals the whole group: forked grandchildren die with it.
-// A child signalled in its pre-setsid window has no group of its own yet,
-// so the group signal misses with ESRCH and the direct signal to the
-// leader must finish the job; it is a harmless no-op once the child is
-// already gone.
-void SignalProcessGroup(pid_t pid, int sig) noexcept {
-  if (::kill(-pid, sig) != 0 && errno == ESRCH) {
-    (void)::kill(pid, sig);
+// Observe the original child through its pidfd. WNOWAIT keeps the leader's
+// PID and group ID reserved until the last signal has been sent.
+int WaitForExit(int pidfd, siginfo_t& info, int flags) noexcept {
+  int result = 0;
+  do {
+    result = ::waitid(P_PIDFD, static_cast<id_t>(pidfd), &info,
+                      WEXITED | WNOHANG | flags);
+  } while (result < 0 && errno == EINTR);
+  return result;
+}
+
+bool SignalProcessGroup(pid_t pid, int sig, int pidfd = -1) noexcept {
+  siginfo_t info{};
+  if (pidfd >= 0) {
+    if (WaitForExit(pidfd, info, WNOWAIT) != 0 && errno != EAGAIN) return false;
+    // Linux 6.9 added PIDFD_SIGNAL_PROCESS_GROUP. This targets the original
+    // group even if another waiter races with the ownership check.
+    constexpr unsigned int kProcessGroup = 1U << 2;
+    if (::syscall(SYS_pidfd_send_signal, pidfd, sig, nullptr, kProcessGroup) ==
+        0) {
+      return true;
+    }
+    if (errno != EINVAL && errno != ESRCH) return false;
+    if (errno == ESRCH && info.si_pid != 0) return false;
+    if (errno == EINVAL && ::kill(-pid, sig) == 0) return true;
+    // Before setsid the child has no group of its own yet.
+    if (info.si_pid == 0 && errno == ESRCH) {
+      (void)::syscall(SYS_pidfd_send_signal, pidfd, sig, nullptr, 0U);
+    }
+    return false;
   }
+  // Setup failed before a pidfd was available. The spawning thread is the
+  // sole waiter and still owns the child until the cleanup handoff.
+  if (::waitid(P_PID, static_cast<id_t>(pid), &info,
+               WEXITED | WNOHANG | WNOWAIT) != 0)
+    return false;
+  if (::kill(-pid, sig) == 0) return true;
+  if (errno == ESRCH && info.si_pid == 0) (void)::kill(pid, sig);
+  return false;
 }
 
 void KillProcessGroup(pid_t pid) noexcept { SignalProcessGroup(pid, SIGKILL); }
@@ -253,10 +283,9 @@ class TimedReaper : public std::enable_shared_from_this<TimedReaper> {
   bool done_{false};
 };
 
-// Reactor-owned reaper for one child process. The reaper registers its
-// pidfd with the loop and reaps the child with WNOHANG when the pidfd
-// becomes readable, so the reactor thread never blocks in waitpid. The
-// child record and the fd registration each hold a shared_ptr: when the
+// Observe pidfd readiness without consuming the leader's wait status until
+// the last possible group signal. Detached reapers consume it on readiness.
+// The child record and the fd registration each hold a shared_ptr: when the
 // driver dies first, the registration keeps the reaper alive and the reap
 // still completes on a later dispatch. A reaper created without a hook is
 // fire-and-forget (failed-spawn cleanup); one with a hook notifies the
@@ -289,13 +318,8 @@ class ReapEntry {
       : loop_(loop), pid_(pid), pidfd_(pidfd) {}
 
   ~ReapEntry() {
-    // Runs either after self-deregistration (nothing left) or while the
-    // loop registry is tearing down (~EventLoop destroys the captured
-    // callback); touching the registry here would be a use-after-free, so
-    // only the descriptor is closed and an already-exited child is reaped.
-    // Every handoff SIGKILLs the child, so one missed here still dies
-    // promptly and is reaped by init once this process exits.
-    (void)pidfd_.Close();
+    // The registry is tearing down or the watch was already removed.
+    // Only a nonblocking reap is safe here.
     ReapBestEffort();
   }
 
@@ -304,45 +328,44 @@ class ReapEntry {
   ReapEntry(ReapEntry&&) = delete;
   ReapEntry& operator=(ReapEntry&&) = delete;
 
-  [[nodiscard]] bool Reaped() const noexcept { return reaped_; }
-  [[nodiscard]] int WaitStatus() const noexcept { return wait_status_; }
+  [[nodiscard]] bool Observed() const noexcept { return observed_; }
 
-  // ProcDriver's destructor clears the hook so a reap that completes after
-  // the driver's death can never call back into it.
-  void ClearHook() noexcept { hook_ = nullptr; }
+  bool SignalGroup(int sig) const noexcept {
+    return !reaped_ && SignalProcessGroup(pid_, sig, pidfd_.Get());
+  }
+
+  siginfo_t Reap() noexcept {
+    ReapBestEffort();
+    return status_;
+  }
+
+  void Detach() noexcept {
+    hook_ = nullptr;
+    if (observed_) ReapBestEffort();
+  }
 
  private:
   void OnReady() {
-    int status = 0;
-    const pid_t reaped = waitpid(pid_, &status, WNOHANG);
-    if (reaped == pid_) {
-      ReapedCleanup(status);
+    siginfo_t info{};
+    if (WaitForExit(pidfd_.Get(), info, WNOWAIT) != 0) {
+      if (errno != ECHILD) return;
+      reaped_ = true;
+    } else if (info.si_pid == 0) {
       return;
     }
-    if (reaped < 0 && errno == ECHILD) {
-      // Someone else reaped the child (e.g. a harness waitpid): the exit
-      // status is lost, but the registration must still be released.
-      ReapedCleanup(-1);
-      return;
-    }
-    // The exit is not complete yet (a SIGKILLed child can take its time);
-    // the level-triggered pidfd redelivers readiness.
-  }
-
-  void ReapedCleanup(int status) {
-    reaped_ = true;
-    wait_status_ = status;
+    observed_ = true;
     if (pidfd_.Valid()) {
-      // Deregister before the hook: the hook may finalize the operation
-      // and release the last owner of this entry.
+      // Stop readiness notifications, but keep the pidfd for signaling and
+      // final reaping even if this callback releases the driver.
       (void)loop_.RemoveFd(pidfd_.Get());
-      (void)pidfd_.Close();
     }
     // Run the hook last, moved to a local so it outlives a `this` released
     // by the callback.
     Hook hook = std::move(hook_);
     if (hook) {
       hook();
+    } else {
+      ReapBestEffort();
     }
   }
 
@@ -350,17 +373,11 @@ class ReapEntry {
     if (reaped_) {
       return;
     }
-    int status = 0;
-    pid_t reaped = 0;
-    do {
-      reaped = waitpid(pid_, &status, WNOHANG);
-    } while (reaped < 0 && errno == EINTR);
-    if (reaped == pid_) {
+    if (WaitForExit(pidfd_.Get(), status_, 0) == 0) {
+      reaped_ = status_.si_pid != 0;
+    } else if (errno == ECHILD) {
       reaped_ = true;
-      wait_status_ = status;
-    } else if (reaped < 0 && errno == ECHILD) {
-      reaped_ = true;
-      wait_status_ = -1;
+      status_ = {};
     }
     // Still exiting: left for init to reap after this process exits.
   }
@@ -368,8 +385,9 @@ class ReapEntry {
   EventLoop& loop_;
   pid_t pid_;
   UniqueFd pidfd_;
+  bool observed_{false};
   bool reaped_{false};
-  int wait_status_{-1};
+  siginfo_t status_{};
   Hook hook_{};
 };
 
@@ -430,6 +448,24 @@ Error MakeExecFailedError(std::string_view executable, int exec_status) {
 
 }  // namespace
 
+std::string ProcDriver::Outcome::DescribeStatus() const {
+  switch (reason) {
+    case ExitReason::kExited:
+      return "exited with code " + std::to_string(exit_code);
+    case ExitReason::kSignaled:
+      return "terminated by signal " + std::to_string(term_signal);
+    case ExitReason::kTimeout:
+      return "timed out";
+    case ExitReason::kCancelled:
+      return "was cancelled";
+    case ExitReason::kSpawnFailed:
+      return SpawnError().message;
+    case ExitReason::kUnknown:
+      return "exit status is unknown";
+  }
+  return "exit status is unknown";
+}
+
 Error ProcDriver::Outcome::SpawnError(std::string_view fallback_prefix) const {
   Error err = spawn_error.value_or(MakeError(
       ErrorCode::kSubprocessFailed,
@@ -481,6 +517,7 @@ struct ProcDriver::Child {
   bool termination_started{false};
   bool sigkill_sent{false};
   bool orphaned_pipe{false};
+  bool orphaned_group_signaled{false};
   bool spawn_failed{false};
   int exec_errno{0};
   std::optional<Error> spawn_error{};
@@ -493,16 +530,8 @@ ProcDriver::~ProcDriver() {
   lifetime_.Invalidate();
   for (auto& [op, child] : children_) {
     (void)op;
-    if (child->reaper) {
-      // The pidfd registration stays with the loop: the reaper reaps the
-      // child on a later dispatch even though this driver is gone. Clear
-      // the hook so the reap can never call back into the dead driver.
-      child->reaper->ClearHook();
-    }
-    if (!child->sigkill_sent) {
-      child->sigkill_sent = true;
-      KillProcessGroup(child->pid);
-    }
+    if (!child->sigkill_sent) child->reaper->SignalGroup(SIGKILL);
+    child->reaper->Detach();
   }
   // Destroying each Child cancels all ScopedLoopTimers and unregisters and
   // closes all WatchedFds before returning. Destruction never waits for a
@@ -879,12 +908,14 @@ Result<OpId> ProcDriver::Spawn(std::vector<std::string> argv,
   child->on_exit = std::move(on_exit);
 
   auto fail_spawn = [&](Error error) -> Result<OpId> {
-    KillProcessGroup(pid);
     if (child->reaper) {
+      child->reaper->SignalGroup(SIGKILL);
       // The pidfd registration stays live in the loop but detached from
       // this op: the reactor reaps the killed child on a later dispatch
       // without ever calling back into a driver that rejected the spawn.
-      child->reaper->ClearHook();
+      child->reaper->Detach();
+    } else {
+      KillProcessGroup(pid);
     }
     child.reset();
     loop_.Complete(op);
@@ -971,7 +1002,7 @@ Result<std::size_t> ProcDriver::WriteStdin(OpId op, std::string_view data) {
           child.spawn_failed = true;
           child.exec_errno = exec_status;
           child.spawn_error = err;
-          if (child.reaper && child.reaper->Reaped()) {
+          if (child.reaper && child.reaper->Observed()) {
             ScheduleDeferredFinish(op, child);
           }
           return std::unexpected(std::move(err));
@@ -1180,26 +1211,17 @@ void ProcDriver::BeginTermination(OpId op, ExitReason reason) noexcept {
   child.pending_reason = reason;
   child.deadline_timer.Reset();
   child.orphan_drain_timer.Reset();
-  if (child.state == ChildState::kConfirmingExec) {
-    AbortConfirmingPipesAndTimers(op, child);
-    if (child.reaper && child.reaper->Reaped()) {
-      // Defer completion onto the next reactor tick so Cancel() never
-      // synchronously re-enters ExitCallback on the caller's stack.
-      ScheduleDeferredFinish(op, child);
-    }
-    return;
-  }
-  // Signal even when the leader was already reaped: orphaned group members
-  // (which inherited the pipes) stay alive and must not outlive the op.
+  CloseChildStdin(op);
+  child.exec_confirm_timer.Reset();
   if (child.config.termination_grace > EventLoop::Milliseconds{0}) {
-    SignalProcessGroup(child.pid, SIGTERM);
+    child.reaper->SignalGroup(SIGTERM);
     child.grace_timer.ScheduleAfter(child.config.termination_grace,
                                     [this, op] { OnGraceExpired(op); });
   } else {
     child.sigkill_sent = true;
-    KillProcessGroup(child.pid);
+    child.reaper->SignalGroup(SIGKILL);
   }
-  TryFinish(op);
+  if (child.reaper->Observed()) ScheduleDeferredFinish(op, child);
 }
 
 void ProcDriver::OnGraceExpired(OpId op) {
@@ -1210,7 +1232,7 @@ void ProcDriver::OnGraceExpired(OpId op) {
   Child& child = *it->second;
   if (!child.sigkill_sent) {
     child.sigkill_sent = true;
-    KillProcessGroup(child.pid);
+    child.reaper->SignalGroup(SIGKILL);
   }
   TryFinish(op);
 }
@@ -1220,11 +1242,12 @@ void ProcDriver::OnOrphanPipeDrainExpired(OpId op) {
   if (it == children_.end()) {
     return;
   }
-  if (it->second->termination_started || it->second->spawn_failed ||
-      (it->second->out_eof && it->second->err_eof)) {
+  if (it->second->out_eof && it->second->err_eof) {
     TryFinish(op);
     return;
   }
+
+  const auto weak = lifetime_.Weak();
 
   // Perform one final non-blocking drain pass before closing the pipe(s) so
   // any bytes buffered by the exiting shell or descendant before expiry are
@@ -1232,6 +1255,7 @@ void ProcDriver::OnOrphanPipeDrainExpired(OpId op) {
   // callbacks may cancel or finalize the operation.
   if (!it->second->out_eof && it->second->out_read.Valid()) {
     DrainStream(op, Stream::kStdout);
+    if (!weak.Alive()) return;
     it = children_.find(op);
     if (it == children_.end()) {
       return;
@@ -1239,6 +1263,7 @@ void ProcDriver::OnOrphanPipeDrainExpired(OpId op) {
   }
   if (!it->second->err_eof && it->second->err_read.Valid()) {
     DrainStream(op, Stream::kStderr);
+    if (!weak.Alive()) return;
     it = children_.find(op);
     if (it == children_.end()) {
       return;
@@ -1246,15 +1271,15 @@ void ProcDriver::OnOrphanPipeDrainExpired(OpId op) {
   }
 
   Child& child = *it->second;
-  if (child.termination_started || child.spawn_failed ||
+  // A callback may have started a new grace period during this drain.
+  if ((child.termination_started && !child.sigkill_sent) ||
       (child.out_eof && child.err_eof)) {
-    TryFinish(op);
     return;
   }
 
   if (!child.sigkill_sent) {
     child.sigkill_sent = true;
-    KillProcessGroup(child.pid);
+    child.orphaned_group_signaled = child.reaper->SignalGroup(SIGKILL);
   }
   child.orphaned_pipe = true;
   child.out_read.Close();
@@ -1325,7 +1350,7 @@ void ProcDriver::OnExecConfirmTimeout(OpId op) {
 void ProcDriver::AbortConfirmingPipesAndTimers(OpId op, Child& child) noexcept {
   child.exec_confirm_timer.Reset();
   child.deadline_timer.Reset();
-  child.grace_timer.Reset();
+  if (!child.termination_started) child.grace_timer.Reset();
   child.orphan_drain_timer.Reset();
   child.exec_read.Close();
   child.out_read.Close();
@@ -1334,9 +1359,9 @@ void ProcDriver::AbortConfirmingPipesAndTimers(OpId op, Child& child) noexcept {
   child.out_eof = true;
   child.err_eof = true;
   child.state = ChildState::kRunning;
-  if (!child.sigkill_sent) {
+  if (!child.termination_started && !child.sigkill_sent) {
     child.sigkill_sent = true;
-    KillProcessGroup(child.pid);
+    child.reaper->SignalGroup(SIGKILL);
   }
 }
 
@@ -1355,9 +1380,11 @@ void ProcDriver::FailExecConfirmation(OpId op, int err_no, Error error) {
   }
   Child& child = *it->second;
   AbortConfirmingPipesAndTimers(op, child);
-  child.spawn_failed = true;
-  child.exec_errno = err_no;
-  child.spawn_error = std::move(error);
+  if (!child.termination_started) {
+    child.spawn_failed = true;
+    child.exec_errno = err_no;
+    child.spawn_error = std::move(error);
+  }
   TryFinish(op);
 }
 
@@ -1484,19 +1511,18 @@ void ProcDriver::TryFinish(OpId op) {
   }
   Child& child = *it->second;
   if (child.state != ChildState::kRunning || !child.reaper ||
-      !child.reaper->Reaped()) {
+      !child.reaper->Observed() ||
+      (child.termination_started && !child.sigkill_sent)) {
     return;
   }
   if (child.out_eof && child.err_eof) {
     Finalize(op);
     return;
   }
-  if (!child.termination_started && !child.spawn_failed &&
-      !child.orphaned_pipe &&
-      child.config.orphan_pipe_drain_window.has_value() &&
-      !child.orphan_drain_timer.Active()) {
-    const EventLoop::Milliseconds delay = std::max(
-        EventLoop::Milliseconds{0}, *child.config.orphan_pipe_drain_window);
+  if (!child.orphan_drain_timer.Active()) {
+    const auto delay = std::clamp(
+        child.config.orphan_pipe_drain_window.value_or(kMaxPipeDrain),
+        EventLoop::Milliseconds{0}, kMaxPipeDrain);
     child.orphan_drain_timer.ScheduleAfter(
         delay, [this, op] { OnOrphanPipeDrainExpired(op); });
   }
@@ -1521,23 +1547,22 @@ void ProcDriver::Finalize(OpId op) {
   outcome.stdout_truncated = child->out_truncated;
   outcome.stderr_truncated = child->err_truncated;
   outcome.orphaned_pipe = child->orphaned_pipe;
-  // The reaper already released the pidfd when it stored the status.
-  const int wait_status = child->reaper ? child->reaper->WaitStatus() : -1;
+  outcome.orphaned_group_signaled = child->orphaned_group_signaled;
+  const siginfo_t status = child->reaper->Reap();
   if (child->spawn_failed) {
     outcome.reason = ExitReason::kSpawnFailed;
     outcome.exec_errno = child->exec_errno;
     outcome.spawn_error = std::move(child->spawn_error);
   } else if (child->termination_started) {
     outcome.reason = child->pending_reason;
-  } else if (wait_status >= 0 && WIFEXITED(wait_status)) {
+  } else if (status.si_code == CLD_EXITED) {
     outcome.reason = ExitReason::kExited;
-    outcome.exit_code = WEXITSTATUS(wait_status);
-  } else if (wait_status >= 0 && WIFSIGNALED(wait_status)) {
+    outcome.exit_code = status.si_status;
+  } else if (status.si_code == CLD_KILLED || status.si_code == CLD_DUMPED) {
     outcome.reason = ExitReason::kSignaled;
-    outcome.term_signal = WTERMSIG(wait_status);
+    outcome.term_signal = status.si_status;
   } else {
-    outcome.reason = ExitReason::kExited;
-    outcome.exit_code = -1;
+    outcome.reason = ExitReason::kUnknown;
   }
 
   ExitCallback on_exit = std::move(child->on_exit);

@@ -36,10 +36,9 @@ OFFLOAD_POOL_ALLOWED_THREAD_HEADERS = frozenset({'thread', 'mutex', 'condition_v
 _CORE_CHAIN = ('support', 'config', 'ai', 'tools', 'session', 'frontend')
 LAYER_ALLOWED_PIKE_SUBDIRS = {
     **{layer: frozenset(_CORE_CHAIN[:i + 1]) for i, layer in enumerate(_CORE_CHAIN)},
-    'agents': frozenset((*_CORE_CHAIN, 'agents')),
-    'cli': frozenset((*_CORE_CHAIN, 'agents', 'cli')),
+    'cli': frozenset((*_CORE_CHAIN, 'cli')),
     'tui': frozenset((*_CORE_CHAIN, 'tui')),
-    'app': frozenset((*_CORE_CHAIN, 'agents', 'cli', 'tui')),
+    'app': frozenset((*_CORE_CHAIN, 'cli', 'tui')),
 }
 PUBLIC_HEADER_FORBIDDEN_PIKE_SUBDIRS = {'ai': frozenset({'config'})}
 TUI_ONLY_THIRD_PARTY_HEADERS = frozenset({'md4c.h', 'utf8proc.h'})
@@ -70,7 +69,7 @@ FILE_LINE_BUDGETS = {
     'src/tools/BuiltinSearchTools.cpp': 2400,
     'src/tools/CodemodeExecutor.cpp': 2100,
     'src/tools/McpHost.cpp': 2500,
-    'src/tools/ReadText.cpp': 2600,
+    'src/tools/ReadText.cpp': 2500,
     'src/tui/OverlayEngine.cpp': 3200,
     'src/tui/ToolRenderers.cpp': 2300,
     'src/tui/TuiCommands.cpp': 2200,
@@ -339,7 +338,7 @@ RULES = {
         re.compile(r'\bRunUntil\b'),
         'forbidden EventLoop::RunUntil call in core layer '
         '(co_await pike::Task<T> instead; RunUntil is confined to outer '
-        'CLI/agents/test boundaries that drive sessions, not to library layers)',
+        'CLI/test boundaries that drive sessions, not to library layers)',
         prefixes=_CORE_PREFIXES, exempt=('src/support/EventLoop.cpp', 'include/pike/support/EventLoop.hpp'),
         needles=('RunUntil',),
     ),

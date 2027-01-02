@@ -82,7 +82,7 @@ bool QuestionPrompt::Follow(const pike::session::ReadModelBase& base) {
   id_ = open->interaction_id;
   request_ =
       std::get<pike::session::McpElicitationInteraction>(open->payload).request;
-  auto fields = ParseElicitationForm(request_.requested_schema_json);
+  auto fields = tools::ParseElicitationForm(request_.requested_schema_json);
   if (fields.has_value()) {
     fields_ = std::move(*fields);
     actions_.push_back(Action::kAccept);
@@ -120,7 +120,7 @@ std::optional<pike::session::ResolveInteraction> QuestionPrompt::Accept() {
     }
   }
   return Answer(McpElicitationAction::kAccept,
-                EncodeElicitationContent(fields_));
+                tools::EncodeElicitationContent(fields_));
 }
 
 void QuestionPrompt::EditField(ElicitationField& field, const InputEvent& event,

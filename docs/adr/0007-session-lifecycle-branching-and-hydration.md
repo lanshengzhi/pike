@@ -12,6 +12,8 @@ A Turn ID ties the records of one Prompt Run together across model calls and too
 
 A branch switch appends a Branch Head so reopening restores the selected ancestry, including a return to the root before Session Genesis. This keeps the Session Locator stable and preserves other branches. Replay recovers branch state such as preferences and the Script Store. Moving the cursor cannot undo file changes or other external effects.
 
+The latest explicit rename supplies the name for the whole session, regardless of the selected ancestry. Listing, search and live views agree even when the cursor returns to the root. On reopening a compacted session, Pike reads the Turn IDs from the active ancestry before deferring older record bodies. This lets a host identify retained Prompt Runs on the first snapshot and request the content later. See [L2 Q39 and Q42](https://github.com/lanshengzhi/pike/issues/224#issuecomment-8193135491).
+
 Context Compaction changes what the model sees while preserving the tree. A Compaction Boundary identifies the first retained record because a count can drift as records arrive during summarization or a fork omits labels. If that ID matches no earlier record, the Active Window keeps nothing before the boundary. A [scoped projection](0003-host-protocol-and-daemon-attachment.md) can omit committed records, so the session resolves cuts against history even when a client requests only metadata.
 
 ## Recovery and pending input

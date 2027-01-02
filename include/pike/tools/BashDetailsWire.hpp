@@ -28,6 +28,7 @@ struct BashDetailsWire {
   std::uint64_t wall_time_ms{0};
   std::optional<std::uint64_t> timeout_ms{};
   bool orphaned_processes_killed{false};
+  std::optional<bool> incomplete_output{};
   bool truncated{false};
   bool binary{false};
   bool lossy{false};
@@ -74,6 +75,7 @@ struct JsonStruct<pike::tools::bash_kernel::BashDetailsWire> {
         Field("wall_time_ms", &T::wall_time_ms),
         Field("timeout_ms", &T::timeout_ms),
         Field("orphaned_processes_killed", &T::orphaned_processes_killed),
+        Field("incomplete_output", &T::incomplete_output),
         Field("truncated", &T::truncated),
         Field("binary", &T::binary),
         Field("lossy", &T::lossy),

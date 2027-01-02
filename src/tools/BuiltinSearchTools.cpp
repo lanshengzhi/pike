@@ -2119,6 +2119,11 @@ std::optional<pike::Error> CheckCommonProcError(
     return pike::MakeError(pike::ErrorCode::kTimeout,
                            std::string{tool_name} + " timed out");
   }
+  if (outcome.reason != pike::ProcDriver::ExitReason::kExited) {
+    return pike::MakeError(
+        pike::ErrorCode::kSubprocessFailed,
+        std::string{tool_name} + " " + outcome.DescribeStatus());
+  }
   return std::nullopt;
 }
 
@@ -2244,7 +2249,9 @@ pike::AsyncOp StartGrep(pike::EventLoop& loop, pike::ProcDriver& procs,
   argv.push_back(params.pattern);
   argv.push_back(is_directory ? "." : search_path);
 
-  pike::ProcDriver::SpawnConfig spawn_cfg{.retain_output = false};
+  pike::ProcDriver::SpawnConfig spawn_cfg{
+      .retain_output = false,
+      .termination_grace = pike::ProcDriver::kShortHelperGrace};
   if (is_directory) spawn_cfg.working_directory = search_path;
 
   struct StreamingRgState {

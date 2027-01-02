@@ -705,7 +705,7 @@ pike::Task<std::optional<std::string>> ExecuteSecretCommandAsync(
                 {.max_output_bytes = std::size_t{64} * 1024U,
                  .retain_output = true,
                  .deadline = pike::EventLoop::Now() + kCommandTimeout,
-                 .termination_grace = std::chrono::milliseconds{200}},
+                 .termination_grace = pike::ProcDriver::kShortHelperGrace},
                 {},
                 [st, on_complete](
                     pike::OpId, const pike::ProcDriver::Outcome& out) mutable {

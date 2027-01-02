@@ -11,6 +11,14 @@ Start with `pike --tools read,grep` to offer only those built-ins, or `pike --to
 
 Tool Selection affects declarations and access through helpers. Execution Policy governs an operation at dispatch. Pike starts local headless runs with full access by default. An approval can cover a single call or grant a scope for the session. Inspect the requested operation and its targets before granting access. Recheck grants when the workspace or an MCP service changes. Project Trust controls which project resources Pike loads. None of these controls confines a shell or an external service at the OS level. Each tool result records a typed `effect` (`not_started`, `definitely_no_effect`, `took_effect` or `unknown`) from actual execution state rather than result text.
 
+## Read text in pages
+
+Use `offset` to select a one-based line or directory entry. For files, `-1` selects the last line. Use `column_offset` to skip Unicode code points on the first selected line, starting at zero. Both coordinates have a maximum magnitude of 2,147,483,647. Pike rejects an explicit zero line offset and a column beyond the line.
+
+A page ends at the first partial line. Follow the displayed continuation or copy `next_read` from the tool details. In Codemode, request `structured: true` and pass `next_offset` and `next_column_offset` as `offset` and `column_offset`. Use zero when the column is absent. Keep the same `limit` and `anchored` options. A nonzero continuation column means the next fragment belongs to the last returned line. Join those fragments without inserting a newline. A cursor at the start of a line means no part of that line was delivered on the previous page.
+
+The `page_stop` and `past_eof` fields distinguish an empty file, a page at EOF and an offset beyond EOF. Both EOF positions return zero lines. A large tail read can omit the total and use a negative continuation offset. If the reverse scan cannot locate the requested line, Pike reports an incomplete scan. Choose a narrower tail range or a forward offset.
+
 ## Inspect MCP services
 
 Run `pike mcp list --offline` to read static configuration without connecting. `pike mcp --help` describes adding a stdio command or Streamable HTTP endpoint, selecting the project file and managing MCP login. A configured stdio service can start a local program. Check the command, endpoint and project source before connecting. `mcp.json` startup validation is covered in [MCP configuration](configuration.md#mcp-configuration); it can refuse Print or `pike --mode host` startup even when server connections would start in the background.
@@ -25,6 +33,10 @@ Use the server's exposure setting to choose how its tools reach the model.
 | `hidden` | Keep the tools out of model use. |
 
 To restrict discovery to one server, use `pike --tools 'read,tool_search,mcp__docs__*'`. Omitting all `mcp__` entries can still leave indirect calls through selected helpers. An exact addition such as `--tools +mcp__docs__lookup` takes effect when the tool registers, including a deferred one. Hidden tools and explicit exclusions take precedence. On resume, Pike reapplies the current built-in selection and restores eligible MCP promotions in recorded order.
+
+`list_mcp_resources` and `list_mcp_resource_templates` report each queried server in name order. The structured `servers` array gives the `server`, its `status` (`ok` or `error`) and any `error` or `nextCursor`. A partial list includes the available records and the failures. If every server fails, the tool fails and an awaited Codemode call throws. To continue, pass the corresponding `server` and `cursor` together. A single-server result also includes `nextCursor` at the top level.
+
+Streamable HTTP reconnects use the last accepted, complete GET event for `Last-Event-ID`. An unfinished event cannot advance the position. For a POST response, Pike waits for the stream to close within the request deadline and at most five seconds after the reply. Duplicate replies, conflicting replies, malformed endings and failed finalization surface as tool failures.
 
 ## Run a script or a Hook
 
@@ -61,6 +73,14 @@ For single-target `write` and `edit`, atomic replacement is the cancellation bou
 - A filesystem stuck past the 2-second settle wait reports `effect` `unknown` with a `Timeout` error that discloses files may have been written. It deliberately does not list files as `unwritten`, because a late in-flight replacement may still land after the report.
 
 Interrupting a Prompt Run still ends that run with an Aborted (`aborted`) `run_finished` outcome; each direct tool result's own `effect` and `success` record what happened to that file. When a Codemode script is interrupted while a nested call is still running, script teardown aborts the script and conservatively aggregates `effect` `unknown` for that unfinished call rather than claiming no effect, while the worker still honors cancellation before publication. Settling unawaited script calls with bounded script-side waits belongs to follow-up work.
+
+## Command Execution
+
+The `bash` tool runs a foreground command. Its optional `timeout` is in seconds. On timeout or interruption Pike sends `SIGTERM` to the process group and sends `SIGKILL` two seconds later, even if the shell exits first. The operator shell uses the same grace period. An interrupted call can return while cleanup continues.
+
+After normal exit or escalation, Pike waits up to 200 ms for output pipes to close. If a writer keeps a pipe open, Pike closes the reader, targets the owned group for cleanup and warns that output may be incomplete. A fully redirected background program can continue after normal exit. A program that leaves the group can survive cleanup.
+
+A command that exits with code 137 reports that code. A command killed by `SIGKILL` reports signal 9. A lost exit status gives an unknown result. A pre-tool Hook with a lost status blocks the call.
 
 ## Output Spill
 

@@ -324,12 +324,9 @@ std::string FormatTrashOutcomeHint(const pike::ProcDriver::Outcome& o) {
     hint = o.spawn_error->message;
   } else if (!o.stderr_data.empty()) {
     hint = FirstLineTrimmed(o.stderr_data);
-  } else if (o.reason == pike::ProcDriver::ExitReason::kTimeout) {
-    hint = "trash timed out";
-  } else if (o.reason == pike::ProcDriver::ExitReason::kSignaled) {
-    hint = "trash killed by signal " + std::to_string(o.term_signal);
-  } else if (o.exit_code != 0) {
-    hint = "trash exited with status " + std::to_string(o.exit_code);
+  } else if (o.reason != pike::ProcDriver::ExitReason::kExited ||
+             o.exit_code != 0) {
+    hint = "trash " + o.DescribeStatus();
   }
   if (hint.size() > 160) hint.resize(160);
   return hint;
@@ -2992,7 +2989,7 @@ void TuiController::DeleteSession(const std::string& path, bool /*all_dirs*/) {
       .max_output_bytes = 4096,
       .retain_output = true,
       .deadline = pike::EventLoop::Now() + pike::EventLoop::Milliseconds{5000},
-      .termination_grace = pike::EventLoop::Milliseconds{250}};
+      .termination_grace = pike::ProcDriver::kShortHelperGrace};
 
   in_flight_delete_paths_.insert(path);
   const auto gen = session_delete_generation_;

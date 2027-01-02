@@ -815,7 +815,9 @@ TEST_CASE("ToolPipeline bash: exec, env isolation, spills, timeout, orphan") {
     const auto to = h.Bash(
         R"({"command":"trap 'echo cleaned; exit 0' TERM; echo armed; sleep 60 >/dev/null 2>&1 & wait","timeout":0.15})",
         "t_coop");
-    CHECK(EventLoop::Now() - t0 < 1500ms);
+    // Q109 requires escalation even after a cooperative leader exits.
+    CHECK(EventLoop::Now() - t0 >= 2s);
+    CHECK(EventLoop::Now() - t0 < 5s);
     CheckFail(to, ErrorCode::kTimeout);
     CHECK(to.error_presentation == TEP::kToolRenderedBody);
     CheckContainsAll(to.content,

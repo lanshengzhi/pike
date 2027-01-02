@@ -204,12 +204,6 @@ TEST_CASE("ParsePikeCli: version, help, subcommands, flags, modes, errors") {
     CHECK(host->runtime.async_mcp_startup);
     CHECK(host->runtime.spec.allow_interactions);
     CHECK_FALSE(host->runtime.prepare_exec_catalog);
-    auto agents =
-        Parse({"pike", "--mode", "agents", "--max-concurrency", "3"}, tty);
-    REQUIRE(agents.has_value());
-    CHECK(agents->action == CliAction::kAgents);
-    CHECK(agents->agent_max_concurrency == 3U);
-    CHECK(agents->runtime.async_mcp_startup);
     CHECK_FALSE(
         Parse({"pike", "--tools", "read,+bash", "hi"}, tty).has_value());
     CHECK_FALSE(Parse({"pike", "--tools", "-mcp__*", "hi"}, tty).has_value());
@@ -302,11 +296,7 @@ TEST_CASE("ParsePikeCli: version, help, subcommands, flags, modes, errors") {
              {"pike", "--mode", "xml"},
              {"pike", "--mode", "rpc"},
              {"pike", "-p", "--mode", "host"},
-             {"pike", "-p", "--mode", "agents"},
              {"pike", "--mode", "host", "hello"},
-             {"pike", "--mode", "agents", "hello"},
-             {"pike", "--max-concurrency", "2"},
-             {"pike", "--mode", "agents", "--max-concurrency", "0"},
              {"pike", "--refresh"},
              {"pike", "--tui-mode", "mini"},
              {"pike", "--tui-mode="},
@@ -423,19 +413,14 @@ TEST_CASE("ParsePikeCli: version, help, subcommands, flags, modes, errors") {
     REQUIRE(forced_off_eq_key.has_value());
     CHECK(forced_off_eq_key->daemon_mode == DaemonRoutingMode::kOff);
 
-    // PIKE_DAEMON is silently ignored on non-routed modes (TUI, --mode agents,
-    // --list-models, subcommands).
+    // PIKE_DAEMON is silently ignored for the TUI, --list-models and
+    // subcommands.
     const CliEnvironment tty_env_on{
         .stdin_tty = true, .stdout_tty = true, .env_daemon = "on"};
     auto tui_env = Parse({"pike"}, tty_env_on);
     REQUIRE(tui_env.has_value());
     CHECK(tui_env->action == CliAction::kTui);
     CHECK(tui_env->daemon_mode == DaemonRoutingMode::kOff);
-
-    auto agents_env = Parse({"pike", "--mode", "agents"}, tty_env_on);
-    REQUIRE(agents_env.has_value());
-    CHECK(agents_env->action == CliAction::kAgents);
-    CHECK(agents_env->daemon_mode == DaemonRoutingMode::kOff);
 
     auto models_env = Parse({"pike", "--list-models"}, tty_env_on);
     REQUIRE(models_env.has_value());
@@ -458,8 +443,6 @@ TEST_CASE("ParsePikeCli: version, help, subcommands, flags, modes, errors") {
     for (const auto& bad : std::vector<std::vector<std::string_view>>{
              {"pike", "--daemon=on"},
              {"pike", "--daemon-key", "k1"},
-             {"pike", "--mode", "agents", "--daemon=on"},
-             {"pike", "--mode", "agents", "--daemon-key", "k1"},
              {"pike", "--list-models", "--daemon=on"},
              {"pike", "--list-models", "--daemon-key", "k1"},
              {"pike", "-p", "--daemon=bogus", "hi"},

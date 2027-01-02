@@ -125,17 +125,6 @@ TEST_CASE("Relative --hooks: daemon start keeps the operator's hooks file") {
   CHECK(files.Hits() == "operator\n");
 }
 
-TEST_CASE("Relative --hooks: an agent task's cwd does not move the file") {
-  TwoHooksFiles files;
-
-  const auto run = files.Run(
-      {"--mode", "agents", "--no-mcp", "--hooks", "hooks.json"}, files.ops,
-      R"({"id":"a","prompt":"hi","cwd":")" + files.repo + "\"}\n");
-  CAPTURE(run.stderr_text);
-  CHECK(run.exit_code == 0);
-  CHECK(files.Hits() == "operator\n");
-}
-
 TEST_CASE("Relative --hooks: resuming a session from another directory") {
   TwoHooksFiles files;
   // PIKE_WORKSPACE would override the directory each run starts in.
