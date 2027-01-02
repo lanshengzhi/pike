@@ -230,6 +230,7 @@ class JsonlSessionStore {
       std::string_view timestamp_iso = {},
       std::string_view workspace_override = {},
       std::string_view file_path_override = {}, std::string_view turn_id = {});
+  [[nodiscard]] Status CheckWritable(std::string_view session_id) const;
   [[nodiscard]] Result<std::string> Append(
       std::string_view session_id, std::string_view parent_id,
       const ConversationRecord& record,
@@ -290,6 +291,8 @@ class JsonlSessionStore {
   [[nodiscard]] Status AppendStoredRecords(
       std::string_view session_id, std::span<const StoredRecord> records);
 
+  // A failed rollback or close leaves the file ahead of the trusted history.
+  std::unordered_set<std::string> uncertain_sessions_{};
   bool persisted_{false};
   std::string session_dir_{};
   std::string cwd_{};
@@ -329,6 +332,7 @@ class ConversationHistory {
     return has_deferred_prefix_;
   }
 
+  [[nodiscard]] Status CheckWritable() const;
   [[nodiscard]] Status EnsurePersistedFile();
   [[nodiscard]] Result<std::string> Append(ConversationRecord record,
                                            std::string_view turn_id = {});
@@ -438,6 +442,11 @@ class ContextCompiler {
     std::vector<std::string>* media_notices{nullptr};
   };
 
+  // Apply the compiler's modality and size rules to worker-owned media inputs.
+  [[nodiscard]] static Result<std::unordered_map<std::string, std::string>>
+  ReadAttachments(std::span<const UserPromptRecord> prompts,
+                  const Options& options, CancelToken token);
+
   [[nodiscard]] pike::ai::InferenceRequest Compile(
       std::string_view system_prompt, const ActiveWindow& window,
       std::string_view model, const Options& options) const;
@@ -450,17 +459,6 @@ struct RetryPolicy {
   RecoveryConfig recovery{};
 };
 using RetryPolicySource = std::function<RetryPolicy()>;
-
-struct CompactionRequest {
-  std::string provider{};
-  std::string model{};
-  std::string system_prompt{};
-  std::vector<pike::ai::ToolSchema> fallback_tools{};
-  std::string custom_instructions{};
-  bool force{false};
-  pike::EventLoop* loop{nullptr};
-  RetryPolicySource retry_policy{};
-};
 
 struct BranchSummaryRequest {
   std::string model{};
@@ -483,10 +481,6 @@ class ContextCompaction {
   ContextCompaction() = default;
   explicit ContextCompaction(CompactionConfig config);
 
-  [[nodiscard]] pike::Task<Result<std::optional<CompactionBoundaryRecord>>>
-  Compact(const ConversationHistory& history,
-          pike::ai::ModelRuntime::InferenceView inference,
-          CompactionRequest request = {}, pike::CancelToken token = {}) const;
   [[nodiscard]] pike::Task<Result<std::optional<BranchSummaryResult>>>
   SummarizeBranch(const ConversationHistory& history,
                   pike::ai::ModelRuntime::InferenceView inference,
@@ -520,7 +514,6 @@ struct CompactionRunSpec {
   std::string custom_instructions{};
   bool force{false};
   bool will_retry_on_success{false};
-  std::string nothing_to_compact_error{};
   pike::EventLoop* loop{nullptr};
   RetryPolicySource retry_policy{};
   // Lifecycle Hook `pre_compact` inputs (populated by
@@ -556,6 +549,8 @@ class ReadModelBroker {
 
   [[nodiscard]] const ReadModelBase& State() const noexcept { return state_; }
   void Publish(ReadModelPatchPayload payload);
+  // Apply all patches for one committed transition before notifying observers.
+  void PublishBatch(const std::function<void()>& publish);
   [[nodiscard]] std::uint64_t Subscribe(
       std::function<void(const ReadModelEvent&)> live);
   void Unsubscribe(std::uint64_t id) noexcept;
@@ -631,7 +626,7 @@ struct SessionCoordinator::Impl {
       PromptDelivery delivery);
   [[nodiscard]] PrefixInput BuildPrefixInput() const;
   [[nodiscard]] pike::tools::ToolBatchContext BeginToolBatch();
-  void OnPromptRunFinished(const void* run_ptr,
+  void OnPromptRunFinished(const void* run_ptr, RunOutcome outcome,
                            std::optional<pike::Error> error);
 
   // Implemented in src/session/PromptRun.cpp.
@@ -689,9 +684,28 @@ struct SessionCoordinator::Impl {
     std::optional<std::string> template_name{};
     std::vector<pike::MediaRef> attachments{};
     std::vector<pike::config::ResourceDiagnostic> media_diagnostics{};
+    SessionMedia staged_media{};
+  };
+  struct PendingSubmission {
+    SubmitPrompt command;
+    std::move_only_function<void(Status)> complete;
+    std::move_only_function<void()> before_admission;
   };
   [[nodiscard]] Result<PreparedPrompt> PreparePromptSubmission(
       const SubmitPrompt& command);
+  [[nodiscard]] static Result<PreparedPrompt> PrepareAttachments(
+      PreparedPrompt out, std::span<const AttachmentInput> attachments,
+      std::string_view cwd,
+      const std::optional<pike::ai::ModelInfo>& model_info, CancelToken token);
+  void SubmitPromptAsync(SubmitPrompt command,
+                         std::move_only_function<void(Status)> complete,
+                         std::move_only_function<void()> before_admission);
+  void DrainSubmissions();
+  void FinishSubmission(Result<PreparedPrompt> prepared);
+  void CancelSubmissions();
+  [[nodiscard]] bool HasPendingSubmission() const noexcept {
+    return !submissions.empty();
+  }
   void PublishMediaDiagnostics(
       const std::vector<pike::config::ResourceDiagnostic>& diagnostics);
   [[nodiscard]] std::optional<pike::ai::ProviderProtocol>
@@ -719,7 +733,8 @@ struct SessionCoordinator::Impl {
       std::function<void(const ReadModelEvent&)> live);
 
   // Command handlers
-  Result<void> AdmitOrEnqueuePrompt(const SubmitPrompt& command);
+  Result<void> AdmitOrEnqueuePrompt(PreparedPrompt prepared,
+                                    PromptDelivery delivery);
   Result<void> SubmitPromptRun(const SubmitPrompt& command);
   Result<void> SubmitInterruptRun(const InterruptRun& command);
   Result<void> SubmitResumeRun(const ResumeRun& command);
@@ -734,11 +749,12 @@ struct SessionCoordinator::Impl {
       const SwitchModel& command,
       std::optional<pike::ai::ThinkingLevel> scoped_thinking = std::nullopt);
   Result<void> SubmitSetThinkingLevel(const SetThinkingLevel& command);
-  // Publishes the new settings in one patch before their history records, so no
-  // subscriber sees a new model beside the old thinking level.
-  Result<void> PublishSettingsThenCommit(
-      const SettingsDelta& changed,
-      std::span<const ConversationRecord> records);
+  // Append before activating the prepared choice or publishing either patch.
+  Result<void> CommitSettings(
+      SessionSettings candidate, const SettingsDelta& changed,
+      std::span<const ConversationRecord> records,
+      std::optional<pike::ai::ModelRuntime::CatalogView::PreparedModel> model =
+          std::nullopt);
   Result<void> SubmitSetExecutionPolicy(const SetExecutionPolicy& command);
   Result<void> SubmitResolveInteraction(const ResolveInteraction& command);
   pike::AsyncOp StartMcpElicitation(
@@ -784,6 +800,9 @@ struct SessionCoordinator::Impl {
   std::shared_ptr<const pike::config::HooksConfig> active_hooks{};
   std::vector<std::string> active_disabled_skills{};
   SessionMedia media{};
+  std::deque<PendingSubmission> submissions{};
+  bool draining_submissions{false};
+  pike::ActiveTaskSlot attachment_load{};
   std::optional<bool> session_trust_override{};
   std::uint64_t reload_generation{0};
   std::unique_ptr<McpRuntime> mcp{};

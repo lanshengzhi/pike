@@ -138,13 +138,23 @@ class SessionChannel {
   [[nodiscard]] std::optional<pike::Error> LastRunError() const;
   [[nodiscard]] pike::Result<void> Submit(
       const pike::session::SessionCommand& command);
+  // Admission completes in submission order, possibly inline for text.
+  // For deferred prompts, before_admission runs immediately before admission
+  // so a client can defer synchronous patches until its reply is sent.
+  void SubmitPromptAsync(
+      pike::session::SubmitPrompt command,
+      std::move_only_function<void(pike::Status)> on_complete,
+      std::move_only_function<void()> before_admission = {});
+  [[nodiscard]] bool HasPendingSubmission() const noexcept;
 
   // Subscribes directly to the live ReadModel stream: synchronously emits the
   // initial ReadModelBase snapshot followed by every ordered ReadModelPatch.
   [[nodiscard]] pike::session::ReadModelSubscription Subscribe(
       EventCallback callback);
 
-  [[nodiscard]] pike::Result<void> SwitchModel(std::string_view model);
+  [[nodiscard]] pike::Result<void> SwitchModel(
+      std::string_view model,
+      std::optional<pike::ai::ThinkingLevel> thinking = std::nullopt);
   [[nodiscard]] pike::Result<std::optional<ModelCycleResult>> CycleModel(
       bool backward = false);
   [[nodiscard]] pike::Result<std::optional<pike::ai::ThinkingLevel>>

@@ -118,14 +118,16 @@ Projection controls snapshot size only. Patches can include full records even af
 
 Send `submit_prompt` with a `prompt` string, optional [attachments](#attachments) and `invoked_skills` names. For example, `{"type":"request","id":"p","command":"submit_prompt","params":{"prompt":"Explain this workspace","reject_if_busy":true}}` requests a fresh run. `reject_if_busy: true` rejects active work or an existing queue with `busy`.
 
-The response's `data.queued` reflects whether a Prompt Run was active at submission. A new `turn_id` can be absent from the response, including when a run finishes immediately. Use `prompt_admitted.turn_id` to track the run. Several model calls and tool batches can share that ID. Built-in [slash commands](#skills-and-slash-commands) can complete without starting a run.
+Pike prepares attachments before admitting a prompt. A slow file can delay its reply and later prompt replies. Queries and `interrupt_run` can finish meanwhile. `reject_if_busy` also checks pending submissions. An interrupt or `clear_queued_prompts` returns `cancelled` for each submission still awaiting admission. These requests have no Turn ID yet. The Prompt Queue rules below apply after admission.
+
+The response's `data.queued` reflects whether a Prompt Run was active at admission. A new `turn_id` can be absent from the response, including when a run finishes immediately. Use `prompt_admitted.turn_id` to track the run. Several model calls and tool batches can share that ID. Built-in [slash commands](#skills-and-slash-commands) can complete without starting a run.
 
 ### Streaming and completion
 
 - Append `assistant_text_delta.text` and `assistant_reasoning_delta.text` to the current assistant output. For `assistant_tool_call_delta`, group by `index` within the current response, retain `id` and `name` when present and concatenate `arguments_delta`. Fragments can be incomplete JSON.
 - `tool_started.tool` identifies an execution by `tool_call_id`. Use that ID for `tool_output_delta` (`stream` and `text`), `tool_progress_updated` (`progress_json`), `tool_phase_changed` (`running`) and `tool_completed`. Snapshots expose `streaming_text`, `streaming_reasoning`, `streaming_tool_calls` and `active_tools` for work in progress.
 - `record_appended` and `tool_completed` each carry a committed `record`, `record_id`, `parent_id`, `timestamp` and optional `turn_id`. Committed `tool_result` records include a typed `effect` (`not_started`, `definitely_no_effect`, `took_effect` or `unknown`) set from execution state rather than result text. Use the record for history so streamed fragments do not appear twice. For a failed Codemode script, `content` carries the error diagnostic bounded to 4 KiB UTF-8 (including the cut notice when text is omitted) and `error_message` a message summary bounded to 1 KiB UTF-8 (also carrying the cut notice when that summary is cut) per the internal [script error limit](tools.md#run-a-script-or-a-hook); `effect` still reflects execution state. `hook_started` and `hook_completed` identify Lifecycle Hooks by `hook_run_id` and report `event`, `name`, `source`, `status`, `duration_ms` and `entries`.
-- `run_finished` ends one `turn_id`. Read `outcome` (`completed`, `aborted` or `error`), optional `error_code` and `error_message`, and `prompt_dropped`. A dropped prompt did not reach its history record. `finish_reason` (`stop`, `length`, `tool_calls` or `content_filter`) describes model termination and can be `stop` even on interruption.
+- `run_finished` ends one `turn_id`. Read `outcome` (`completed`, `aborted`, `truncated` or `error`), optional `error_code` and `error_message`, and `prompt_dropped`. A dropped prompt did not reach its history record. `finish_reason` (`stop`, `length`, `tool_calls` or `content_filter`) describes model termination and can be `stop` even on interruption. A reply ending at the output limit reports `truncated` with `finish_reason` set to `length`. Pike records partial content and usage, skips tool execution and holds queued input.
 
 `status` can be `idle`, `running` or `closed`. Snapshots include `active_turn_id`, `last_turn_id`, `last_outcome` and `last_prompt_dropped`. `turn_settled` means no run is active and `queued_prompts` is empty. Check `pending_interactions` and other work independently, including `user_bash`, `summarizing_branch` and `recovery`.
 
@@ -158,7 +160,7 @@ For example, if Pike asks for Tool Approval with `id: "hr_1"`, a client can decl
 | --- | --- |
 | `tool_approval` | Show `tool_name`, `arguments_json`, `category`, `target_paths`, `outside_root_paths` and any `command`, `mcp_server`, `reason` or `parent_tool_call_id`. Send `decision` of `accept`, `accept_for_session`, `decline` or `cancel`. `accept_for_session` uses `proposed_session_grants` unless a nonempty `session_grants` array is supplied. `decline` can include `feedback` and lets the run continue. `cancel` interrupts it. |
 | `mcp_elicitation` | Display `server_name`, `message` and the form described by `requested_schema_json`. Send `action` of `accept`, `decline` or `cancel`. For acceptance provide `content` as an object or `content_json` as a JSON string. Include every required field and only declared fields, using the requested types, choices and ranges. Send `{}` for a yes/no question. Pike returns `invalid_argument` for an invalid answer and keeps the question open for correction. Pike rejects URL mode with `-32602`. |
-| `mcp_auth_refresh` | For an injected HTTP server without OAuth, `server_name` and `http_status` identify a 401 or 403. Send `refreshed: true` and a string map `headers` for one retry, or `refreshed: false` with optional `error_message`. This exchange uses just the request ID and can lead to `auth_required`. |
+| `mcp_auth_refresh` | For an injected HTTP server without OAuth, `server_name` and `http_status` identify a 401 or 403. Send `refreshed: true` and a string map `headers` to replace the credentials, or `refreshed: false` with optional `error_message`. This exchange uses just the request ID and can lead to `auth_required`. |
 
 A reply with `ok: false` and `error` declines approval, cancels elicitation or fails refresh. A valid `host_response` gets no success response. Watch `interaction_resolved` for approvals and forms. Alternatively, `resolve_interaction` accepts `interaction_id`, `kind` and the corresponding result fields directly in `params`. Answer each question once.
 
@@ -188,6 +190,8 @@ For a shell command requested by the operator, `run_user_bash` takes `command`, 
 
 ## MCP
 
+Pike can retry connection setup after credential renewal. An MCP tool call that encounters HTTP 401, 403 or 404 can already have taken effect. Pike reports that the call **may have arrived** and requires a new authorized call. After a session expires, Pike initializes a new session and checks its tool catalog before accepting later calls. On those HTTP errors, interruption or timeout, Pike sends a best-effort `notifications/cancelled` for an abandoned call using its original request ID. The service may still finish the operation.
+
 `session_spec.mcp_mode` selects `discover_config`, `explicit_only` or `disabled`. Under discovery, `explicit_mcp_servers` overlays user and trusted project definitions by name. Explicit servers can run independently of project trust. For stdio `pike --mode host`, loaded `mcp.json` startup failures follow [MCP configuration](configuration.md#mcp-configuration) before the Host endpoint opens and before any protocol frame is written. Malformed `mcp.json` during `daemon_run` startup fails with `error_phase: "startup"`. `daemon_open_session` and `daemon_attach` can instead start without configured servers and report diagnostics.
 
 Each explicit server requires `name`. Use `transport: "http"` (default) with `url` and optional `headers`, or `transport: "stdio"` with nonempty `argv` and optional `env` and `cwd`. `headers` and `env` are string maps. Other options include `enabled`, `description`, `initialize_timeout_ms`, `request_timeout_ms`, `exposure` and per-tool `tool_exposure`. Server status omits connection credentials.
@@ -208,6 +212,8 @@ Set `session_spec.disabled_skills` initially. `set_disabled_skills` takes and re
 
 Read effective settings from the snapshot. `session_settings_changed` carries only changed fields in one patch. `branch_switched` and `session_replaced` carry the model and thinking level they restore. `resources_reloaded` reports resource changes. Use `reload_resources` to reread files. The response reports validation of the candidate. Invalid Hook configuration returns an error and retains the previous authorized checks. A successful publication produces `resources_reloaded`.
 
+Once history exists, Pike saves a model or thinking change before publishing it. If the save fails and rollback succeeds, the next prompt uses the previous settings. If the append outcome is uncertain, Pike returns `io_error` and blocks further commands except cancellation, queue clearing, export and close. Inspect the snapshot or export the committed records, then close and reopen the session.
+
 - `get_available_models` returns `models` with `key`, `id`, `provider`, `name`, `context_window`, `max_output_tokens`, `supports_reasoning` and `reasoning_levels`, plus `active_provider` and `active_model`. When idle, use `switch_model` with `model` or `cycle_model` with optional `backward`.
 - `get_available_thinking_levels` returns `levels` and `active_thinking_level`. Use `set_thinking_level` with `level` or `cycle_thinking_level`. Pike clamps `thinking_level` to the active model. A `thinking_level_change` record can preserve a different `requested_level` for a later model.
 - `set_cache_policy` accepts `cache_retention` (`short`, `long`, `none`), `prompt_cache_scope` (`prefix`, `session`, `off`) and `clear_prompt_cache_scope`. `set_auto_retry` and `set_auto_compaction` each take a boolean `enabled` and report `auto_retry_enabled` or `auto_compaction_enabled`.
@@ -226,7 +232,7 @@ Use `set_session_name` with `name` to rename the whole session. The latest renam
 
 `switch_branch` accepts `record_id` or `turn_id`. The latter selects the last committed record of that run on the active lineage. Send `record_id: null` or an empty string for the position before Session Genesis. Pike records the Branch Head in the same session. Switching leaves other branches and workspace files in place.
 
-`branch_switched` reports `active_cursor`, `lineage`, the current `session_name` and restored branch settings including `provider`, `model`, `thinking_level` and `compaction_count`. Supply `summary` or request `generate_summary: true` with optional `summary_instructions`. Generation can outlast the response. Track `branch_summary_started` and `branch_summary_finished` (`success`, `aborted` and optional `error_code` and `error_message`). A switch can succeed before saving the summary fails.
+`branch_switched` reports `active_cursor`, `lineage`, the current `session_name` and restored branch settings including `provider`, `model`, `thinking_level` and `compaction_count`. Supply `summary` or request `generate_summary: true` with optional `summary_instructions`. Generation can outlast the response. Track `branch_summary_started` and `branch_summary_finished` (`success`, `aborted` and optional `error_code` and `error_message`). Pike saves the Branch Head and summary together before switching. A failed save leaves the previous branch active. When a generated summary reports usage and its save fails, `branch_summary_finished` carries `provider`, `model` and `usage`. The live session totals include that usage until the session closes or is replaced.
 
 ### Fork a session
 
@@ -244,6 +250,8 @@ When idle, `inject_history` appends one `context_handoff` record. Supply `contex
 
 `compact_session` accepts optional `instructions` and waits for completion. The `/compact` prompt and automatic compaction share the patch stream. `compaction_started` reports `reason` (`manual`, `threshold`, `overflow`), the corresponding `trigger` (`manual`, `proactive`, `reactive`), `compaction_attempt` and optional `error_code`. The snapshot exposes `recovery.compaction_reason` while active.
 
+The `overflow` trigger requires the provider's structured error code `context_length_exceeded` and enabled automatic compaction. Pike retains the current task and unanswered inputs when choosing a cut. Without a safe cut, `compaction_completed` reports `failed` and the reason. Pike sends no summary request or retry.
+
 `compaction_completed` reports `status` (`completed`, `noop`, `failed`), `trigger`, `before_tokens`, `after_tokens`, `summary`, `compacted_record_count`, `kept_record_count` and optional `first_kept_record_id` and `error`. `noop` succeeds and counts all Active Window records except boundaries as kept. `compaction_finished` includes `success`, `aborted`, `will_retry` and any reported usage.
 
 ## Shutdown
@@ -260,7 +268,7 @@ Use the same `request` envelope on a socket before attachment. The daemon limits
 
 - `daemon_ping` reports version, capabilities and daemon statistics. `daemon_list_sessions` returns `sessions` with keys, locators, attachment state and `turn_settled`.
 - `daemon_open_session` requires `key` and accepts a [Session Spec](#session-spec) without attaching. `daemon_close_session` takes `key` and refuses an active attachment or run unless `force: true` disconnects or aborts it. `daemon_shutdown` stops the daemon.
-- `daemon_run` submits `prompt` or an ordered `prompts` array with optional `key` and `session_spec`. Only the first prompt receives `attachments`. Use `allow_interactions: false` inside the spec for unattended work. `stream_events: true` sends any `daemon_warning` frames, a snapshot and patches before the final response. Check `data.status` (`completed`, `aborted`, `error`) even when `success` is true. The result includes `key`, `session_id`, `finish_reason`, `turns`, `text`, `usage` and any run errors. A batch stops on a non-completed run.
+- `daemon_run` submits `prompt` or an ordered `prompts` array with optional `key` and `session_spec`. Only the first prompt receives `attachments`. Use `allow_interactions: false` inside the spec for unattended work. `stream_events: true` sends any `daemon_warning` frames, a snapshot and patches before the final response. Check `data.status` (`completed`, `aborted`, `truncated`, `error`) even when `success` is true. The result includes `key`, `session_id`, `finish_reason`, `turns`, `text`, `usage` and any run errors. A batch stops on a non-completed run.
 
 ## Attachments
 
@@ -271,6 +279,8 @@ Pike checks the bytes for PNG (excluding APNG), JPEG (excluding JPEG-LS), GIF, W
 Session prompt records carry references with `sha256`, `mime_type`, `byte_size` and optional `filename` and `page_count`. The Media Blob Store keeps the bytes separately. In-memory sessions keep the bytes in memory. Pike verifies the stored bytes against `sha256` before replay. Missing or mismatched historical media becomes a text placeholder and produces a `media` diagnostic. Known unsupported modalities can reject a media-only prompt with `invalid_argument`. Mixed prompts keep a text reference and report a `media` diagnostic. Unknown modality support allows submission. Replay can substitute text after a model switch. The inline budget is 100 PDF pages and 24 MiB of Base64 data. Excess media, PDFs with unknown page counts and PDFs on `openai_chat_completions` can fall back to text references.
 
 ## Generate text
+
+For unstructured generation, a reply cut off at the output limit returns partial `text`, any reported `usage` and `outcome` set to `truncated`. Requests with `output_schema` return an error for an incomplete reply. The standalone command exits with status 1 in both cases.
 
 `daemon_generate_text` takes the shared [Generate request](../include/pike/cli/GenerateCommand.hpp) in `params` and returns the result in `data`. The standalone JSON interface uses the request and result objects directly. See [CLI usage](usage.md#generate-one-result) for invocation. Only the daemon request accepts an additional `offline` boolean, which defaults to the daemon's startup setting. It controls catalog access. Generation can still contact a provider.
 

@@ -860,6 +860,9 @@ Result<void> SubmitPromptAndWait(
   if (!fin)
     return Fail(ErrorCode::kInternal, "PromptRun ended without RunFinished");
   if (fin->outcome == session::RunOutcome::kCompleted) return Ok();
+  if (fin->outcome == session::RunOutcome::kTruncated)
+    return Fail(ErrorCode::kProtocolError,
+                "response truncated at output limit");
   if (const auto err = s.LastRunError(); err) return std::unexpected(*err);
   const ErrorCode code =
       ErrorCodeFromName(fin->error_code) != ErrorCode::kUnknown

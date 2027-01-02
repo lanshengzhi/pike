@@ -75,6 +75,20 @@ class OffloadPool {
     co_return co_await Awaiter<R, Fn>{*this, std::move(work), std::move(token)};
   }
 
+  // Blocking attachment reads own their inputs through physical release.
+  // Explicit inline fixtures also offload these reads to keep the loop live.
+  template <typename Fn>
+    requires detail::IsPikeExpected<std::invoke_result_t<Fn&>>::value
+  Task<std::invoke_result_t<Fn&>> RunOwned(Fn work, CancelToken token) {
+    if (IsInline() && !read_pool_) {
+      auto pool = Create(Loop());
+      if (!pool) co_return std::unexpected(pool.error());
+      read_pool_ = std::move(*pool);
+    }
+    auto& pool = read_pool_ ? *read_pool_ : *this;
+    co_return co_await pool.Run(std::move(work), std::move(token));
+  }
+
   // Across all searches, reserve one worker for general work. Each search
   // traverses its own tree without waiting for additional workers.
   template <typename Fn>
@@ -271,6 +285,7 @@ class OffloadPool {
   };
 
   std::shared_ptr<Impl> impl_;
+  std::unique_ptr<OffloadPool> read_pool_{};
 };
 
 }  // namespace pike

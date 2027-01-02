@@ -1,5 +1,6 @@
 #pragma once
 
+#include "pike/frontend/PromptInput.hpp"
 #include "pike/frontend/SessionChannel.hpp"
 #include "pike/support/MediaBlobStore.hpp"
 #include "pike/support/Result.hpp"
@@ -17,11 +18,7 @@ enum class PrintOutputMode : std::uint8_t {
   kJson,
 };
 
-struct BuiltPrompts {
-  std::vector<std::string> prompts{};
-  // Image and PDF attachments from `@path` arguments, attached to `prompts[0]`.
-  std::vector<pike::AttachmentInput> initial_attachments{};
-};
+using BuiltPrompts = pike::frontend::PromptInput;
 
 struct PrintOptions {
   // Output format: `kText` (default, final assistant text only) or `kJson`

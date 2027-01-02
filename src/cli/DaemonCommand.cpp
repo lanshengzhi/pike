@@ -1212,8 +1212,9 @@ struct DaemonServer::Impl {
       sess.active_run.reset();
       sess.attached_client_id.reset();
       TouchSession(sess);
-      if (sess.channel->Snapshot().status ==
-          pike::session::SessionStatus::kRunning) {
+      if (sess.channel->HasPendingSubmission() ||
+          sess.channel->Snapshot().status ==
+              pike::session::SessionStatus::kRunning) {
         (void)sess.channel->Submit(pike::session::SessionCommand{
             pike::session::InterruptRun{.clear_user_queue = true}});
         if (!weak.Alive()) return;
@@ -1624,7 +1625,9 @@ struct DaemonServer::Impl {
                                 }));
       thinking_to_apply = sel.thinking_level;
       if (!sel.model_key.empty()) {
-        const auto switched = sess->channel->SwitchModel(sel.model_key);
+        const auto switched =
+            sess->channel->SwitchModel(sel.model_key, thinking_to_apply);
+        thinking_to_apply.reset();
         if (!weak.Alive()) {
           return pike::Fail(pike::ErrorCode::kCancelled,
                             "daemon server stopped during model switch");
@@ -1703,7 +1706,6 @@ struct DaemonServer::Impl {
   }
 
   void SubmitNextBatchPrompt(const std::string& key) {
-    const auto weak = lifetime.Weak();
     const auto it = sessions.find(key);
     if (it == sessions.end()) return;
     ResidentSession& sess = *it->second;
@@ -1713,28 +1715,36 @@ struct DaemonServer::Impl {
     }
     const std::string prompt =
         sess.active_run->prompts[sess.active_run->next_prompt_index++];
-    const auto submitted = sess.channel->Submit(pike::session::SessionCommand{
-        pike::session::SubmitPrompt{.prompt = prompt, .reject_if_busy = true}});
-    if (!weak.Alive()) return;
-    if (!submitted.has_value()) {
-      const auto it2 = sessions.find(key);
-      if (it2 == sessions.end()) return;
-      auto& active = it2->second->active_run;
-      if (!active.has_value()) return;
-      PendingRun run = std::move(*active);
-      active.reset();
-      it2->second->attached_client_id.reset();
-      TouchSession(*it2->second);
-      SendLine(run.client_id,
-               daemon_detail::MakeErrorResponse(run.request_id, "daemon_run",
-                                                submitted.error().Format()));
-      if (!weak.Alive()) return;
-      if (run.close_after_run) {
-        EraseSession(key);
-        if (!weak.Alive()) return;
-      }
-      ScheduleIdleSweep();
-    }
+    SubmitBatchPrompt(sess, key, {.prompt = prompt, .reject_if_busy = true});
+  }
+
+  void SubmitBatchPrompt(ResidentSession& sess, const std::string& key,
+                         pike::session::SubmitPrompt prompt) {
+    if (!sess.active_run) return;
+    const auto weak = lifetime.Weak();
+    const auto cid = sess.active_run->client_id;
+    sess.channel->SubmitPromptAsync(
+        std::move(prompt), [weak, key, cid](pike::Status submitted) {
+          auto* self = weak.Get();
+          if (!self || submitted) return;
+          const auto it = self->sessions.find(key);
+          if (it == self->sessions.end()) return;
+          auto& active = it->second->active_run;
+          if (!active || active->client_id != cid) return;
+          PendingRun run = std::move(*active);
+          active.reset();
+          it->second->attached_client_id.reset();
+          self->TouchSession(*it->second);
+          self->SendLine(cid, daemon_detail::MakeErrorResponse(
+                                  run.request_id, "daemon_run",
+                                  submitted.error().Format()));
+          if (!weak.Alive()) return;
+          if (run.close_after_run) {
+            self->EraseSession(key);
+            if (!weak.Alive()) return;
+          }
+          self->ScheduleIdleSweep();
+        });
   }
 
   void OnSessionEvent(const std::string& key,
@@ -1832,9 +1842,7 @@ struct DaemonServer::Impl {
     TouchSession(*sess);
     const auto& snap = sess->channel->Snapshot();
     const std::string_view status =
-        finished->outcome == pike::session::RunOutcome::kCompleted ? "completed"
-        : finished->outcome == pike::session::RunOutcome::kAborted ? "aborted"
-                                                                   : "error";
+        pike::session::RunOutcomeName(finished->outcome);
     std::string error_text = finished->error_message;
     if (finished->outcome == pike::session::RunOutcome::kError) {
       if (const auto last_err = sess->channel->LastRunError()) {
@@ -2100,27 +2108,10 @@ struct DaemonServer::Impl {
         .warnings = std::move(warnings),
     };
     ScheduleIdleSweep();
-    const auto submitted = sess.channel->Submit(pike::session::SessionCommand{
-        pike::session::SubmitPrompt{.prompt = first_prompt,
-                                    .attachments = req.attachments,
-                                    .reject_if_busy = true}});
-    if (!weak.Alive()) return;
-    if (!submitted.has_value()) {
-      if (const auto post_sit = sessions.find(key);
-          post_sit != sessions.end()) {
-        post_sit->second->active_run.reset();
-        post_sit->second->attached_client_id.reset();
-        if (ephemeral) {
-          EraseSession(key);
-          if (!weak.Alive()) return;
-        } else {
-          TouchSession(*post_sit->second);
-        }
-      }
-      ScheduleIdleSweep();
-      SendLine(cid, daemon_detail::MakeErrorResponse(
-                        req.id, "daemon_run", submitted.error().Format()));
-    }
+    SubmitBatchPrompt(sess, key,
+                      {.prompt = first_prompt,
+                       .attachments = req.attachments,
+                       .reject_if_busy = true});
   }
 
   void HandleDaemonAttach(std::uint64_t cid,
@@ -2708,7 +2699,7 @@ struct DaemonServer::Impl {
       return;
     }
 
-    if (req.investigate) {
+    if (req.investigate || !req.attachments.empty()) {
       const auto pool = EnsureSharedOffloadPool();
       if (!pool) {
         send_redacted_err(pool.error());
@@ -2920,7 +2911,7 @@ int InterpretDaemonRunResponse(std::string_view response_json, bool json_mode) {
     detail::EmitErr(err.empty() ? std::string_view{"Request aborted"} : err);
     return 1;
   }
-  if (status != "completed") {
+  if (status != "completed" && status != "truncated") {
     const std::string_view err = data.GetString("error").value_or("");
     const std::string_view code =
         data.GetString("error_code").value_or("Internal");
@@ -2930,15 +2921,16 @@ int InterpretDaemonRunResponse(std::string_view response_json, bool json_mode) {
                               {"Error[", code, "]: prompt run failed"})});
     return 1;
   }
+  const bool truncated = status == "truncated" || finish_reason == "length";
   if (json_mode) {
-    return finish_reason == "length" ? 1 : 0;
+    return truncated ? 1 : 0;
   }
   if (const auto text = data.GetString("text");
       text.has_value() && !text->empty()) {
     detail::EmitOut(*text);
     std::fflush(stdout);
   }
-  if (finish_reason == "length") {
+  if (truncated) {
     detail::EmitErr(
         "Warning: response truncated: the model reached its output token "
         "limit (finish reason: length)");

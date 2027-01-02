@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <cctype>
 #include <cstddef>
@@ -310,13 +311,14 @@ Status WriteFileAtomically(const std::string& path, std::string_view bytes,
                              std::string{opts.label} + " directory"));
   }
 
-  static std::uint64_t next_tmp_seq = 0U;
+  static std::atomic<std::uint64_t> next_tmp_seq{0};
   std::string temp_path;
   int raw_fd = -1;
   int last_err = 0;
   for (int attempt = 0; attempt < 32; ++attempt) {
     temp_path = path + ".tmp." + std::to_string(::getpid()) + "." +
-                std::to_string(++next_tmp_seq);
+                std::to_string(
+                    next_tmp_seq.fetch_add(1, std::memory_order_relaxed) + 1);
     raw_fd =
         ::open(temp_path.c_str(),
                O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, opts.mode);

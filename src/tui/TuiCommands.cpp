@@ -557,41 +557,6 @@ std::pair<std::string, std::string> TuiController::CurrentProviderAndModel()
 
 // ---- Interactive Model / Thinking / Theme / Settings Actions --------------
 
-void TuiController::RestoreQueuedPromptsToEditor(bool quiet_if_empty) {
-  if (base_.queued_prompts.empty()) {
-    if (!quiet_if_empty) {
-      SetTransientStatus("no queued prompts to restore");
-      Render();
-    }
-    return;
-  }
-  std::vector<std::string> parts;
-  parts.reserve(base_.queued_prompts.size() + 1U);
-  for (const auto d : {pike::session::PromptDelivery::kSteer,
-                       pike::session::PromptDelivery::kFollowUp}) {
-    for (const auto& qp : base_.queued_prompts) {
-      if (qp.delivery == d) parts.push_back(qp.text);
-    }
-  }
-  if (const std::string cur = editor_.ExpandedText(); !TrimAscii(cur).empty()) {
-    parts.push_back(cur);
-  }
-  if (!SubmitCmd(pike::session::ClearQueuedPrompts{})) {
-    if (!quiet_if_empty) Render();
-    return;
-  }
-  editor_.SetText(JoinStrings(parts, "\n\n"), kEditorEnd);
-  ResetHistoryCursor(history_cursor_, history_);
-  if (!quiet_if_empty) {
-    SetTransientStatus("restored queued prompts to editor");
-    Render();
-  }
-}
-
-void TuiController::DequeuePromptsToEditor() {
-  RestoreQueuedPromptsToEditor(/*quiet_if_empty=*/false);
-}
-
 void TuiController::SetThinkingLevel(pike::ai::ThinkingLevel level) {
   ReportActionStatus(
       channel_.Submit(pike::session::SessionCommand{
@@ -677,11 +642,12 @@ std::string TuiController::ProjectOverrideNote(const Patch& patch) const {
                    ")";
 }
 
-void TuiController::SelectModelImpl(std::string_view provider,
-                                    const std::string& model_id,
-                                    bool save_default) {
+void TuiController::SelectModelImpl(
+    std::string_view provider, const std::string& model_id, bool save_default,
+    std::optional<pike::ai::ThinkingLevel> thinking) {
   const std::string previous_thinking = base_.thinking_level;
-  if (SubmitCmd(pike::session::SwitchModel{.model = model_id})) {
+  if (SubmitCmd(pike::session::SwitchModel{.model = model_id,
+                                           .thinking = thinking})) {
     auto info = CurrentModelInfo();
     std::string prov =
         !provider.empty()
@@ -857,8 +823,8 @@ void TuiController::SelectModelByPattern(const std::string& pattern) {
       return Render();
     }
     if (res.model) {
-      SelectModel(res.model->id);
-      if (res.thinking_level) SetThinkingLevel(*res.thinking_level);
+      SelectModelImpl({}, res.model->id, /*save_default=*/false,
+                      res.thinking_level);
       return;
     }
   }
@@ -991,13 +957,20 @@ void TuiController::RefreshCompletion(bool allow_exact) {
 }
 
 void TuiController::SubmitPromptLine(const std::string& line,
-                                     pike::session::PromptDelivery delivery) {
+                                     pike::session::PromptDelivery delivery,
+                                     std::optional<InitialInput> initial) {
+  if (initial_input_.Active() || clipboard_image_.Active()) {
+    SetTransientStatus("Loading attachments. Press Esc to cancel.");
+    return Render();
+  }
   const bool queued = base_.status == pike::session::SessionStatus::kRunning;
-  auto attachments = std::move(pending_attachments_);
-  auto image_meta = std::move(pending_image_meta_);
+  auto attachments = initial ? std::move(initial->attachments)
+                             : std::move(pending_attachments_);
+  auto image_meta =
+      initial ? std::move(initial->metadata) : std::move(pending_image_meta_);
   auto invoked_skills =
       ExtractSkillMentions(line, InvocableSkillOptions(base_));
-  ClearEditor();
+  if (!initial) ClearEditor();
   if (queued) {
     SetTransientStatus(delivery == pike::session::PromptDelivery::kFollowUp
                            ? "follow-up queued"
@@ -1006,28 +979,59 @@ void TuiController::SubmitPromptLine(const std::string& line,
     ClearStatus();
   }
   const auto runs_before = base_.prompt_runs;
-  pike::session::SessionCommand cmd{
-      pike::session::SubmitPrompt{.prompt = line,
-                                  .attachments = std::move(attachments),
+  const auto weak = lifetime_.Weak();
+  pike::session::SubmitPrompt cmd{.prompt = line,
+                                  .attachments = attachments,
                                   .invoked_skills = std::move(invoked_skills),
-                                  .delivery = delivery}};
-  if (auto sub = channel_.Submit(cmd); !sub) {
-    editor_.SetText(line, kEditorEnd);
-    const bool aborted =
-        base_.prompt_runs == runs_before + 1 &&
-        base_.last_outcome == pike::session::RunOutcome::kAborted;
-    if (!aborted) {
-      auto& failed = std::get<pike::session::SubmitPrompt>(cmd);
-      pending_attachments_ = std::move(failed.attachments);
-      pending_image_meta_ = std::move(image_meta);
-      SetPersistentStatus(ResultMessage(sub.error()));
-    }
-    RefreshCompletion(/*allow_exact=*/false);
-    return Render();
+                                  .delivery = delivery};
+  channel_.SubmitPromptAsync(
+      std::move(cmd),
+      [weak, line, runs_before, startup = initial.has_value(),
+       attachments = std::move(attachments),
+       image_meta = std::move(image_meta)](pike::Status sub) mutable {
+        auto* self = weak.Get();
+        if (!self || self->exit_requested_) return;
+        if (!sub) {
+          if (startup) self->pending_initial_messages_.clear();
+          if (self->restoring_prompts_) {
+            auto& restored = *self->restoring_prompts_;
+            restored.messages.push_back(line);
+            restored.attachments.insert(
+                restored.attachments.end(),
+                std::make_move_iterator(attachments.begin()),
+                std::make_move_iterator(attachments.end()));
+            restored.metadata.insert(restored.metadata.end(),
+                                     image_meta.begin(), image_meta.end());
+            return;
+          }
+          const auto draft = self->editor_.ExpandedText();
+          self->editor_.SetText(draft.empty() ? line : line + "\n\n" + draft,
+                                kEditorEnd);
+          const bool aborted =
+              self->base_.prompt_runs == runs_before + 1 &&
+              self->base_.last_outcome == pike::session::RunOutcome::kAborted;
+          if (!aborted) {
+            self->pending_attachments_.insert(
+                self->pending_attachments_.begin(),
+                std::make_move_iterator(attachments.begin()),
+                std::make_move_iterator(attachments.end()));
+            self->pending_image_meta_.insert(self->pending_image_meta_.begin(),
+                                             image_meta.begin(),
+                                             image_meta.end());
+            self->SetPersistentStatus(ResultMessage(sub.error()));
+          }
+          self->RefreshCompletion(/*allow_exact=*/false);
+        } else {
+          if (!line.empty()) self->history_.Add(line);
+          ResetHistoryCursor(self->history_cursor_, self->history_);
+        }
+        self->SyncActivity();
+        self->Render();
+      });
+  if (weak.Alive() && channel_.HasPendingSubmission()) {
+    SyncActivity();
+    Render();
   }
-  if (!line.empty()) history_.Add(line);
-  ResetHistoryCursor(history_cursor_, history_);
-  Render();
 }
 
 void TuiController::SubmitEditorPrompt(pike::session::PromptDelivery delivery) {
@@ -1315,6 +1319,13 @@ void TuiController::HandleShell(std::string command,
 
 void TuiController::InterruptRun() {
   ClearTransientStatus();
+  if (initial_input_.Active() || clipboard_image_.Active()) {
+    initial_input_.Cancel();
+    clipboard_image_.Cancel();
+    pending_initial_messages_.clear();
+    SetTransientStatus("aborted");
+    SyncActivity();
+  }
   SubmitCmdAndRender(pike::session::InterruptRun{});
   if (base_.status == pike::session::SessionStatus::kRunning &&
       interrupt_retries_ < 50) {

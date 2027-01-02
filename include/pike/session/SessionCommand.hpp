@@ -70,6 +70,8 @@ struct RunUserBash {
 struct SwitchModel {
   static constexpr std::string_view kKind = "switch_model";
   std::string model{};
+  // An explicit level supplied with the model is part of the same choice.
+  std::optional<pike::ai::ThinkingLevel> thinking{};
 };
 
 struct CompactSession {

@@ -1836,7 +1836,7 @@ TEST_CASE("ModelRuntime::FromConfig: errors, overflow caps, timeouts, cancel") {
           .status_text = "Bad Request",
           .chunks =
               {R"({"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 210000 tokens > 200000 maximum"}})"}},
-         ErrorCode::kContextLengthExceeded},
+         ErrorCode::kInvalidArgument},
         {"ant_mid", "ant/m",
          sse::StreamBuilder{}
              .AnthropicText(0, "partial", false)
