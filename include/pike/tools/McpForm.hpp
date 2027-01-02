@@ -40,8 +40,8 @@ struct ElicitationField {
   std::string pattern{};  // Shown only: the server's regex dialect is unknown.
   std::optional<std::uint64_t> min_size{};  // Characters, or chosen options.
   std::optional<std::uint64_t> max_size{};
-  std::optional<double> minimum{};
-  std::optional<double> maximum{};
+  std::optional<long double> minimum{};
+  std::optional<long double> maximum{};
 
   std::string text{};             // kText, kNumber, kInteger
   std::vector<Option> options{};  // The other kinds; kBoolean has two.

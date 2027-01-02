@@ -25,6 +25,7 @@ class McpSseParser {
     std::optional<std::chrono::milliseconds> retry{};
   };
 
+  // The owner keeps the parser alive for the duration of Feed().
   using EventCallback = std::function<void(const Event&)>;
   McpSseParser(EventCallback on_event, std::size_t max_buffer_bytes)
       : on_event_(std::move(on_event)), max_buffer_bytes_(max_buffer_bytes) {}
@@ -92,12 +93,15 @@ class McpSseParser {
     const std::string line = std::move(pending_line_);
     pending_line_.clear();
     if (line.empty()) {
-      if (!data_buffer_.empty()) EmitEvent();
-      event_name_ = "message";
+      Event ev{.name = std::exchange(event_name_, "message"),
+               .data = std::exchange(data_buffer_, {}),
+               .id = std::exchange(event_id_, std::nullopt),
+               .retry = std::exchange(retry_, std::nullopt)};
       has_custom_event_ = false;
-      event_id_.reset();
-      retry_.reset();
-      data_buffer_.clear();
+      if (ev.data.empty()) return true;
+      ev.data.pop_back();
+      if (ev.name.empty()) ev.name = "message";
+      if (auto on_event = on_event_) on_event(ev);
       return true;
     }
     if (line.front() == ':') return true;
@@ -148,18 +152,6 @@ class McpSseParser {
       }
     }
     return true;
-  }
-
-  void EmitEvent() {
-    if (!data_buffer_.empty() && data_buffer_.back() == '\n') {
-      data_buffer_.pop_back();
-    }
-    if (event_name_.empty()) event_name_ = "message";
-    Event ev{.name = std::move(event_name_),
-             .data = std::move(data_buffer_),
-             .id = std::move(event_id_),
-             .retry = retry_};
-    if (auto on_event = on_event_) on_event(ev);
   }
 
   EventCallback on_event_{};

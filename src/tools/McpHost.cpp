@@ -298,7 +298,7 @@ pike::AsyncOp StartListFanOutTool(
     std::string artifacts_dir, const ToolCallRequest& request,
     DynamicTool::CompletionCallback on_complete,
     std::string_view json_array_key, std::string_view empty_text,
-    StartFn start_fn, GetItemsFn get_items, FormatItemFn format_item) {
+    StartFn start_fn, GetItemsFn get_items_fn, FormatItemFn format_item) {
   auto args = DecodeToolArgs<ListResourcesArgsWire>(request.arguments);
   if (!args.has_value()) {
     on_complete(std::unexpected(std::move(args.error())));
@@ -350,14 +350,14 @@ pike::AsyncOp StartListFanOutTool(
         ++failures;
         status.Field("status", "error");
         status.Field("error", page.error().message);
-        text += "[error] " + srv + ": " + page.error().message;
+        text += "[error] " + ResourceListStatus(srv, page.error().message);
       } else {
         status.Field("status", "ok");
         text += srv + ": ok";
         if (!page->next_cursor.empty()) {
           more = true;
           status.Field("nextCursor", page->next_cursor);
-          text += " (next cursor: " + page->next_cursor + ")";
+          text += " (more pages)";
         }
       }
       status.EndObject();
@@ -373,6 +373,8 @@ pike::AsyncOp StartListFanOutTool(
     bool empty = true;
     for (const auto& [srv, page] : results) {
       if (!page) continue;
+      if (!page->next_cursor.empty())
+        text += "\n" + srv + " next cursor: " + page->next_cursor;
       for (const auto& item : get_items(*page)) {
         if (IsMcpUiResource(ResourceUri(item), item.mime_type)) continue;
         empty = false;
@@ -403,7 +405,7 @@ pike::AsyncOp StartListFanOutTool(
       run(std::move(targets), std::move(args->cursor).value_or(""),
           std::string{json_array_key}, std::string{empty_text},
           args->server.value_or(""), request.name, std::move(artifacts_dir),
-          std::move(start_fn), std::move(get_items), std::move(format_item)),
+          std::move(start_fn), std::move(get_items_fn), std::move(format_item)),
       std::move(on_complete), []() -> Result<DynamicToolResult> {
         return Fail(ErrorCode::kCancelled, "Operation aborted");
       });

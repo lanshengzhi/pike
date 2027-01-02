@@ -34,6 +34,7 @@ constexpr std::size_t kHardMaxHttpResponseBytes = std::size_t{32} << 20;
 constexpr std::chrono::milliseconds kDefaultGetReconnectInitialDelay{1000};
 constexpr std::chrono::milliseconds kMaxGetReconnectDelay{30000};
 constexpr std::size_t kMaxGetReconnectRetries = 5;
+constexpr std::chrono::seconds kMaxSseFinalization{5};
 
 bool HasStaticAuthorizationHeader(
     const std::vector<std::pair<std::string, std::string>>& headers) noexcept {
@@ -686,7 +687,7 @@ class McpHttpClient final : public McpToolSource {
     std::string body{};
     bool truncated{false};
     bool is_sse{false};
-    std::string sse_error{};
+    std::optional<std::string> sse_error{};
     std::optional<McpIncoming> matched_sse_response{};
   };
 
@@ -695,6 +696,7 @@ class McpHttpClient final : public McpToolSource {
   struct GetStreamState {
     bool is_sse{false};
     bool received_event{false};
+    bool rejected_event{false};
     long http_status{0};
     std::optional<McpSseParser> sse_parser{};
     std::chrono::steady_clock::time_point opened_at{};
@@ -709,8 +711,6 @@ class McpHttpClient final : public McpToolSource {
     std::size_t max_bytes{0};
     std::optional<McpSseParser> sse_parser{};
     std::vector<McpIncoming> queued_requests{};
-    pike::ScopedLoopTimer drain_timer;
-    pike::ScopedLoopTimer finalization_timer;
     // The operator is asked on behalf of this exchange.
     std::vector<std::uint64_t> server_request_keys{};
     std::uint64_t clock_key{0};
@@ -718,6 +718,8 @@ class McpHttpClient final : public McpToolSource {
     pike::OpId http_op{0};
     bool done{false};
     std::move_only_function<void(Result<ExchangeHttpResponse>)> on_complete{};
+    pike::ScopedLoopTimer drain_timer;
+    pike::ScopedLoopTimer finalization_timer;
 
     explicit StreamExchangeState(pike::EventLoop& loop)
         : drain_timer(loop), finalization_timer(loop) {}
@@ -810,14 +812,20 @@ class McpHttpClient final : public McpToolSource {
       const std::weak_ptr<GetStreamState>& weak_state,
       const McpSseParser::Event& ev) {
     const auto cur_state = weak_state.lock();
-    if (!cur_state || cur_state->done) return;
+    if (!cur_state || cur_state->done || cur_state->rejected_event) return;
     McpHttpClient* cur = owner.Get();
-    if (cur == nullptr || cur->peer_.Ended() || ev.name != "message" ||
-        !ValidEventId(ev))
+    if (cur == nullptr || cur->peer_.Ended()) return;
+    // A later ID would skip an event that could not be delivered on reconnect.
+    if (ev.name != "message" || !ValidEventId(ev)) {
+      cur_state->rejected_event = true;
       return;
+    }
     if (!ev.data.empty()) {
       auto frame = DecodeMcpFrame(ev.data);
-      if (!frame || frame->kind == McpIncoming::Kind::kResponse) return;
+      if (!frame || frame->kind == McpIncoming::Kind::kResponse) {
+        cur_state->rejected_event = true;
+        return;
+      }
       if (frame->kind == McpIncoming::Kind::kNotification) {
         cur->EnqueueNotification(std::move(*frame), cur->pending_get_requests_);
       } else {
@@ -1050,11 +1058,9 @@ class McpHttpClient final : public McpToolSource {
       const std::weak_ptr<StreamExchangeState>& weak_state,
       const McpSseParser::Event& ev) {
     const auto cur_state = weak_state.lock();
-    if (!cur_state || cur_state->done || !cur_state->resp.sse_error.empty() ||
-        ev.name != "message")
-      return;
-    if (!ValidEventId(ev)) {
-      cur_state->resp.sse_error = "Invalid MCP SSE event id";
+    if (!cur_state || cur_state->done || cur_state->resp.sse_error) return;
+    if (ev.name != "message" || !ValidEventId(ev)) {
+      cur_state->resp.sse_error = "Invalid MCP SSE event name or id";
       return;
     }
     if (ev.data.empty()) return;
@@ -1073,7 +1079,7 @@ class McpHttpClient final : public McpToolSource {
       } else {
         cur_state->resp.matched_sse_response = std::move(*f);
         cur_state->finalization_timer.ScheduleAfter(
-            std::chrono::seconds{5}, [owner, weak_state]() {
+            kMaxSseFinalization, [owner, weak_state]() {
               const auto pending = weak_state.lock();
               McpHttpClient* cur = owner.Get();
               if (!pending || pending->done || !cur) return;
@@ -1181,7 +1187,7 @@ class McpHttpClient final : public McpToolSource {
       state->finalization_timer.Cancel();
       state->queued_requests.clear();
       if (state->resp.is_sse && state->sse_parser.has_value() &&
-          !state->sse_parser->Complete() && state->resp.sse_error.empty()) {
+          !state->sse_parser->Complete() && !state->resp.sse_error) {
         state->resp.sse_error = "Incomplete MCP SSE event at end of stream";
       }
       state->sse_parser.reset();
@@ -1518,9 +1524,9 @@ class McpHttpClient final : public McpToolSource {
     }
     std::optional<McpIncoming> matched;
     if (response.is_sse) {
-      if (!response.sse_error.empty()) {
+      if (response.sse_error) {
         return std::unexpected(
-            peer_.Error(McpErrorKind::kProtocolError, response.sse_error));
+            peer_.Error(McpErrorKind::kProtocolError, *response.sse_error));
       }
       matched = response.matched_sse_response;
     } else {

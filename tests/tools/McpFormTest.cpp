@@ -1,6 +1,6 @@
 // The form an MCP server describes with a JSON Schema, without a terminal.
 #include "TestDsl.hpp"
-#include "pike/tui/internal/ElicitationForm.hpp"
+#include "pike/tools/McpForm.hpp"
 
 #include <string>
 #include <string_view>
@@ -10,9 +10,9 @@ namespace {
 
 using namespace pike;
 using namespace pike::test;
-using tui::ElicitationField;
-using tui::EncodeElicitationContent;
-using tui::ParseElicitationForm;
+using tools::ElicitationField;
+using tools::EncodeElicitationContent;
+using tools::ParseElicitationForm;
 using Kind = ElicitationField::Kind;
 
 // A form with the single field `f`.

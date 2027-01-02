@@ -222,6 +222,9 @@ struct McpRoot {
 
 [[nodiscard]] bool IsMcpUiResource(std::string_view uri,
                                    std::string_view mime_type = {}) noexcept;
+inline constexpr std::size_t kMaxMcpFormSchemaBytes = std::size_t{64} * 1024U;
+[[nodiscard]] bool RequestsCredentials(std::string_view message,
+                                       std::string_view schema_json);
 [[nodiscard]] bool IsPortableMcpServerName(std::string_view name) noexcept;
 [[nodiscard]] McpResult<void> ValidateMcpTimeouts(
     std::chrono::milliseconds initialize_timeout,

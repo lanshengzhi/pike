@@ -101,6 +101,20 @@ TEST_CASE(
   }
 }
 
+TEST_CASE("MCP resource lists keep every status visible with long errors") {
+  ResourceLists lists;
+  lists.AddStdio("a", "long-error");
+  lists.AddStdio("b", "list-error");
+  lists.AddStdio("c", "long-error");
+  SUBCASE("partial") { lists.AddStdio("d", "resources"); }
+  SUBCASE("all failed") {}
+  auto host = lists.Start();
+  REQUIRE(host);
+  const auto out = lists.h.Call("list_mcp_resources", "{}");
+  CheckContainsAll(out.content, {"[error] a:", "[error] b: catalog unavailable",
+                                 "[error] c:"});
+}
+
 TEST_CASE("MCP resource lists only report absence for complete empty results") {
   ResourceLists lists;
   lists.AddStdio("empty", "empty-page");

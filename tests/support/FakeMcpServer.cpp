@@ -278,7 +278,7 @@ int main(int argc, char** argv) {
             : (mode == "resources" || mode == "annotations" ||
                mode == "questions" || mode == "list-error" ||
                mode == "empty-page" || mode == "bad-page" ||
-               mode == "paged-resources")
+               mode == "paged-resources" || mode == "long-error")
                 ? R"({"protocolVersion":"2025-06-18","capabilities":{"tools":{"listChanged":true},"resources":{"subscribe":false,"listChanged":false}},"serverInfo":{"name":"fake-mcp","version":"1.0.0"},"instructions":"Fake MCP server with resources\nSecond line ignored in summary"})"
                 : R"({"protocolVersion":"2025-06-18","capabilities":{"tools":{"listChanged":true}},"serverInfo":{"name":"fake-mcp","version":"1.0.0"}})";
         Respond(RpcResult(id, res));
@@ -330,6 +330,10 @@ int main(int argc, char** argv) {
                       ? R"({"jsonrpc":"2.0","id":)" + id + R"(,"result":{)"
                       : CallToolResponse(id, mode, line));
         }
+      } else if (Has(line, "\"method\":\"resources/") && mode == "long-error") {
+        Respond(R"({"jsonrpc":"2.0","id":)" + ExtractNumericId(line) +
+                R"(,"error":{"code":-32603,"message":")" +
+                std::string(24000, 'x') + R"("}})");
       } else if (Has(line, "\"method\":\"resources/") && mode == "list-error") {
         Respond(R"({"jsonrpc":"2.0","id":)" + ExtractNumericId(line) +
                 R"(,"error":{"code":-32603,"message":"catalog unavailable"}})");

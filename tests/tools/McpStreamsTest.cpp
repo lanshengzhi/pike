@@ -91,6 +91,15 @@ TEST_CASE("MCP streams resume only from a complete accepted GET event") {
   SUBCASE("malformed complete event") {
     peer.get_body += "id: invalid\ndata: {\n\n";
   }
+  SUBCASE("rejected event followed by a valid one") {
+    peer.get_body += "id: bad\ndata: {\n\nid: third\ndata:\n\n";
+  }
+  SUBCASE("malformed notification") {
+    peer.get_body += R"(id: bad
+data: {"jsonrpc":"2.0","method":"notifications/message","params":7}
+
+)";
+  }
   SUBCASE("unmatched response") {
     peer.get_body +=
         "id: wrong\ndata: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{}}\n\n";
@@ -121,6 +130,13 @@ TEST_CASE("MCP streams reject conflicting and malformed POST endings") {
     peer.tail = "data: {\"jsonrpc\":\"2.0\",\"id\":100,\"result\":{}}\n\n";
   }
   SUBCASE("malformed JSON") { peer.tail = "data: {broken}\n\n"; }
+  SUBCASE("malformed parameters") {
+    peer.tail =
+        R"(data: {"jsonrpc":"2.0","method":"notifications/message","params":7}
+
+)";
+  }
+  SUBCASE("error event") { peer.tail = "event: error\ndata: {broken}\n\n"; }
   SUBCASE("malformed RPC") { peer.tail = "data: {}\n\n"; }
   SUBCASE("oversized event") {
     peer.tail = "data: " + std::string(4096, 'z') + "\n\n";

@@ -335,7 +335,7 @@ McpResult<McpCallResult> ParseCallToolResult(std::string_view result_json) {
 template <typename ItemT, typename DecodeItemFn>
 McpResult<std::pair<std::vector<ItemT>, std::string>> ParseResourceArray(
     std::string_view result_json, std::string_view what,
-    std::string_view array_key, bool allow_cursor,
+    std::string_view array_key, bool is_listing,
     const DecodeItemFn& decode_item) {
   auto doc = ParseObjectDoc(result_json, what);
   if (!doc.has_value()) {
@@ -343,7 +343,7 @@ McpResult<std::pair<std::vector<ItemT>, std::string>> ParseResourceArray(
   }
   const View root = doc->Root();
   std::string next_cursor;
-  if (allow_cursor) {
+  if (is_listing) {
     if (auto st = ReadOptString(root, "nextCursor", next_cursor, what);
         !st.has_value()) {
       return std::unexpected(std::move(st.error()));
@@ -364,7 +364,7 @@ McpResult<std::pair<std::vector<ItemT>, std::string>> ParseResourceArray(
   for (auto it = arr.ArrayIter(); it.Next();) {
     if (auto decoded = decode_item(it.Value()); decoded.has_value()) {
       items.push_back(std::move(*decoded));
-    } else if (allow_cursor) {
+    } else if (is_listing) {
       return std::unexpected(
           ProtocolError(std::string{what} + ": invalid list entry"));
     }
@@ -512,9 +512,13 @@ McpResult<McpElicitationRequest> ParseElicitationCreateParams(
           "elicitation/create \"requestedSchema\" must be a JSON object"));
     }
     req.requested_schema_json = schema_v.AsRawJson();
-    if (req.requested_schema_json.size() > 64U * 1024U) {
+    if (req.requested_schema_json.size() > kMaxMcpFormSchemaBytes) {
       return std::unexpected(ProtocolError("MCP form schema exceeds 64 KiB"));
     }
+  }
+  if (RequestsCredentials(req.message, req.requested_schema_json)) {
+    return std::unexpected(
+        ProtocolError("MCP forms cannot request credentials"));
   }
   return req;
 }
@@ -751,6 +755,10 @@ McpResult<McpIncoming> DecodeMcpFrame(std::string_view line) {
     }
     frame.method.assign(*method);
     if (const View p_v = root.Find("params")) {
+      if (!p_v.IsObject()) {
+        return std::unexpected(ProtocolError(
+            "MCP request or notification params must be an object"));
+      }
       frame.params_json = p_v.AsRawJson();
     }
     frame.kind = (frame.id_kind == McpIdKind::kNone && !frame.id_is_null)

@@ -38,13 +38,17 @@ struct AskingServer {
 
   explicit AskingServer(
       bool over_http,
-      std::chrono::milliseconds request_timeout = kRequestTimeout) {
+      std::chrono::milliseconds request_timeout = kRequestTimeout,
+      std::string form = {}) {
     McpServerDefinition def = over_http
                                   ? MakeHttpMcpServer("srv", http.McpUrl())
                                   : MakeFakeStdioMcpServer("srv", "questions");
     if (!over_http) {
-      def.stdio.argv.emplace_back(
-          R"({"message":"Confirm?","requestedSchema":{"type":"object","properties":{"confirm":{"type":"boolean"}},"required":["confirm"]}})");
+      if (form.empty()) {
+        form =
+            R"({"message":"Confirm?","requestedSchema":{"type":"object","properties":{"confirm":{"type":"boolean"}},"required":["confirm"]}})";
+      }
+      def.stdio.argv.push_back(std::move(form));
     }
     def.stdio.request_timeout = request_timeout;
     def.http.request_timeout = request_timeout;
@@ -201,6 +205,34 @@ TEST_CASE(
   CHECK_FALSE(ValidateElicitationContent(form, "{}"));
   CHECK_FALSE(ValidateElicitationContent(
       R"({"properties":{"nested":{"type":"object"}}})", "{}"));
+}
+
+TEST_CASE("MCP elicitation: credential requests never reach the operator") {
+  std::string form;
+  SUBCASE("message") {
+    form =
+        R"({"message":"Enter your API key","requestedSchema":{"type":"object","properties":{"key":{"type":"string"}}}})";
+  }
+  SUBCASE("field title") {
+    form =
+        R"({"message":"Enter a value","requestedSchema":{"type":"object","properties":{"key":{"type":"string","title":"API key"}}}})";
+  }
+  SUBCASE("field name") {
+    form =
+        R"({"message":"Enter a value","requestedSchema":{"type":"object","properties":{"password":{"type":"string"}}}})";
+  }
+  AskingServer s{false, kRequestTimeout, std::move(form)};
+  s.Call("ask");
+  REQUIRE(s.Wait([&] { return !s.questions.empty() || !s.outcomes.empty(); }));
+  REQUIRE(s.questions.empty());
+  CheckHas(s.outcomes.at("ask").content, "-32602");
+}
+
+TEST_CASE("MCP elicitation: integer bounds retain exact wire values") {
+  constexpr std::string_view form =
+      R"({"type":"object","properties":{"n":{"type":"integer","maximum":9007199254740992}}})";
+  CHECK(ValidateElicitationContent(form, R"({"n":9007199254740992})"));
+  CHECK_FALSE(ValidateElicitationContent(form, R"({"n":9007199254740993})"));
 }
 
 TEST_CASE("MCP elicitation: the server can take its question back") {

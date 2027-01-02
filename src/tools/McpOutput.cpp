@@ -4,6 +4,7 @@
 #include "pike/config/AgentPaths.hpp"
 #include "pike/support/FileUtils.hpp"
 #include "pike/support/Json.hpp"
+#include "pike/support/Utf8.hpp"
 
 #include <atomic>
 #include <cstddef>
@@ -116,9 +117,20 @@ Result<std::string> SaveMcpArtifact(std::string_view configured_dir,
   return path;
 }
 
+std::string ResourceListStatus(std::string_view server,
+                               std::string_view detail) {
+  // Reserve the head of the model preview for all service outcomes.
+  constexpr std::size_t kPreviewBytes = 80;
+  const auto size = utf8::SafeCutHead(detail, kPreviewBytes);
+  std::string line =
+      std::string{server} + ": " + std::string{detail.substr(0, size)};
+  if (size < detail.size()) line += "…";
+  return line;
+}
+
 void FinishMcpResult(DynamicToolResult& out, std::string_view server,
                      std::string_view tool, std::string_view artifacts_dir,
-                     std::string_view list_coverage) {
+                     std::string_view servers_json) {
   std::string saved_path;
   out.content = LimitMcpTextOutput(std::move(out.content), artifacts_dir,
                                    out.content_blocks, saved_path);
@@ -126,7 +138,7 @@ void FinishMcpResult(DynamicToolResult& out, std::string_view server,
   w.BeginObject();
   w.Field("server", server);
   w.Field("tool", tool);
-  if (!list_coverage.empty()) w.RawField("servers", list_coverage);
+  if (!servers_json.empty()) w.RawField("servers", servers_json);
   if (!saved_path.empty()) w.Field("spill_path", saved_path);
   w.EndObject();
   out.record_details_json = w.Finish();
