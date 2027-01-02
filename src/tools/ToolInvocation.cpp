@@ -1003,6 +1003,13 @@ ToolPipeline::Impl::GateAndAuthorizeCall(pike::WeakHandle<Impl> owner,
 namespace {
 
 template <typename ImplT>
+void RecordObservedFileIf(pike::WeakHandle<ImplT> owner,
+                          const std::string& path, bool success) {
+  if (!success) return;
+  if (ImplT* cur = owner.Get(); cur != nullptr) cur->RecordObservedFile(path);
+}
+
+template <typename ImplT>
 pike::Task<ToolOutcome> RunToolSearchBody(pike::WeakHandle<ImplT> owner,
                                           const detail::ValidatedCall& call,
                                           pike::CancelToken token) {
@@ -1037,6 +1044,35 @@ pike::Task<ToolOutcome> RunToolSearchBody(pike::WeakHandle<ImplT> owner,
   co_return ExecuteToolSearch(*impl, call.request, args, wanted);
 }
 
+pike::Task<ToolOutcome> RunDynamicToolCall(const detail::ValidatedCall& call,
+                                           const detail::CallContext& ctx,
+                                           pike::CancelToken token) {
+  const auto* dyn = call.dynamic.get();
+  const bool is_mcp_tool = dyn->mcp_server.has_value();
+  const bool is_read_only = dyn->read_only;
+  auto start_fn = dyn->start;
+  const ToolCallRequest req = call.request;
+  const std::shared_ptr<void> watch =
+      ctx.on_operator_wait && dyn->watch_operator_wait
+          ? dyn->watch_operator_wait(req, ctx.on_operator_wait)
+          : nullptr;
+  (void)watch;
+  co_return co_await AwaitAsyncTool(
+      req,
+      [start_fn = std::move(start_fn), req, is_mcp_tool,
+       is_read_only](SingleToolCallback done) mutable -> pike::AsyncOp {
+        return start_fn(req, [req, is_mcp_tool, is_read_only,
+                              done = std::move(done)](
+                                 pike::Result<DynamicToolResult> res) mutable {
+          if (done) {
+            done(DynamicResultToOutcome(req, res, is_mcp_tool, is_read_only));
+          }
+        });
+      },
+      std::move(token), pike::AsyncCancelMode::kImmediate,
+      ToolEffect::kUnknown);
+}
+
 }  // namespace
 
 pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
@@ -1065,30 +1101,7 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
                                   ToolEffect::kNotStarted);
   }
   if (call.dynamic) {
-    const auto* dyn = call.dynamic.get();
-    const bool is_mcp_tool = dyn->mcp_server.has_value();
-    const bool is_read_only = dyn->read_only;
-    auto start_fn = dyn->start;
-    const ToolCallRequest req = call.request;
-    const std::shared_ptr<void> watch =
-        ctx.on_operator_wait && dyn->watch_operator_wait
-            ? dyn->watch_operator_wait(req, ctx.on_operator_wait)
-            : nullptr;
-    co_return co_await AwaitAsyncTool(
-        req,
-        [start_fn = std::move(start_fn), req, is_mcp_tool,
-         is_read_only](SingleToolCallback done) mutable -> pike::AsyncOp {
-          return start_fn(
-              req, [req, is_mcp_tool, is_read_only, done = std::move(done)](
-                       pike::Result<DynamicToolResult> res) mutable {
-                if (done) {
-                  done(DynamicResultToOutcome(req, res, is_mcp_tool,
-                                              is_read_only));
-                }
-              });
-        },
-        std::move(token), pike::AsyncCancelMode::kImmediate,
-        ToolEffect::kUnknown);
+    co_return co_await RunDynamicToolCall(call, ctx, std::move(token));
   }
 
   pike::OffloadPool* pool = impl->config.offload_pool;
@@ -1105,9 +1118,7 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
           },
           ToolEffect::kDefinitelyNoEffect);
       out.effect = ToolEffect::kDefinitelyNoEffect;
-      if (Impl* cur = owner.Get(); cur != nullptr && out.success) {
-        cur->RecordObservedFile(call.resolved_path);
-      }
+      RecordObservedFileIf(owner, call.resolved_path, out.success);
       co_return out;
     }
     case detail::ToolKind::kLs: {
