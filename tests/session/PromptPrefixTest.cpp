@@ -791,8 +791,8 @@ namespace {
 
 ToolPipeline::Config SearchConfig(const TempDir& ws) {
   return {.workspace_root = ws.Path(),
-          .selection = {.cli_tools =
-                            std::vector<std::string>{"read", "tool_search"}}};
+          .selection = {.cli_tools = std::vector<std::string>{
+                            "read", "tool_search", "mcp__shop__order"}}};
 }
 
 DynamicTool MakeOrderTool(std::string description) {
