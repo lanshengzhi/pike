@@ -876,16 +876,14 @@ void TuiController::HandleRunFinished(const pike::session::RunFinished& p) {
       }
       break;
     case pike::session::RunOutcome::kAborted:
-      SetTransientStatus("aborted");
+    case pike::session::RunOutcome::kTruncated:
+      SetTransientStatus(std::string{pike::session::RunOutcomeName(p.outcome)});
       resting_program_status_ = {.state = ProgramStatusState::kIdle};
-      if (!HasTrailingTerminalAssistantRecord(base_, "aborted")) {
+      if (p.outcome == pike::session::RunOutcome::kAborted &&
+          !HasTrailingTerminalAssistantRecord(base_, "aborted")) {
         AddNotice({.kind = TranscriptNotice::Kind::kAborted,
                    .body = p.error_message});
       }
-      break;
-    case pike::session::RunOutcome::kTruncated:
-      SetTransientStatus("response truncated at output limit");
-      resting_program_status_ = {.state = ProgramStatusState::kIdle};
       break;
     case pike::session::RunOutcome::kError:
       SetPersistentStatus(p.error_code + ": " + p.error_message);
