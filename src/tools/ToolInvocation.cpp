@@ -535,7 +535,13 @@ constexpr std::string_view kWriteUnsettledMessage =
         pike::MakeError(pike::ErrorCode::kTimeout, std::string{timeout_msg}),
         {}, ToolEffect::kUnknown);
   }
-  return detail::CancelledOutcome(req, ToolEffect::kDefinitelyNoEffect);
+  if (err.code == pike::ErrorCode::kCancelled) {
+    return detail::CancelledOutcome(req, ToolEffect::kDefinitelyNoEffect);
+  }
+  // Submission rejected before the job ran: no effect, but preserve the
+  // non-cancellation error code and message.
+  return detail::FailOutcome(req, std::move(err), {},
+                             ToolEffect::kDefinitelyNoEffect);
 }
 
 template <typename WorkFn>

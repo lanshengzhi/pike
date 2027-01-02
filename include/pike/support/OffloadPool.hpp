@@ -121,7 +121,11 @@ class OffloadPool {
   // ErrorCode::kTimeout (an unknown outcome). Late worker completions after
   // timeout or coroutine teardown are ignored safely and never resume the
   // coroutine a second time. If `token` is already cancelled before submission,
-  // `work` never runs and the coroutine resumes with ErrorCode::kCancelled.
+  // `work` never runs and the coroutine resumes with ErrorCode::kCancelled;
+  // if a stopping pool rejects submission before it runs, it resumes with
+  // ErrorCode::kIoError. As with Run(), `pool` and its EventLoop must outlive
+  // the suspended `co_await` (cancel `token` or destroy the coroutine frame
+  // before destroying the pool).
   template <typename Fn>
     requires detail::IsPikeExpected<std::invoke_result_t<Fn&>>::value
   Task<std::invoke_result_t<Fn&>> RunSettled(
@@ -294,6 +298,7 @@ class OffloadPool {
       OpId timer_id{0};
       bool resumed{false};
       bool timed_out{false};
+      bool submit_rejected{false};
 
       SharedState(EventLoop& loop_ref, Fn&& fn)
           : loop(&loop_ref), work(std::move(fn)) {}
@@ -309,12 +314,8 @@ class OffloadPool {
     ~SettledAwaiter() {
       const std::shared_ptr<SharedState> st = state_;
       if (!st) return;
-      st->cancel_reg.Reset();
-      if (st->timer_id != 0) {
-        (void)st->loop->CancelTimer(st->timer_id);
-        st->timer_id = 0;
-      }
       st->resumed = true;
+      DisarmWait(*st);
       st->continuation = {};
       st->ticket->abandoned.store(true, std::memory_order_release);
     }
@@ -341,7 +342,7 @@ class OffloadPool {
             keep->resumed = true;
             keep->timed_out = true;
             keep->timer_id = 0;
-            keep->cancel_reg.Reset();
+            DisarmWait(*keep);
             keep->ticket->abandoned.store(true, std::memory_order_release);
             auto continuation = std::exchange(keep->continuation, {});
             if (continuation) continuation.resume();
@@ -357,21 +358,14 @@ class OffloadPool {
             auto keep = st;
             if (keep->resumed) return;
             keep->resumed = true;
-            if (keep->timer_id != 0) {
-              (void)keep->loop->CancelTimer(keep->timer_id);
-              keep->timer_id = 0;
-            }
-            keep->cancel_reg.Reset();
+            DisarmWait(*keep);
             auto continuation = std::exchange(keep->continuation, {});
             if (continuation) continuation.resume();
           });
       if (!queued) {
         st->resumed = true;
-        if (st->timer_id != 0) {
-          (void)st->loop->CancelTimer(st->timer_id);
-          st->timer_id = 0;
-        }
-        st->cancel_reg.Reset();
+        st->submit_rejected = true;
+        DisarmWait(*st);
         st->continuation = {};
         return false;
       }
@@ -380,23 +374,34 @@ class OffloadPool {
 
     R await_resume() {
       const std::shared_ptr<SharedState> st = state_;
-      st->cancel_reg.Reset();
-      if (st->timer_id != 0) {
-        (void)st->loop->CancelTimer(st->timer_id);
-        st->timer_id = 0;
-      }
-      if (st->output.has_value()) {
-        return std::move(*st->output);
-      }
+      DisarmWait(*st);
+      // Check timed_out before touching output: on timeout the worker thread
+      // may still be writing `output` without a loop-side happens-before edge,
+      // whereas `timed_out` is written and read only on the loop thread.
       if (st->timed_out) {
         return std::unexpected(MakeError(
             ErrorCode::kTimeout, "offload task did not settle in time"));
+      }
+      if (st->submit_rejected) {
+        return std::unexpected(
+            MakeError(ErrorCode::kIoError, "offload pool is stopping"));
+      }
+      if (st->output.has_value()) {
+        return std::move(*st->output);
       }
       return std::unexpected(MakeError(ErrorCode::kCancelled,
                                        "offload task cancelled before start"));
     }
 
    private:
+    static void DisarmWait(SharedState& st) noexcept {
+      st.cancel_reg.Reset();
+      if (st.timer_id != 0) {
+        (void)st.loop->CancelTimer(st.timer_id);
+        st.timer_id = 0;
+      }
+    }
+
     OffloadPool& pool_;
     std::shared_ptr<SharedState> state_{};
     CancelToken token_{};

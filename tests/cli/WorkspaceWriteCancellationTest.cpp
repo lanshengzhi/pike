@@ -445,11 +445,11 @@ void CheckSingleToolResult(const std::vector<Value>& completed,
 }
 
 // Real OpenAI HTTP requests carry uncertainty in the tool message content
-// (typed `effect` is pinned on Host Protocol records above and in reopen
-// checks).
+// (the documented ContextPipeline unknown-effect note, pinned for tool_effect
+// by ToolEffectHostTest; typed `effect` is pinned on Host Protocol records
+// above).
 void CheckNextModelToolMessage(const LoopbackModel& model, bool success,
-                               std::string_view effect, bool expect_unknown) {
-  (void)effect;
+                               bool expect_unknown) {
   const auto msg = model.FindToolMessage(kCallId);
   CAPTURE(model.post_bodies.size());
   REQUIRE(msg.has_value());
@@ -475,8 +475,7 @@ void WaitForToolReportAndRunFinished(pike::EventLoop& loop, HostChild& child) {
 
 void VerifyNextModelCarriesToolResult(pike::EventLoop& loop, ProcDriver& procs,
                                       HostChild& child, LoopbackModel& model,
-                                      bool success, std::string_view effect,
-                                      bool expect_unknown) {
+                                      bool success, bool expect_unknown) {
   SubmitPromptOk(loop, procs, child, "p2", "inspect current file bytes");
   CHECK(pike::test::PumpUntil(
       loop,
@@ -485,252 +484,216 @@ void VerifyNextModelCarriesToolResult(pike::EventLoop& loop, ProcDriver& procs,
                child.outcome.has_value();
       },
       10s));
-  CheckNextModelToolMessage(model, success, effect, expect_unknown);
+  CheckNextModelToolMessage(model, success, expect_unknown);
 }
+
+enum class PauseMode : std::uint8_t { kNone, kStaging, kRename };
+
+// Shared real-program host fixture: `loop` outlives `srv` and `procs` (member
+// declaration order), and `~HostScenario` closes and reaps the child cleanly.
+struct HostScenario {
+  IsolatedSafetyEnv env{};
+  MutationVariant variant{};
+  PauseMode pause_mode{PauseMode::kNone};
+  std::string target{};
+  std::string marker{};
+  std::string arrived{};
+  std::string release{};
+  EventLoop loop{};
+  LoopbackModel model{};
+  LoopbackHttpServer srv;
+  ProcDriver procs;
+  HostChild child{};
+
+  HostScenario(const MutationVariant& v, PauseMode pause,
+               bool deny_fsync = false, std::string sync_subdir = "sync")
+      : variant(v),
+        pause_mode(pause),
+        target(env.ws + "/target.txt"),
+        marker(env.root.Path() + "/" + sync_subdir + "/marker"),
+        arrived(env.root.Path() + "/" + sync_subdir + "/arrived"),
+        release(env.root.Path() + "/" + sync_subdir + "/release"),
+        srv(loop, [this](std::string_view req) { return model.Handle(req); }),
+        procs(loop) {
+    REQUIRE(TryWriteFile(target, kBeforeContent));
+    model.first_tool_name = v.tool;
+    model.first_tool_args = v.args_json;
+    model.hang_after_first = true;
+    REQUIRE(srv.ok());
+    WriteProviderConfig(env, srv.BaseUrl());
+
+    std::vector<std::string> launcher_args;
+    if (pause_mode == PauseMode::kStaging || pause_mode == PauseMode::kRename) {
+      const std::string sync_dir = env.root.Path() + "/" + sync_subdir;
+      REQUIRE(std::filesystem::create_directories(sync_dir));
+      launcher_args.push_back(pause_mode == PauseMode::kStaging
+                                  ? "--pause-fchmod-after-file=" + marker
+                                  : "--pause-rename-after-file=" + marker);
+      launcher_args.insert(launcher_args.end(),
+                           {"--pause-ordinal=1", "--arrived-file=" + arrived,
+                            "--release-file=" + release});
+    }
+    if (deny_fsync) {
+      launcher_args.push_back("--deny-fsync");
+    }
+    StartHostChild(procs, env, child, launcher_args, env.state + "/sessions");
+    OpenInitializedSession(loop, procs, child);
+  }
+
+  ~HostScenario() { CloseChildCleanly(loop, procs, child); }
+
+  HostScenario(const HostScenario&) = delete;
+  HostScenario& operator=(const HostScenario&) = delete;
+  HostScenario(HostScenario&&) = delete;
+  HostScenario& operator=(HostScenario&&) = delete;
+
+  void SubmitFirst(std::string_view prompt = "mutate target file") {
+    if (pause_mode != PauseMode::kNone) {
+      REQUIRE(TryWriteFile(marker, "go\n"));
+    }
+    SubmitPromptOk(loop, procs, child, "p1", prompt);
+  }
+
+  void WaitPaused() {
+    CAPTURE(child.stderr_text);
+    REQUIRE(pike::test::PumpUntil(
+        loop, [&] { return FileExists(arrived) || child.outcome.has_value(); },
+        10s));
+    REQUIRE(FileExists(arrived));
+  }
+
+  void Interrupt() { InterruptRun(loop, procs, child); }
+
+  void ReleasePause() { REQUIRE(TryWriteFile(release, "go\n")); }
+};
 
 void RunBeforeReplacementCase(const MutationVariant& variant) {
   CAPTURE(variant.tool);
-  IsolatedSafetyEnv env;
-  const std::string target = env.ws + "/target.txt";
-  REQUIRE(TryWriteFile(target, kBeforeContent));
-  const std::string sync_dir = env.root.Path() + "/sync-before";
-  REQUIRE(std::filesystem::create_directories(sync_dir));
-  const std::string marker = sync_dir + "/marker";
-  const std::string arrived = sync_dir + "/arrived";
-  const std::string release = sync_dir + "/release";
+  HostScenario s{variant, PauseMode::kStaging};
+  s.SubmitFirst();
+  s.WaitPaused();
+  REQUIRE(ReadFileOrEmpty(s.target) == kBeforeContent);
 
-  EventLoop loop;
-  LoopbackModel model;
-  model.first_tool_name = variant.tool;
-  model.first_tool_args = variant.args_json;
-  model.hang_after_first = true;
-  LoopbackHttpServer srv{
-      loop, [&](std::string_view req) { return model.Handle(req); }};
-  REQUIRE(srv.ok());
-  WriteProviderConfig(env, srv.BaseUrl());
-
-  ProcDriver procs{loop};
-  HostChild child{};
-  StartHostChild(procs, env, child,
-                 {"--pause-fchmod-after-file=" + marker, "--pause-ordinal=1",
-                  "--arrived-file=" + arrived, "--release-file=" + release},
-                 env.state + "/sessions");
-  OpenInitializedSession(loop, procs, child);
-  REQUIRE(TryWriteFile(marker, "go\n"));
-  SubmitPromptOk(loop, procs, child, "p1", "mutate target file");
-
-  CAPTURE(child.stderr_text);
-  REQUIRE(pike::test::PumpUntil(
-      loop, [&] { return FileExists(arrived) || child.outcome.has_value(); },
-      10s));
-  REQUIRE(FileExists(arrived));
-  REQUIRE(ReadFileOrEmpty(target) == kBeforeContent);
-
-  InterruptRun(loop, procs, child);
+  s.Interrupt();
   // Filesystem responds promptly once allowed: replacement must be skipped.
-  REQUIRE(TryWriteFile(release, "go\n"));
-  WaitForToolReportAndRunFinished(loop, child);
-  PumpBriefly(loop, 200ms);
+  s.ReleasePause();
+  WaitForToolReportAndRunFinished(s.loop, s.child);
+  PumpBriefly(s.loop, 200ms);
 
-  const auto completed = FindToolCompleted(child.stdout_text, kCallId);
-  const auto snap = FetchSnapshot(loop, procs, child, "snap1");
+  const auto completed = FindToolCompleted(s.child.stdout_text, kCallId);
+  const auto snap = FetchSnapshot(s.loop, s.procs, s.child, "snap1");
   REQUIRE(snap.has_value());
   CheckSingleToolResult(completed, SnapshotToolResults(*snap, kCallId),
                         /*success=*/false, "definitely_no_effect");
   CHECK(std::string{completed[0].GetString("error_code").value_or("")} ==
         std::string{"Cancelled"});
-  CHECK(ReadFileOrEmpty(target) == kBeforeContent);
-  CHECK_FALSE(WorkspaceHasTempResidue(env.ws));
-  const auto finished = FindPatch(child.stdout_text, "run_finished");
+  CHECK(ReadFileOrEmpty(s.target) == kBeforeContent);
+  CHECK_FALSE(WorkspaceHasTempResidue(s.env.ws));
+  const auto finished = FindPatch(s.child.stdout_text, "run_finished");
   REQUIRE(finished.has_value());
   CHECK(finished->GetString("outcome") ==
         std::optional<std::string_view>{"aborted"});
 
-  VerifyNextModelCarriesToolResult(loop, procs, child, model, /*success=*/false,
-                                   "definitely_no_effect",
-                                   /*expect_unknown=*/false);
-  CloseChildCleanly(loop, procs, child);
+  VerifyNextModelCarriesToolResult(s.loop, s.procs, s.child, s.model,
+                                   /*success=*/false, /*expect_unknown=*/false);
 }
 
 void RunAtReplacementCase(const MutationVariant& variant) {
   CAPTURE(variant.tool);
-  IsolatedSafetyEnv env;
-  const std::string target = env.ws + "/target.txt";
-  REQUIRE(TryWriteFile(target, kBeforeContent));
-  const std::string sync_dir = env.root.Path() + "/sync-at-rename";
-  REQUIRE(std::filesystem::create_directories(sync_dir));
-  const std::string marker = sync_dir + "/marker";
-  const std::string arrived = sync_dir + "/arrived";
-  const std::string release = sync_dir + "/release";
+  HostScenario s{variant, PauseMode::kRename, false, "sync-at-rename"};
+  s.SubmitFirst();
+  s.WaitPaused();
+  REQUIRE(ReadFileOrEmpty(s.target) == kBeforeContent);
 
-  EventLoop loop;
-  LoopbackModel model;
-  model.first_tool_name = variant.tool;
-  model.first_tool_args = variant.args_json;
-  model.hang_after_first = true;
-  LoopbackHttpServer srv{
-      loop, [&](std::string_view req) { return model.Handle(req); }};
-  REQUIRE(srv.ok());
-  WriteProviderConfig(env, srv.BaseUrl());
-
-  ProcDriver procs{loop};
-  HostChild child{};
-  StartHostChild(procs, env, child,
-                 {"--pause-rename-after-file=" + marker, "--pause-ordinal=1",
-                  "--arrived-file=" + arrived, "--release-file=" + release},
-                 env.state + "/sessions");
-  OpenInitializedSession(loop, procs, child);
-  REQUIRE(TryWriteFile(marker, "go\n"));
-  SubmitPromptOk(loop, procs, child, "p1", "mutate target file");
-
-  CAPTURE(child.stderr_text);
-  REQUIRE(pike::test::PumpUntil(
-      loop, [&] { return FileExists(arrived) || child.outcome.has_value(); },
-      10s));
-  REQUIRE(FileExists(arrived));
-  REQUIRE(ReadFileOrEmpty(target) == kBeforeContent);
-
-  InterruptRun(loop, procs, child);
+  s.Interrupt();
   // Replacement is paused in the test supervisor, but in flight: cancelling
   // must not report a definite outcome ahead of what rename will do.
-  PumpBriefly(loop, 150ms);
-  CHECK(FindToolCompleted(child.stdout_text, kCallId).empty());
-  CHECK_FALSE(FindPatch(child.stdout_text, "run_finished").has_value());
+  PumpBriefly(s.loop, 150ms);
+  CHECK(FindToolCompleted(s.child.stdout_text, kCallId).empty());
+  CHECK_FALSE(FindPatch(s.child.stdout_text, "run_finished").has_value());
 
   // Let the paused replacement complete within the bounded settle window.
-  REQUIRE(TryWriteFile(release, "go\n"));
-  WaitForToolReportAndRunFinished(loop, child);
+  s.ReleasePause();
+  WaitForToolReportAndRunFinished(s.loop, s.child);
 
-  const auto completed = FindToolCompleted(child.stdout_text, kCallId);
-  const auto snap = FetchSnapshot(loop, procs, child, "snap1");
+  const auto completed = FindToolCompleted(s.child.stdout_text, kCallId);
+  const auto snap = FetchSnapshot(s.loop, s.procs, s.child, "snap1");
   REQUIRE(snap.has_value());
   CheckSingleToolResult(completed, SnapshotToolResults(*snap, kCallId),
                         /*success=*/true, "took_effect");
-  CHECK(ReadFileOrEmpty(target) == kAfterContent);
-  CHECK_FALSE(WorkspaceHasTempResidue(env.ws));
-  const auto finished = FindPatch(child.stdout_text, "run_finished");
+  CHECK(ReadFileOrEmpty(s.target) == kAfterContent);
+  CHECK_FALSE(WorkspaceHasTempResidue(s.env.ws));
+  const auto finished = FindPatch(s.child.stdout_text, "run_finished");
   REQUIRE(finished.has_value());
   CHECK(finished->GetString("outcome") ==
         std::optional<std::string_view>{"aborted"});
 
-  VerifyNextModelCarriesToolResult(loop, procs, child, model, /*success=*/true,
-                                   "took_effect", /*expect_unknown=*/false);
-  CloseChildCleanly(loop, procs, child);
+  VerifyNextModelCarriesToolResult(s.loop, s.procs, s.child, s.model,
+                                   /*success=*/true, /*expect_unknown=*/false);
 }
 
 void RunAfterPublicationCase(const MutationVariant& variant) {
   CAPTURE(variant.tool);
-  IsolatedSafetyEnv env;
-  const std::string target = env.ws + "/target.txt";
-  REQUIRE(TryWriteFile(target, kBeforeContent));
+  HostScenario s{variant, PauseMode::kNone};
+  s.SubmitFirst();
 
-  EventLoop loop;
-  LoopbackModel model;
-  model.first_tool_name = variant.tool;
-  model.first_tool_args = variant.args_json;
-  model.hang_after_first = true;
-  LoopbackHttpServer srv{
-      loop, [&](std::string_view req) { return model.Handle(req); }};
-  REQUIRE(srv.ok());
-  WriteProviderConfig(env, srv.BaseUrl());
-
-  ProcDriver procs{loop};
-  HostChild child{};
-  StartHostChild(procs, env, child, {}, env.state + "/sessions");
-  OpenInitializedSession(loop, procs, child);
-  SubmitPromptOk(loop, procs, child, "p1", "mutate target file");
-
-  CAPTURE(child.stderr_text);
+  CAPTURE(s.child.stderr_text);
   REQUIRE(pike::test::PumpUntil(
-      loop,
+      s.loop,
       [&] {
-        return !FindToolCompleted(child.stdout_text, kCallId).empty() ||
-               child.outcome.has_value();
+        return !FindToolCompleted(s.child.stdout_text, kCallId).empty() ||
+               s.child.outcome.has_value();
       },
       10s));
-  REQUIRE(ReadFileOrEmpty(target) == kAfterContent);
+  REQUIRE(ReadFileOrEmpty(s.target) == kAfterContent);
   // Ensure run 1's next Inference Request (carrying the tool result) has
   // actually left Pike and is held open by the loopback server.
   REQUIRE(pike::test::PumpUntil(
-      loop,
+      s.loop,
       [&] {
-        return model.post_bodies.size() >= 2U || child.outcome.has_value();
+        return s.model.post_bodies.size() >= 2U || s.child.outcome.has_value();
       },
       10s));
 
-  InterruptRun(loop, procs, child);
+  s.Interrupt();
   REQUIRE(pike::test::PumpUntil(
-      loop,
+      s.loop,
       [&] {
-        return FindPatch(child.stdout_text, "run_finished").has_value() ||
-               child.outcome.has_value();
+        return FindPatch(s.child.stdout_text, "run_finished").has_value() ||
+               s.child.outcome.has_value();
       },
       10s));
 
-  const auto completed = FindToolCompleted(child.stdout_text, kCallId);
-  const auto snap = FetchSnapshot(loop, procs, child, "snap1");
+  const auto completed = FindToolCompleted(s.child.stdout_text, kCallId);
+  const auto snap = FetchSnapshot(s.loop, s.procs, s.child, "snap1");
   REQUIRE(snap.has_value());
   CheckSingleToolResult(completed, SnapshotToolResults(*snap, kCallId),
                         /*success=*/true, "took_effect");
-  CHECK(ReadFileOrEmpty(target) == kAfterContent);
-  const auto finished = FindPatch(child.stdout_text, "run_finished");
+  CHECK(ReadFileOrEmpty(s.target) == kAfterContent);
+  const auto finished = FindPatch(s.child.stdout_text, "run_finished");
   REQUIRE(finished.has_value());
   CHECK(finished->GetString("outcome") ==
         std::optional<std::string_view>{"aborted"});
 
-  // Run 1 already started its next Inference Request (held open by the
-  // loopback server) with the published write in its history.
-  CheckNextModelToolMessage(model, /*success=*/true, "took_effect",
+  CheckNextModelToolMessage(s.model, /*success=*/true,
                             /*expect_unknown=*/false);
-  CloseChildCleanly(loop, procs, child);
 }
 
 void RunStuckAtReplacementCase(const MutationVariant& variant) {
   CAPTURE(variant.tool);
-  IsolatedSafetyEnv env;
-  const std::string target = env.ws + "/target.txt";
-  REQUIRE(TryWriteFile(target, kBeforeContent));
-  const std::string sync_dir = env.root.Path() + "/sync-stuck";
-  REQUIRE(std::filesystem::create_directories(sync_dir));
-  const std::string marker = sync_dir + "/marker";
-  const std::string arrived = sync_dir + "/arrived";
-  const std::string release = sync_dir + "/release";
+  HostScenario s{variant, PauseMode::kRename, false, "sync-stuck"};
+  s.SubmitFirst();
+  s.WaitPaused();
 
-  EventLoop loop;
-  LoopbackModel model;
-  model.first_tool_name = variant.tool;
-  model.first_tool_args = variant.args_json;
-  model.hang_after_first = true;
-  LoopbackHttpServer srv{
-      loop, [&](std::string_view req) { return model.Handle(req); }};
-  REQUIRE(srv.ok());
-  WriteProviderConfig(env, srv.BaseUrl());
-
-  ProcDriver procs{loop};
-  HostChild child{};
-  StartHostChild(procs, env, child,
-                 {"--pause-rename-after-file=" + marker, "--pause-ordinal=1",
-                  "--arrived-file=" + arrived, "--release-file=" + release},
-                 env.state + "/sessions");
-  OpenInitializedSession(loop, procs, child);
-  REQUIRE(TryWriteFile(marker, "go\n"));
-  SubmitPromptOk(loop, procs, child, "p1", "mutate target file");
-
-  CAPTURE(child.stderr_text);
-  REQUIRE(pike::test::PumpUntil(
-      loop, [&] { return FileExists(arrived) || child.outcome.has_value(); },
-      10s));
-  REQUIRE(FileExists(arrived));
-
-  InterruptRun(loop, procs, child);
+  s.Interrupt();
   const auto after_ack = EventLoop::Now();
   // Keep the paused rename stuck in the test supervisor across the bounded
   // settle window; do not release it yet.
   REQUIRE(pike::test::PumpUntil(
-      loop,
+      s.loop,
       [&] {
-        return !FindToolCompleted(child.stdout_text, kCallId).empty() ||
-               child.outcome.has_value();
+        return !FindToolCompleted(s.child.stdout_text, kCallId).empty() ||
+               s.child.outcome.has_value();
       },
       10s));
   const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -738,10 +701,10 @@ void RunStuckAtReplacementCase(const MutationVariant& variant) {
                               .count();
   CAPTURE(elapsed_ms);
 
-  const auto completed = FindToolCompleted(child.stdout_text, kCallId);
+  const auto completed = FindToolCompleted(s.child.stdout_text, kCallId);
   REQUIRE_FALSE(completed.empty());
   CHECK(elapsed_ms >= 1500);
-  CHECK(ReadFileOrEmpty(target) == kBeforeContent);
+  CHECK(ReadFileOrEmpty(s.target) == kBeforeContent);
   CHECK(completed[0].GetBool("success") == std::optional<bool>{false});
   CHECK(completed[0].GetString("effect") ==
         std::optional<std::string_view>{"unknown"});
@@ -749,78 +712,127 @@ void RunStuckAtReplacementCase(const MutationVariant& variant) {
         std::string{"Cancelled"});
 
   REQUIRE(pike::test::PumpUntil(
-      loop,
+      s.loop,
       [&] {
-        return FindPatch(child.stdout_text, "run_finished").has_value() ||
-               child.outcome.has_value();
+        return FindPatch(s.child.stdout_text, "run_finished").has_value() ||
+               s.child.outcome.has_value();
       },
       5s));
-  const auto finished = FindPatch(child.stdout_text, "run_finished");
+  const auto finished = FindPatch(s.child.stdout_text, "run_finished");
   REQUIRE(finished.has_value());
   CHECK(finished->GetString("outcome") ==
         std::optional<std::string_view>{"aborted"});
 
   // Late completion after the unknown report: the write really does land
   // on disk afterwards, so reporting definite no effect earlier would lie.
-  REQUIRE(TryWriteFile(release, "go\n"));
+  s.ReleasePause();
   REQUIRE(pike::test::PumpUntil(
-      loop, [&] { return ReadFileOrEmpty(target) == kAfterContent; }, 5s));
-  PumpBriefly(loop, 200ms);
+      s.loop, [&] { return ReadFileOrEmpty(s.target) == kAfterContent; }, 5s));
+  PumpBriefly(s.loop, 200ms);
 
   const auto completed_after_late =
-      FindToolCompleted(child.stdout_text, kCallId);
+      FindToolCompleted(s.child.stdout_text, kCallId);
   CHECK(completed_after_late.size() == 1U);
-  const auto snap = FetchSnapshot(loop, procs, child, "snap1");
+  const auto snap = FetchSnapshot(s.loop, s.procs, s.child, "snap1");
   REQUIRE(snap.has_value());
   CheckSingleToolResult(completed_after_late,
                         SnapshotToolResults(*snap, kCallId),
                         /*success=*/false, "unknown");
 
-  model.hang_after_first = false;
-  VerifyNextModelCarriesToolResult(loop, procs, child, model, /*success=*/false,
-                                   "unknown", /*expect_unknown=*/true);
-  CloseChildCleanly(loop, procs, child);
+  s.model.hang_after_first = false;
+  VerifyNextModelCarriesToolResult(s.loop, s.procs, s.child, s.model,
+                                   /*success=*/false, /*expect_unknown=*/true);
 }
 
 void RunOrdinaryWriteWithoutFsyncCase(const MutationVariant& variant) {
   CAPTURE(variant.tool);
-  IsolatedSafetyEnv env;
-  const std::string target = env.ws + "/target.txt";
-  REQUIRE(TryWriteFile(target, kBeforeContent));
+  HostScenario s{variant, PauseMode::kNone, /*deny_fsync=*/true};
+  s.SubmitFirst();
 
-  EventLoop loop;
-  LoopbackModel model;
-  model.first_tool_name = variant.tool;
-  model.first_tool_args = variant.args_json;
-  model.hang_after_first = true;
-  LoopbackHttpServer srv{
-      loop, [&](std::string_view req) { return model.Handle(req); }};
-  REQUIRE(srv.ok());
-  WriteProviderConfig(env, srv.BaseUrl());
-
-  ProcDriver procs{loop};
-  HostChild child{};
-  StartHostChild(procs, env, child, {"--deny-fsync"}, env.state + "/sessions");
-  OpenInitializedSession(loop, procs, child);
-  SubmitPromptOk(loop, procs, child, "p1", "mutate target file");
-
-  CAPTURE(child.stderr_text);
+  CAPTURE(s.child.stderr_text);
   REQUIRE(pike::test::PumpUntil(
-      loop,
+      s.loop,
       [&] {
-        return !FindToolCompleted(child.stdout_text, kCallId).empty() ||
-               child.outcome.has_value();
+        return !FindToolCompleted(s.child.stdout_text, kCallId).empty() ||
+               s.child.outcome.has_value();
       },
       10s));
 
-  const auto completed = FindToolCompleted(child.stdout_text, kCallId);
+  const auto completed = FindToolCompleted(s.child.stdout_text, kCallId);
   REQUIRE(completed.size() == 1U);
   CHECK(completed[0].GetBool("success") == std::optional<bool>{true});
   CHECK(completed[0].GetString("effect") ==
         std::optional<std::string_view>{"took_effect"});
-  CHECK(ReadFileOrEmpty(target) == kAfterContent);
-  CHECK_FALSE(WorkspaceHasTempResidue(env.ws));
-  CloseChildCleanly(loop, procs, child);
+  CHECK(ReadFileOrEmpty(s.target) == kAfterContent);
+  CHECK_FALSE(WorkspaceHasTempResidue(s.env.ws));
+}
+
+void UseEditManyScript(HostScenario& s) {
+  const std::string a_path = s.env.ws + "/a.txt";
+  const std::string b_path = s.env.ws + "/b.txt";
+  REQUIRE(TryWriteFile(a_path, "before-a\n"));
+  REQUIRE(TryWriteFile(b_path, "before-b\n"));
+
+  pike::json::Writer script;
+  script.BeginObject();
+  script.Field(
+      "code",
+      std::string{
+          "return await tools.edit_many({files:[{path:'a.txt',"
+          "content:'after-a\\n'},{path:'b.txt',content:'after-b\\n'}]});"});
+  script.EndObject();
+  s.model.first_tool_name = "codemode";
+  s.model.first_tool_args = script.Finish();
+}
+
+void RunEditManyBeforePublicationCase() {
+  HostScenario s{WriteVariant(), PauseMode::kStaging, false, "sync-em-before"};
+  UseEditManyScript(s);
+  s.SubmitFirst("edit both files");
+  s.WaitPaused();
+
+  s.Interrupt();
+  s.ReleasePause();
+  WaitForToolReportAndRunFinished(s.loop, s.child);
+  PumpBriefly(s.loop, 300ms);
+
+  const std::string a_path = s.env.ws + "/a.txt";
+  const std::string b_path = s.env.ws + "/b.txt";
+  CHECK(ReadFileOrEmpty(a_path) == "before-a\n");
+  CHECK(ReadFileOrEmpty(b_path) == "before-b\n");
+  CHECK_FALSE(WorkspaceHasTempResidue(s.env.ws));
+  const auto completed = FindToolCompleted(s.child.stdout_text, kCallId);
+  REQUIRE(completed.size() == 1U);
+  CHECK(completed[0].GetBool("success") == std::optional<bool>{false});
+  CHECK(completed[0].GetString("effect") !=
+        std::optional<std::string_view>{"took_effect"});
+}
+
+void RunEditManyAfterFirstPublishedCase() {
+  HostScenario s{WriteVariant(), PauseMode::kRename, false, "sync-em-after1"};
+  UseEditManyScript(s);
+  s.SubmitFirst("edit both files");
+  s.WaitPaused();
+
+  s.Interrupt();
+  s.ReleasePause();
+  const std::string a_path = s.env.ws + "/a.txt";
+  const std::string b_path = s.env.ws + "/b.txt";
+  // First rename completes; worker must observe cancellation before staging
+  // or replacing b.txt even if script teardown detached its coroutine.
+  REQUIRE(pike::test::PumpUntil(
+      s.loop, [&] { return ReadFileOrEmpty(a_path) == "after-a\n"; }, 5s));
+  PumpBriefly(s.loop, 300ms);
+
+  CAPTURE(s.child.stderr_text);
+  CHECK(ReadFileOrEmpty(a_path) == "after-a\n");
+  CHECK(ReadFileOrEmpty(b_path) == "before-b\n");
+  CHECK_FALSE(WorkspaceHasTempResidue(s.env.ws));
+  const auto completed = FindToolCompleted(s.child.stdout_text, kCallId);
+  REQUIRE(completed.size() == 1U);
+  CHECK(completed[0].GetBool("success") == std::optional<bool>{false});
+  CHECK(completed[0].GetString("effect") !=
+        std::optional<std::string_view>{"definitely_no_effect"});
 }
 
 }  // namespace workspace_write_cancellation_test
@@ -861,5 +873,15 @@ TEST_CASE("Ordinary workspace writes do not fsync before replacement") {
   } else {
     SUBCASE("write") { RunOrdinaryWriteWithoutFsyncCase(WriteVariant()); }
     SUBCASE("edit") { RunOrdinaryWriteWithoutFsyncCase(EditVariant()); }
+  }
+}
+
+TEST_CASE("Interrupted script edit_many stops replacing later files") {
+  using namespace workspace_write_cancellation_test;
+  SUBCASE("before first file replacement") {
+    RunEditManyBeforePublicationCase();
+  }
+  SUBCASE("after first file published") {
+    RunEditManyAfterFirstPublishedCase();
   }
 }

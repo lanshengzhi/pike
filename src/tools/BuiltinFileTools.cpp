@@ -174,12 +174,8 @@ mode_t ReadProcessUmask() noexcept {
   return mode_t{0022};
 }
 
-// Atomic replacement (`rename`) is the cancellation boundary (L3b Q70, L4
-// Q127): every error returned before a successful `rename` leaves the target
-// untouched and unlinks the staged temporary file (definitely no effect),
-// while `Ok()` means `rename` succeeded (`took_effect`). Ordinary workspace
-// writes keep process-crash consistency via temp + rename without a
-// stable-media `fsync` (L3b Q68, L4 Q125, L6 Q77).
+// Atomic `rename` is the cancellation boundary (L3b Q70, L4 Q127): pre-rename
+// errors unlink staging and leave target unchanged; no fsync (L3b Q68, Q77).
 pike::Status WriteFileAtomicallyWithIdentity(
     const std::string& path, std::string_view content, mode_t default_mode,
     std::optional<DeviceInode> expected_identity,
@@ -2189,6 +2185,9 @@ pike::Result<PlannedFileEdit> PlanEditManyEntry(const EditManyFileEntry& entry,
 
 pike::Status CommitPlannedFileEdit(const PlannedFileEdit& p,
                                    pike::CancelToken cancel_token) {
+  if (cancel_token.IsCancelled()) {
+    return pike::Fail(pike::ErrorCode::kCancelled, "Operation aborted");
+  }
   if (p.create_parents) {
     const std::string parent_dir = pike::DirectoryOfPath(p.write_target);
     if (!parent_dir.empty()) {
