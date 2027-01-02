@@ -1479,8 +1479,14 @@ pike::Task<codemode::HostReply> ExecuteNestedCallCoroutine(
     std::string parent_call_id, BashSessionEnv bash_env,
     pike::CancelToken token,
     codemode::NestedCallHost::OperatorWaitObserver on_operator_wait) {
-  auto prepared = co_await ImplT::PrepareCallWhenReady(
-      owner, std::move(req), detail::ResultFor::kScript, token);
+  // Any connecting namespace has already settled before this call reaches
+  // the pipeline. Resolve eligibility again against the current catalog.
+  const ImplT* current = owner.Get();
+  if (current == nullptr || token.IsCancelled()) {
+    co_return codemode::HostReply{.value = "Operation aborted",
+                                  .effect = pike::ai::ToolEffect::kNotStarted};
+  }
+  auto prepared = current->PrepareCall(req, detail::ResultFor::kScript);
   if (!prepared.has_value()) {
     ToolOutcome& failed = prepared.error().outcome;
     const ImplT* impl = owner.Get();
@@ -1880,6 +1886,11 @@ codemode::NestedCallHost ToolPipeline::Impl::BuildCodemodeHost(
       .max_concurrent_nested_calls =
           config.codemode.max_concurrent_nested_calls,
       .max_tool_calls = config.codemode.max_tool_calls,
+      .is_callable =
+          [weak](std::string_view name) {
+            const Impl* cur = weak.Get();
+            return cur != nullptr && IsCallableFromScript(*cur, name);
+          },
       .is_read_only = [weak](std::string_view tool_name) -> bool {
         const Impl* cur = weak.Get();
         if (cur == nullptr) {

@@ -632,6 +632,50 @@ TEST_CASE(
   }
 }
 
+TEST_CASE("Daemon Execution Policy updates stay within launch authority") {
+  IsolatedCliEnv cli;
+  EventLoop loop;
+  ScopedTestDaemon daemon{loop, cli, {"--no-mcp"}};
+  HostTestClient client{loop};
+  REQUIRE(client.ConnectUnix(daemon.sock));
+  client.SendRequest("attach", "daemon_attach", [&](json::Writer& w) {
+    w.Field("key", "policy");
+    w.Field("protocol_version", kHostProtocolVersion);
+    w.BeginObject("session_spec");
+    w.Field("session_mode", "in_memory");
+    w.Field("cwd", cli.Root());
+    w.Field("provider", "mock");
+    w.Field("no_mcp", true);
+    w.RawField("execution_policy",
+               R"({"preset":"approval_required","edit_workspace":"deny"})");
+    w.EndObject();
+  });
+  REQUIRE(ParseJson(client.WaitResponse("attach")).GetBool("success") == true);
+  (void)client.WaitEvent("snapshot");
+  const auto replace = [&](std::string_view value) {
+    client.SendRequest("policy", "set_execution_policy",
+                       [&](json::Writer& w) { w.RawField("policy", value); });
+    return ParseJson(client.WaitResponse("policy"));
+  };
+  CHECK(replace(R"({"preset":"full_access"})").GetBool("success") == false);
+  CHECK(replace(R"({"preset":"approval_required"})").GetBool("success") ==
+        false);
+  CHECK(
+      replace(
+          R"({"preset":"approval_required","edit_workspace":"deny","extra_read_roots":["/"]})")
+          .GetBool("success") == false);
+  CHECK(
+      replace(
+          R"({"preset":"approval_required","edit_workspace":"deny","bash":"deny"})")
+          .GetBool("success") == true);
+  const auto restored =
+      replace(R"({"preset":"approval_required","edit_workspace":"deny"})");
+  REQUIRE(restored.GetBool("success") == true);
+  const auto policy = JsonPath(restored, "data", "policy");
+  CHECK(policy.GetString("edit_workspace") == "deny");
+  CHECK(policy.GetString("bash") == "ask");
+}
+
 TEST_CASE(
     "Resident Daemon: unexpected disconnect interrupts run and cancels "
     "interactions before idle TTL reaps the turn-settled session") {

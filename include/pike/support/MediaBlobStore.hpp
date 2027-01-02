@@ -121,7 +121,10 @@ class MediaBlobStore {
                                             std::string filename = {}) const;
   [[nodiscard]] Result<MediaRef> StoreFile(std::string_view path,
                                            std::string filename = {}) const;
+  // Checks the SHA-256 of a private regular file. Returns kInvalidArgument
+  // above kMaxPdfAttachmentBytes and kIoError for a digest mismatch.
   [[nodiscard]] Result<std::string> ReadBytes(std::string_view sha256) const;
+  // True only when ReadBytes would return verified content.
   [[nodiscard]] bool Contains(std::string_view sha256) const;
 
  private:

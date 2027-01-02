@@ -1,5 +1,6 @@
 #include "MarkdownRenderer.hpp"
 
+#include "TerminalSanitize.hpp"
 #include "TextLayout.hpp"
 #include "ToolRenderers.hpp"
 #include "pike/tui/internal/SyntaxHighlight.hpp"
@@ -614,6 +615,8 @@ std::vector<std::string> RenderMarkdownLines(
     const MarkdownRenderOptions& options) {
   width = std::max(1, width);
   if (markdown.empty()) return {};
+  const std::string clean = SanitizeUntrustedOutput(markdown);
+  markdown = clean;
   MdCtx ctx{.width = width, .theme = &theme, .opts = &options};
   MD_PARSER parser{};
   parser.flags = MD_FLAG_TABLES | MD_FLAG_STRIKETHROUGH | MD_FLAG_TASKLISTS |

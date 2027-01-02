@@ -29,14 +29,12 @@ class SessionMedia {
   [[nodiscard]] Result<pike::MediaRef> Store(
       std::span<const std::uint8_t> bytes, std::string filename);
   [[nodiscard]] Result<std::string> Read(std::string_view sha256) const;
-  // Fails with kNotFound, and drops the cached encoding, once the blob behind
-  // a cached encoding is gone.
+  // Verify durable bytes on every read, even on a cache hit. The encoding
+  // can only be reused once the backing blob matches its digest.
   [[nodiscard]] Result<std::string> ReadBase64(std::string_view sha256);
 
  private:
   using Base64LruList = std::list<std::pair<std::string, std::string>>;
-
-  [[nodiscard]] bool HasBlob(const std::string& sha256) const;
 
   std::optional<pike::MediaBlobStore> durable_{};
   std::unordered_map<std::string, std::string> memory_blobs_{};

@@ -2,8 +2,7 @@
 
 #include "pike/support/ImageUtils.hpp"
 
-#include <filesystem>
-#include <system_error>
+#include <utility>
 
 namespace pike::session {
 
@@ -46,30 +45,21 @@ Result<std::string> SessionMedia::Read(std::string_view sha256) const {
               "media blob not found: " + std::string{sha256});
 }
 
-bool SessionMedia::HasBlob(const std::string& sha256) const {
-  if (memory_blobs_.contains(sha256)) return true;
-  if (!durable_.has_value()) return false;
-  const auto path = durable_->BlobPath(sha256);
-  if (!path.has_value()) return false;
-  std::error_code ec;
-  return std::filesystem::exists(*path, ec) && !ec;
-}
-
 Result<std::string> SessionMedia::ReadBase64(std::string_view sha256) {
   const std::string key{sha256};
-  if (const auto it = base64_index_.find(key); it != base64_index_.end()) {
-    if (HasBlob(key)) {
-      base64_lru_.splice(base64_lru_.begin(), base64_lru_, it->second);
-      return it->second->second;
-    }
-    base64_bytes_ -= it->second->second.size();
-    base64_lru_.erase(it->second);
-    base64_index_.erase(it);
-    return Fail(ErrorCode::kNotFound, "media blob not found: " + key);
-  }
+  const auto it = base64_index_.find(key);
   auto raw = Read(sha256);
   if (!raw.has_value()) {
+    if (it != base64_index_.end()) {
+      base64_bytes_ -= it->second->second.size();
+      base64_lru_.erase(it->second);
+      base64_index_.erase(it);
+    }
     return std::unexpected(raw.error());
+  }
+  if (it != base64_index_.end()) {
+    base64_lru_.splice(base64_lru_.begin(), base64_lru_, it->second);
+    return it->second->second;
   }
   std::string b64 = pike::Base64Encode(std::span<const std::uint8_t>{
       reinterpret_cast<const std::uint8_t*>(raw->data()), raw->size()});

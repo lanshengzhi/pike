@@ -1,5 +1,6 @@
 #pragma once
 
+#include "pike/frontend/TerminalText.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/PipeFramer.hpp"
 #include "pike/support/Result.hpp"
@@ -79,7 +80,9 @@ class StdoutLineWriter {
 
   void WriteLine(std::string_view line) {
     if (failed_) return;
-    if (const auto st = framer_.EnqueueLine(line); !st.has_value()) {
+    const auto shown = frontend::ShowIfTerminal(fd_, line);
+    const auto st = framer_.EnqueueLine(shown ? shown->View() : line);
+    if (!st.has_value()) {
       Fail(st.error().message);
       return;
     }

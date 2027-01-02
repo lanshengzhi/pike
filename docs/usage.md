@@ -9,13 +9,14 @@ Run `pike` in your workspace. For a [development build](../README.md), substitut
 | Work interactively | `pike` | Terminal editor, optional launch prompts | Terminal UI |
 | Get the agent's last answer | `pike -p` or `pike --mode text` | Prompts, `@file`, piped text | Final assistant text |
 | Observe an agent run | `pike --mode json` | Same as text mode | One JSON event per line |
-| Run independent tasks | `pike --mode agents` | One JSON task per line on stdin | One JSON result per task |
 | Drive a session from an application | `pike --mode host` | Host Protocol frames on stdin | Responses, events and interaction requests |
 | Generate text directly | `pike generate` | Text or a JSON request | Text or one JSON result with `--json` |
 
-Without a mode flag, Pike opens the UI when **both stdin and stdout are terminals**. Redirect either stream and Pike uses text mode. With no input, plain noninteractive `pike` prints help. Explicit print modes require input. Both `host` and `agents` reject positional prompts and `-p`.
+Without a mode flag, Pike opens the UI when **both stdin and stdout are terminals**. Redirect either stream and Pike uses text mode. With no input, plain noninteractive `pike` prints help. Explicit print modes require input. `host` rejects positional prompts and `-p`.
 
 Agent runs can execute commands and change files. Print mode has no operator to answer approval requests. Review [tool selection and permissions](tools.md) before automating it. `--no-session` keeps [session history](sessions.md) in memory and still allows tool effects.
+
+When stdout or stderr is a terminal, Pike removes control sequences from outside text. An unfinished sequence stops at the end of its line. It replaces other controls and hidden or direction-changing characters with `?`, keeping line breaks and tabs for layout. This applies to model replies, names, paths, Lifecycle Hook messages and errors. Decision prompts show escapes such as `\x1b` and `\u{202e}` so you can inspect the original text. Pike adds its own colors after cleaning the text. Each stream redirected to a pipe or file receives its original bytes.
 
 ## Work in the terminal
 
@@ -60,16 +61,9 @@ With `--mode json`, read the initial `snapshot` and subsequent `patch` events th
 
 To estimate usage for this invocation, take the latest `turn_telemetry_updated` patch carrying `turn_telemetry.billed_usage` for each new turn ID. Exclude earlier history and repeated totals. Context occupancy describes the latest eligible call. Check `cost_source` for estimates. Missing usage or `has_known_cost: false` leaves the charge unknown.
 
-## Run a batch or connect an application
+## Connect an application
 
-```sh
-printf '%s\n' '{"id":"a","prompt":"Say hello"}' '{"id":"b","prompt":"Say goodbye"}' |
-  PIKE_PROVIDER=mock pike --mode agents --max-concurrency 2
-```
-
-Use a unique nonempty `id` and a `prompt` per task. Optional `cwd` and `model` override the defaults. Pike reads to EOF, runs separate in-memory sessions and emits `agent_result` lines after the batch drains. Match by `id` and check each `status`, `text`, `usage` and optional `error`. Invalid input exits `2`. Any failed or aborted task makes the batch exit `1`.
-
-For live control, start `pike --mode host`, send `initialize` and follow the [Host Protocol](host-protocol.md). A successful prompt response acknowledges submission. Watch events for completion and answer interaction requests on the same connection.
+Start one `pike --mode host` process per independent Agent. The application schedules work across processes. Send `initialize` and follow the [Host Protocol](host-protocol.md). A successful prompt response acknowledges submission. Watch events for completion and answer interaction requests on the same connection.
 
 ## Generate one result
 
@@ -80,9 +74,9 @@ printf '%s\n' '{"prompt":"Suggest a title","max_tokens":32}' | PIKE_PROVIDER=moc
 
 Plain `generate` uses `--prompt`, space-joined positional text or, if neither is present, piped text. With `--json` and no command-line prompt, send one request object on stdin. Command-line options such as `--model` and `--timeout-ms` override corresponding fields. `--timeout-ms` adds a caller deadline; omitting it adds none, while the [inference request idle and transfer limits](configuration.md#limit-inference-request-time) always apply. The default path uses no agent tools and saves no session.
 
-- On success, read `text` and check `provider` and `model` for the selected route. `response_model` is the identity reported upstream when available. Check optional `usage` and `warnings`. JSON errors appear under `error` on stdout. Plain-text errors go to stderr. Check the exit status in both cases.
-- For structured output, include `"output_schema":{"name":"answer","json_schema":{"type":"object"},"strict":true}` in the request. Pike forwards the schema and extracts parseable JSON into `json`, including from surrounding prose. Validate the value against your schema before using it.
-- Use `attachments` for images or PDFs, for example `"attachments":[{"path":"chart.png"}]`. A rejected request can trigger another call with text only or with the schema in the prompt. `"investigate":{"cwd":"."}` enables multiple turns with read-only `read`, `grep`, `find` and `ls` tools. A single result can involve several billable calls.
+- On success, read `text` and check `provider` and `model` for the selected route. `response_model` is the identity reported upstream when available. Check optional `usage` and `warnings`. Generate exits `0` on success, `1` on execution, model, truncation, output or request-validation failure (and for incomplete, refused, filtered, empty or tool-only model replies even when partial text is non-empty), and `2` on invalid command-line arguments, stdin input errors or malformed stdin request JSON. JSON errors appear under `error` on stdout with `--json`. Plain-text errors go to stderr without `--json`. Check the exit status in both cases.
+- `--json` only selects the JSON result envelope; it does not require model text to be JSON and omits `json` from the result unless `output_schema` is set. For a structured result, include `"output_schema":{"name":"answer","json_schema":{"type":"object"},"strict":true}` in the request. Pike forwards the schema natively (`strict` is sent as the requested wire constraint) and requires `text` to be exactly one complete JSON value — an object, array, string, number, boolean or `null` — surrounded only by JSON whitespace (space, tab, LF, CR). Fenced JSON, prose before or after a value, multiple values, non-JSON whitespace such as `\f` or `\v`, malformed or truncated text, and length-truncated or filtered finishes fail with exit `1`; Pike does not extract from fences or prose, repair text, choose among values or make a repair inference. `json` holds the parsed value (a `null` value stays present as `"null"`), while `text` keeps the reply text unchanged. Pike checks syntax only: a parseable value can still violate your schema (for example a missing required property or wrong type), so always validate `json` against your schema before using it.
+- Use `attachments` for images or PDFs, for example `"attachments":[{"path":"chart.png"}]`. A rejected request can still trigger another call with text only or with the schema in the prompt on upstream HTTP 400; even such a fallback reply must satisfy the single-JSON-value and normal-completion rules above. `"investigate":{"cwd":"."}` enables multiple turns with read-only `read`, `grep`, `find` and `ls` tools. A single result in these cases can involve several billable calls.
 
 The standalone command contacts the configured provider directly. Applications using a Resident Daemon can send [`daemon_generate_text`](host-protocol.md#generate-text) over its control socket. Both use the same [Generate request fields](../include/pike/cli/GenerateCommand.hpp).
 

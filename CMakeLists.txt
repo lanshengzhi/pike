@@ -216,7 +216,7 @@ target_link_libraries(pike_ai
 )
 pike_enable_fast_build(pike_ai STD)
 
-include(cmake/GenerateSessionExportHtmlAssets.cmake)
+include(cmake/EmbedCompressedAssets.cmake)
 pike_embed_codemode_prelude(PIKE_CODEMODE_PRELUDE_ASSET)
 file(GLOB PIKE_TOOLS_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/tools/*.cpp")
 add_library(pike_tools STATIC ${PIKE_TOOLS_SOURCES} ${PIKE_CODEMODE_PRELUDE_ASSET})
@@ -230,13 +230,9 @@ target_link_libraries(pike_tools
 )
 pike_enable_fast_build(pike_tools STD)
 
-pike_embed_session_export_html(PIKE_SESSION_EXPORT_HTML_ASSETS)
 file(GLOB PIKE_SESSION_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/session/*.cpp")
-add_library(pike_session STATIC ${PIKE_SESSION_SOURCES} ${PIKE_SESSION_EXPORT_HTML_ASSETS})
-target_include_directories(pike_session PRIVATE
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/session
-  ${CMAKE_CURRENT_BINARY_DIR}/generated
-)
+add_library(pike_session STATIC ${PIKE_SESSION_SOURCES})
+target_include_directories(pike_session PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/session)
 target_link_libraries(pike_session
   PUBLIC pike_ai pike_config pike_tools pike_support pike_compile_options
 )
@@ -252,18 +248,11 @@ target_link_libraries(pike_frontend
 )
 pike_enable_fast_build(pike_frontend STD)
 
-file(GLOB PIKE_AGENTS_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/agents/*.cpp")
-add_library(pike_agents STATIC ${PIKE_AGENTS_SOURCES})
-target_link_libraries(pike_agents
-  PUBLIC pike_frontend pike_support pike_compile_options
-)
-pike_enable_fast_build(pike_agents STD)
-
 file(GLOB PIKE_CLI_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/cli/*.cpp")
 add_library(pike_cli STATIC ${PIKE_CLI_SOURCES})
 target_include_directories(pike_cli PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/cli)
 target_link_libraries(pike_cli
-  PUBLIC pike_agents pike_frontend pike_session pike_support pike_compile_options
+  PUBLIC pike_frontend pike_session pike_support pike_compile_options
 )
 pike_enable_fast_build(pike_cli STD)
 
@@ -344,7 +333,6 @@ target_link_libraries(pike_tests
     pike_support
     pike_config
     pike_frontend
-    pike_agents
     pike_cli
     pike_tui
     pike_ai

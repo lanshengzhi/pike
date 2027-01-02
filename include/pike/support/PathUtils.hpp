@@ -21,6 +21,11 @@ namespace pike {
 [[nodiscard]] Result<std::string> ResolvePathToCwd(std::string_view raw_path,
                                                    std::string_view cwd = {});
 
+// Resolve an existing directory with filesystem semantics for symlinks and
+// '..'.
+[[nodiscard]] Result<std::string> ResolveDirectoryToCwd(
+    std::string_view raw_path, std::string_view cwd);
+
 // Returns ordered deduplicated candidate paths for `raw_path`: the literal
 // path first (preserving Unicode space characters as written, after trimming
 // ASCII whitespace, stripping leading '@', and decoding local `file://` URIs),

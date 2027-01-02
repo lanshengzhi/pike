@@ -1,5 +1,7 @@
 #pragma once
 
+#include "pike/support/Result.hpp"
+
 #include <cstdint>
 #include <map>
 #include <optional>
@@ -110,8 +112,8 @@ struct ExecutionPolicy {
   PolicyDisposition mcp_mutating{PolicyDisposition::kAllow};
   PolicyDisposition other_dynamic{PolicyDisposition::kAllow};
   // Additional allowed roots beyond the session workspace root
-  // (`[cwd, ...extra_roots]`). Every root is canonicalized via realpath;
-  // invalid roots are ignored (fail closed).
+  // The Session Channel rejects invalid directories before publishing a policy.
+  // The Tool Pipeline ignores roots it cannot resolve at use.
   std::vector<std::string> extra_roots{};
   // Additional read-only allowed roots beyond `[cwd, ...extra_roots]`.
   // Reads (`read`, `grep`, `find`, `ls`, `read_many`) targeting paths inside
@@ -177,6 +179,16 @@ struct ExecutionPolicy {
 
   bool operator==(const ExecutionPolicy&) const = default;
 };
+
+// Resolve and validate explicit authorization roots before publishing a policy.
+[[nodiscard]] Status ResolvePolicyRoots(ExecutionPolicy& policy,
+                                        std::string_view cwd);
+
+// Check that tool and server rules only tighten their categories and that the
+// candidate stays within the supplied preset or launch policy. Resolve roots
+// against the Session cwd before comparing launch authority.
+[[nodiscard]] Status ValidatePolicyReplacement(
+    const ExecutionPolicy& launch, const ExecutionPolicy& candidate);
 
 enum class SessionGrantKind : std::uint8_t {
   kWorkspaceEdits = 0,
