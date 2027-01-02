@@ -80,19 +80,25 @@ struct ResolvedSessionPath {
 // `.`, starting and ending alphanumeric.
 [[nodiscard]] bool IsValidSessionId(std::string_view id) noexcept;
 
+// Collection queries return healthy results and can report incomplete coverage
+// through diagnostics. Unreadable histories are never selectable as healthy.
+using SessionDiagnostics = std::vector<std::string>;
+
 // Lists persisted JSONL sessions for `cwd` (or inside an explicit
 // `session_dir`). Never creates directories or files on disk.
 [[nodiscard]] Result<std::vector<SessionSummary>> ListPersistedSessions(
-    std::string_view session_dir = {}, std::string_view cwd = {});
+    std::string_view session_dir = {}, std::string_view cwd = {},
+    SessionDiagnostics* diagnostics = nullptr);
 
 // Lists persisted JSONL sessions across all workspaces under
 // `<data_dir>/sessions/` (or inside an explicit `session_dir` without cwd
 // filtering). Never creates directories or files on disk.
 [[nodiscard]] Result<std::vector<SessionSummary>> ListAllPersistedSessions(
-    std::string_view session_dir = {});
+    std::string_view session_dir = {},
+    SessionDiagnostics* diagnostics = nullptr);
 
 // Resolves a `--session` / `--fork` argument (`.jsonl` file path, exact ID, or
-// literal ID prefix) against the local workspace first, then globally.
+// unique ID prefix). An exact ID takes precedence over a prefix.
 [[nodiscard]] Result<ResolvedSessionPath> ResolveSessionPath(
     std::string_view arg, std::string_view cwd = {},
     std::string_view session_dir = {});
@@ -109,10 +115,12 @@ struct ResolvedSessionPath {
 
 // Standalone session JSONL export for `pike session export`.
 // Exports a session (by ID, prefix, or `.jsonl` path) to `output_path`
-// (default `pike-session-<id>.jsonl` in `cwd`).
+// (default `pike-session-<id>.jsonl` in `cwd`). Damaged histories are copied
+// verbatim to an unused path for inspection, with the error in diagnostics.
 [[nodiscard]] Result<std::string> ExportSessionToJsonl(
     std::string_view session_arg, std::string_view output_path = {},
-    std::string_view cwd = {}, std::string_view session_dir = {});
+    std::string_view cwd = {}, std::string_view session_dir = {},
+    SessionDiagnostics* diagnostics = nullptr);
 
 // Deletes a persisted session `.jsonl` file by path or session ID.
 [[nodiscard]] Result<void> DeletePersistedSession(
@@ -127,7 +135,8 @@ struct ResolvedSessionPath {
 // Searches persisted JSONL sessions (workspace-scoped or all workspaces).
 [[nodiscard]] Result<std::vector<SessionSearchHit>> SearchPersistedSessions(
     std::string_view query, bool all_workspaces = false, std::size_t limit = 10,
-    std::string_view cwd = {}, std::string_view session_dir = {});
+    std::string_view cwd = {}, std::string_view session_dir = {},
+    SessionDiagnostics* diagnostics = nullptr);
 
 // Imports a JSONL session file into the resolved session directory and returns
 // the imported session's `.jsonl` file path.

@@ -106,6 +106,8 @@ struct SessionSnapshot {
   SessionHeader header{};
   SessionSummary summary{};
   std::vector<StoredRecord> records{};
+  std::optional<std::uint64_t> incomplete_tail_offset{};
+  std::string recovery_notice{};
   std::size_t unsupported_record_count{0};
   bool has_deferred_prefix{false};
   DeferredPrefixIndex deferred_index{};
@@ -150,10 +152,8 @@ void SortSummaries(std::vector<SessionSummary>& summaries);
 [[nodiscard]] Result<SessionHeader> ReadSessionHeaderOnly(
     std::string_view file_path);
 [[nodiscard]] Result<SessionSummary> ReadSessionSummaryFromJsonlFile(
-    std::string_view input_path, std::string_view fallback_cwd = {});
-[[nodiscard]] Result<SessionSnapshot> ParseJsonlContent(
-    std::string_view content, std::string_view file_path,
-    std::string_view fallback_cwd);
+    std::string_view input_path, std::string_view fallback_cwd,
+    SessionDiagnostics* diagnostics);
 [[nodiscard]] Result<SessionSnapshot> ParseSnapshotFromJsonlFile(
     std::string_view input_path, std::string_view fallback_cwd,
     bool lazy_pre_compaction = false);
@@ -194,6 +194,19 @@ HydrateDeferredEntriesFromJsonlFile(
 
 }  // namespace detail
 
+// The ID reservation precedes publication and outlives the history file lock.
+struct SessionWriter {
+  [[nodiscard]] static Result<SessionWriter> Reserve(std::string_view dir,
+                                                     std::string_view id);
+  [[nodiscard]] static Result<SessionWriter> Open(std::string_view path,
+                                                  std::string_view id);
+  [[nodiscard]] Status LockFile(std::string_view path);
+  [[nodiscard]] Status TrimIncompleteTail(const SessionSnapshot& snap) const;
+
+  pike::AdvisoryFileLock reservation{};
+  pike::AdvisoryFileLock file{};
+};
+
 class JsonlSessionStore {
  public:
   ~JsonlSessionStore() = default;
@@ -217,36 +230,18 @@ class JsonlSessionStore {
 
   [[nodiscard]] std::string BuildSessionFilePath(
       std::string_view session_id, std::string_view iso_timestamp) const;
-  [[nodiscard]] Result<std::string> EnsureSessionFile(
-      std::string_view session_id, std::string_view explicit_name = {},
-      std::string_view parent_session = {},
-      std::string_view workspace_override = {},
-      std::string_view timestamp_iso = {},
-      std::string_view file_path_override = {});
-  [[nodiscard]] Result<std::string> CreateSessionWithRecord(
-      std::string_view session_id, std::string_view explicit_name,
-      const ConversationRecord& record, std::string_view parent_session = {},
-      std::string_view record_id_override = {},
-      std::string_view timestamp_iso = {},
-      std::string_view workspace_override = {},
-      std::string_view file_path_override = {}, std::string_view turn_id = {});
-  [[nodiscard]] Result<std::string> Append(
-      std::string_view session_id, std::string_view parent_id,
-      const ConversationRecord& record,
-      std::string_view record_id_override = {},
-      std::string_view timestamp_iso = {}, std::string_view turn_id = {});
+  [[nodiscard]] Result<SessionWriter> ReserveNew(std::string_view id) const;
   [[nodiscard]] Result<std::vector<std::string>> AppendBatch(
       std::string_view session_id, std::string_view initial_parent_id,
-      std::span<const ConversationRecord> records,
-      std::string_view turn_id = {});
-  [[nodiscard]] std::optional<std::string> FindFileForSessionId(
-      std::string_view session_id) const;
+      std::span<const ConversationRecord> records, std::string_view turn_id,
+      const SessionHeader* new_header, const SessionWriter& owner);
   [[nodiscard]] Result<std::string> ResolveExistingFilePath(
       std::string_view session_id_or_path) const;
   [[nodiscard]] Result<SessionSnapshot> LoadSession(
       std::string_view session_id_or_path, bool lazy_pre_compaction = false);
   [[nodiscard]] Result<std::vector<SessionSummary>> ListSessions(
-      std::string_view workspace_filter = {}) const;
+      std::string_view workspace_filter = {},
+      SessionDiagnostics* diagnostics = nullptr) const;
   [[nodiscard]] Result<std::string> ForkSession(
       std::string_view source_id_or_path, std::string_view new_cwd = {},
       std::string_view explicit_new_id = {});
@@ -264,8 +259,8 @@ class JsonlSessionStore {
   [[nodiscard]] Status RenameSession(std::string_view session_id_or_path,
                                      std::string_view new_name);
   [[nodiscard]] Result<std::vector<SessionSearchHit>> SearchSessions(
-      std::string_view query, std::string_view workspace_filter = {},
-      std::size_t limit = 10) const;
+      std::string_view query, std::string_view workspace_filter,
+      std::size_t limit, SessionDiagnostics* diagnostics) const;
   [[nodiscard]] static Result<std::string> ExportToJsonlFile(
       const SessionHeader& header, std::span<const StoredRecord> records,
       std::string_view default_cwd, std::string_view output_path = {},
@@ -280,13 +275,13 @@ class JsonlSessionStore {
 
   [[nodiscard]] std::string MakeNewFilePath(
       std::string_view session_id, std::string_view iso_timestamp) const;
-  [[nodiscard]] std::optional<std::string> ResolvePersistedFilePath(
+  [[nodiscard]] Result<std::optional<std::string>> ResolvePersistedFilePath(
       std::string_view session_id_or_path, bool allow_prefix) const;
   [[nodiscard]] std::unordered_set<std::string>& UsedIdsFor(
       std::string_view session_id) const;
   void SeedUsedIds(const SessionSnapshot& snap) const;
   [[nodiscard]] Result<std::string> CommitNewSnapshot(
-      SessionSnapshot snap, std::string_view file_path_override = {});
+      SessionSnapshot snap, const SessionWriter* owner = nullptr);
   [[nodiscard]] Status AppendStoredRecords(
       std::string_view session_id, std::span<const StoredRecord> records);
 
@@ -315,11 +310,15 @@ class ConversationHistory {
       std::string_view cwd_override = {});
   static Result<ConversationHistory> Load(
       JsonlSessionStore& store, std::string_view session_id_or_path,
-      pike::AdvisoryFileLock* existing_lock = nullptr);
+      SessionWriter* existing_lock = nullptr);
 
-  void ReleaseLock() noexcept { file_lock_.Release(); }
-  [[nodiscard]] pike::AdvisoryFileLock& FileLock() noexcept {
-    return file_lock_;
+  void ReleaseLock() noexcept {
+    writer_.file.Release();
+    writer_.reservation.Release();
+  }
+  [[nodiscard]] SessionWriter& Writer() noexcept { return writer_; }
+  [[nodiscard]] std::string_view recovery_notice() const noexcept {
+    return recovery_notice_;
   }
 
   [[nodiscard]] Status HydrateFullHistory();
@@ -329,7 +328,6 @@ class ConversationHistory {
     return has_deferred_prefix_;
   }
 
-  [[nodiscard]] Status EnsurePersistedFile();
   [[nodiscard]] Result<std::string> Append(ConversationRecord record,
                                            std::string_view turn_id = {});
   [[nodiscard]] Result<std::vector<std::string>> AppendBatch(
@@ -415,7 +413,8 @@ class ConversationHistory {
   JsonlSessionStore* store_{nullptr};
   std::string pending_name_{};
   bool session_committed_{false};
-  pike::AdvisoryFileLock file_lock_{};
+  std::string recovery_notice_{};
+  SessionWriter writer_{};
 };
 
 class ContextCompiler {
@@ -590,7 +589,7 @@ struct SessionCoordinator::Impl {
     Result<ConversationHistory> LoadHistory(
         std::string_view source,
         std::unique_ptr<JsonlSessionStore>* previous_external_out = nullptr,
-        pike::AdvisoryFileLock* existing_lock = nullptr);
+        SessionWriter* existing_lock = nullptr);
     Result<ConversationHistory> OpenHistory(const SessionOpenSpec& spec,
                                             std::string_view session_dir_arg);
     Result<ConversationHistory> OpenExistingHistory(

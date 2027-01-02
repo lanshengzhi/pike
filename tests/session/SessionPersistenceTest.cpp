@@ -478,7 +478,8 @@ TEST_CASE(
     CHECK(messages[1].content == "continue");
   }
 
-  SUBCASE("legacy v1/v3 rejected, unknown parent remap, and export/clone") {
+  SUBCASE(
+      "legacy and damaged histories rejected under L2 Q12, and export/clone") {
     CreateDirectories(sdir.path());
     for (int legacy_ver : {1, 2, 3}) {
       CAPTURE(legacy_ver);
@@ -514,16 +515,11 @@ TEST_CASE(
             "\n");
     {
       auto rt = ModelRuntime::CreateMock({});
-      auto c = OpenDurableSession(loop, rt, pipe,
-                                  SessionOpenSpec::Open(v4_remap, sdir.path()),
-                                  {.model = "mock-model"});
-      const auto& recs = c->Snapshot().records;
-      REQUIRE(recs.size() == 2);
-      CHECK(c->Snapshot().unsupported_record_count == 1U);
-      CHECK(recs[0].id == "u1");
-      CHECK(recs[0].parent_id.empty());
-      CHECK(recs[1].id == "child-1");
-      CHECK(recs[1].parent_id == "u1");
+      const auto opened = SessionCoordinator::Open(
+          loop, rt, pipe, {.model = "mock-model"},
+          SessionOpenSpec::Open(v4_remap, sdir.path()));
+      CheckErr(opened, ErrorCode::kParseError);
+      CheckHas(opened.error().message, "line 3");
     }
     auto rt = ModelRuntime::CreateMock(
         {.turns = {TextTurn("reply 1"), TextTurn("reply 2")}});
@@ -576,28 +572,22 @@ TEST_CASE(
             "\n");
     {
       auto rt3 = ModelRuntime::CreateMock({});
-      auto loaded = OpenDurableSession(
-          loop, rt3, pipe, SessionOpenSpec::Open(custom_file, sdir.path()),
-          {.model = "mock-model"});
-      const auto& snap = loaded->Snapshot();
-      CHECK(snap.unsupported_record_count == 1U);
-      REQUIRE(snap.records.size() == 3U);
-      CHECK(snap.records[0].id == "m1");
-      CHECK(snap.records[1].id == "m2");
-      CHECK(snap.records[1].parent_id == "m1");
-      CHECK(snap.session_name == "fast-titled");
+      const auto opened = SessionCoordinator::Open(
+          loop, rt3, pipe, {.model = "mock-model"},
+          SessionOpenSpec::Open(custom_file, sdir.path()));
+      CheckErr(opened, ErrorCode::kParseError);
+      CheckHas(opened.error().message, "line 3");
     }
-    const auto listed = ListPersistedSessions(sdir.path(), ws.Path());
+    SessionDiagnostics diagnostics;
+    const auto listed =
+        ListPersistedSessions(sdir.path(), ws.Path(), &diagnostics);
     REQUIRE(listed.has_value());
-    const auto it = std::find_if(
-        listed->begin(), listed->end(),
-        [](const SessionSummary& s) { return s.session_id == "custom-fast"; });
-    REQUIRE(it != listed->end());
-    CHECK(it->name == "fast-titled");
-    CHECK(it->first_message == "hello fast");
-    CHECK(it->message_count == 2U);
-    CHECK(it->record_count == 3U);
-    CHECK(it->active_record_id == "s1");
+    CHECK(std::ranges::none_of(*listed, [](const SessionSummary& s) {
+      return s.session_id == "custom-fast";
+    }));
+    CHECK(std::ranges::any_of(diagnostics, [&](const std::string& warning) {
+      return warning.contains(custom_file) && warning.contains("line 3");
+    }));
   }
 
   SUBCASE(

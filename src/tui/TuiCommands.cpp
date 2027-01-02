@@ -1659,15 +1659,19 @@ void TuiController::CycleSettingItem(const std::string& key) {
 
 void TuiController::OpenSessionSelector(bool all_dirs, bool preserve_view) {
   std::vector<pike::session::SessionSummary> list;
-  auto res = all_dirs ? pike::session::ListAllPersistedSessions(
-                            std::string{channel_.SessionDir()})
-                      : pike::session::ListPersistedSessions(
-                            std::string{channel_.SessionDir()},
-                            std::string{channel_.WorkspaceRoot()});
-  if (!res)
+  pike::session::SessionDiagnostics diagnostics;
+  auto res = all_dirs
+                 ? pike::session::ListAllPersistedSessions(
+                       std::string{channel_.SessionDir()}, &diagnostics)
+                 : pike::session::ListPersistedSessions(
+                       std::string{channel_.SessionDir()},
+                       std::string{channel_.WorkspaceRoot()}, &diagnostics);
+  if (!res) {
     SetPersistentStatus(ResultMessage(res.error()));
-  else
+  } else {
     list = std::move(*res);
+    for (const auto& message : diagnostics) SetPersistentStatus(message);
+  }
   if (preserve_view && overlays_.ActiveKind() == OverlayKind::kSession) {
     overlays_.RefreshSession(std::move(list), all_dirs);
   } else {

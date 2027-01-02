@@ -357,6 +357,12 @@ ReadModelBase BuildInitialReadModel(
         std::make_move_iterator(hook_diags.end()));
   }
   SyncUnknownContextWindowDiagnostic(base.resources, now);
+  if (!history.recovery_notice().empty()) {
+    base.resources.diagnostics.push_back(
+        {.severity = pike::config::DiagnosticSeverity::kWarning,
+         .scope = "session",
+         .message = std::string{history.recovery_notice()} + " was trimmed"});
+  }
   base.execution_policy = config.execution_policy;
   const TurnTelemetryOptions tel_opts =
       ResolveTelemetryOptions(now, models, std::nullopt);
@@ -592,7 +598,7 @@ void SessionCoordinator::Impl::FinalizeUserBash(
 Result<ConversationHistory> SessionCoordinator::Impl::Owned::LoadHistory(
     std::string_view session_id_or_path,
     std::unique_ptr<JsonlSessionStore>* previous_external_out,
-    pike::AdvisoryFileLock* existing_lock) {
+    SessionWriter* existing_lock) {
   if (session_id_or_path.ends_with(".jsonl") ||
       session_id_or_path.find('/') != std::string_view::npos ||
       session_id_or_path.find('\\') != std::string_view::npos) {
@@ -705,11 +711,6 @@ Result<ConversationHistory> SessionCoordinator::Impl::Owned::OpenHistory(
           FindSessionByExactId(spec.session_id, spec.cwd, session_dir_arg));
       if (existing) {
         PIKE_ASSIGN_OR_RETURN(ConversationHistory h, LoadHistory(*existing));
-        return coord_detail::FinishOpenedHistory(std::move(h), spec);
-      }
-      if (auto exact = store->FindFileForSessionId(spec.session_id)) {
-        PIKE_ASSIGN_OR_RETURN(ConversationHistory h,
-                              ConversationHistory::Load(*store, *exact));
         return coord_detail::FinishOpenedHistory(std::move(h), spec);
       }
       return ConversationHistory::Create(*store, spec.name, spec.session_id,
@@ -2546,10 +2547,10 @@ Result<void> SessionCoordinator::Impl::SubmitResumeSession(
           ErrorCode::kNotFound,
           "session '" + command.session_path_or_id + "' does not exist");
     }
-    pike::AdvisoryFileLock* same_lock =
+    SessionWriter* same_lock =
         (history.is_persisted() && !history.session_locator().empty() &&
          detail::PathsEqual(resolved.path, history.session_locator()))
-            ? &history.FileLock()
+            ? &history.Writer()
             : nullptr;
     PIKE_ASSIGN_OR_RETURN(
         loaded,
