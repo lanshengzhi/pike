@@ -7,6 +7,8 @@
 #include "pike/support/Json.hpp"
 #include "pike/support/ProcDriver.hpp"
 
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -567,6 +569,40 @@ struct HostScenario {
   void ReleasePause() { REQUIRE(TryWriteFile(release, "go\n")); }
 };
 
+void CheckPublicationConflict(HostScenario& s, std::string_view external) {
+  s.model.hang_after_first = false;
+  s.ReleasePause();
+  WaitForToolReportAndRunFinished(s.loop, s.child);
+  const auto completed = FindToolCompleted(s.child.stdout_text, kCallId);
+  const auto snap = FetchSnapshot(s.loop, s.procs, s.child, "snap1");
+  REQUIRE(snap.has_value());
+  CheckSingleToolResult(completed, SnapshotToolResults(*snap, kCallId), false,
+                        "definitely_no_effect");
+  CHECK(ReadFileOrEmpty(s.target) == external);
+  CHECK_FALSE(WorkspaceHasTempResidue(s.env.ws));
+}
+
+void RunVersionConflictCase(const MutationVariant& variant) {
+  HostScenario s{variant, PauseMode::kStaging};
+  struct stat before{};
+  REQUIRE(::stat(s.target.c_str(), &before) == 0);
+  s.SubmitFirst();
+  s.WaitPaused();
+  constexpr std::string_view external = "other-writer";
+  REQUIRE(TryWriteFile(s.target, external));
+  const timespec times[]{before.st_atim, before.st_mtim};
+  REQUIRE(::utimensat(AT_FDCWD, s.target.c_str(), times, 0) == 0);
+  struct stat changed{};
+  REQUIRE(::stat(s.target.c_str(), &changed) == 0);
+  REQUIRE(changed.st_ino == before.st_ino);
+  REQUIRE(changed.st_size == before.st_size);
+  REQUIRE(changed.st_mtim.tv_sec == before.st_mtim.tv_sec);
+  REQUIRE(changed.st_mtim.tv_nsec == before.st_mtim.tv_nsec);
+  REQUIRE((changed.st_ctim.tv_sec != before.st_ctim.tv_sec ||
+           changed.st_ctim.tv_nsec != before.st_ctim.tv_nsec));
+  CheckPublicationConflict(s, external);
+}
+
 void RunBeforeReplacementCase(const MutationVariant& variant) {
   CAPTURE(variant.tool);
   HostScenario s{variant, PauseMode::kStaging};
@@ -836,6 +872,46 @@ void RunEditManyAfterFirstPublishedCase() {
 }
 
 }  // namespace workspace_write_cancellation_test
+
+TEST_CASE("Workspace file version changes during staging prevent replacement") {
+  using namespace workspace_write_cancellation_test;
+  SUBCASE("write") { RunVersionConflictCase(WriteVariant()); }
+  SUBCASE("edit") { RunVersionConflictCase(EditVariant()); }
+}
+
+TEST_CASE("edit_many stops at a changed version after a partial publication") {
+  using namespace workspace_write_cancellation_test;
+  HostScenario s{WriteVariant(), PauseMode::kRename};
+  UseEditManyScript(s);
+  s.model.hang_after_first = false;
+  s.SubmitFirst();
+  s.WaitPaused();
+  const std::string second = s.env.ws + "/b.txt";
+  REQUIRE(TryWriteFile(second, "external changes"));
+  s.ReleasePause();
+  WaitForToolReportAndRunFinished(s.loop, s.child);
+  const auto completed = FindToolCompleted(s.child.stdout_text, kCallId);
+  REQUIRE(completed.size() == 1U);
+  CHECK(completed[0].GetBool("success") == false);
+  CHECK(completed[0].GetString("effect") == "took_effect");
+  const auto content = completed[0].GetString("content").value_or("");
+  CHECK(content.contains("written: a.txt"));
+  CHECK(content.contains("unwritten: b.txt"));
+  CHECK(ReadFileOrEmpty(s.env.ws + "/a.txt") == "after-a\n");
+  CHECK(ReadFileOrEmpty(second) == "external changes");
+  CHECK_FALSE(WorkspaceHasTempResidue(s.env.ws));
+}
+
+TEST_CASE("Workspace creation refuses a file appearing at atomic publication") {
+  using namespace workspace_write_cancellation_test;
+  HostScenario s{WriteVariant(), PauseMode::kRename};
+  REQUIRE(::unlink(s.target.c_str()) == 0);
+  s.SubmitFirst();
+  s.WaitPaused();
+  REQUIRE_FALSE(FileExists(s.target));
+  REQUIRE(TryWriteFile(s.target, "created first"));
+  CheckPublicationConflict(s, "created first");
+}
 
 TEST_CASE(
     "Workspace write cancellation before replacement cleans up and reports no "

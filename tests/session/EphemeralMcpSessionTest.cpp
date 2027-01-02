@@ -785,8 +785,7 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "Ephemeral MCP: cancellable 401/403 mcp_auth_refresh single-retry "
-    "recovery") {
+    "Ephemeral MCP: cancellable 401/403 mcp_auth_refresh without tool replay") {
   TempDir dir;
   const std::string ws = dir.Path() + "/ws";
   const std::string agent = dir.Path() + "/agent";
@@ -805,9 +804,10 @@ TEST_CASE(
   };
   write_echo_turn(0, "r401");
   write_echo_turn(2, "r403");
-  write_echo_turn(4, "decline");
-  write_echo_turn(6, "stillbad");
-  write_echo_turn(8, "cancel");
+  write_echo_turn(4, "fresh");
+  write_echo_turn(6, "decline");
+  write_echo_turn(8, "stillbad");
+  write_echo_turn(10, "cancel");
 
   MockProviderEnvironment env{
       ws, agent, {.sse = std::nullopt, .sse_directory = sse_dir}};
@@ -855,8 +855,7 @@ TEST_CASE(
   REQUIRE(ch.Snapshot().mcp_servers.size() == 1U);
   CHECK(ch.Snapshot().mcp_servers[0].state == McpServerState::kConnected);
 
-  // 1. Live HTTP 401 -> async refresh returns tok-2 -> retries once
-  // transparently!
+  // L4 Q437 applies to both Host refresh responses.
   auto find_tool_rec =
       [&](std::string_view call_id) -> const ToolExecutionRecord* {
     const auto* rr = FindRecord<ToolExecutionRecord>(
@@ -905,10 +904,11 @@ TEST_CASE(
   CHECK(ch.Snapshot().mcp_servers[0].state == McpServerState::kConnected);
   const auto* tr1 = find_tool_rec("tc-r401");
   REQUIRE(tr1 != nullptr);
-  CHECK(tr1->success);
-  CheckHas(tr1->content, "r401");
+  CHECK_FALSE(tr1->success);
+  CHECK(tr1->effect == ai::ToolEffect::kUnknown);
+  CHECK(srv.CountRpcMethod("tools/call") == 1);
 
-  // 2. Live HTTP 403 -> refresh returns tok-3 -> retries once transparently!
+  // 2. Live HTTP 403 refreshes the credentials for later calls.
   srv.RequireBearer("tok-3", 403);
   refresh_behavior =
       [&](const McpAuthRefreshRequest&,
@@ -932,7 +932,21 @@ TEST_CASE(
   CHECK(ch.Snapshot().mcp_servers[0].state == McpServerState::kConnected);
   const auto* tr2 = find_tool_rec("tc-r403");
   REQUIRE(tr2 != nullptr);
-  CHECK(tr2->success);
+  CHECK_FALSE(tr2->success);
+  CHECK(tr2->effect == ai::ToolEffect::kUnknown);
+  CHECK(srv.CountRpcMethod("tools/call") == 2);
+
+  REQUIRE(ch.Submit(SubmitPrompt{.prompt = "new call"}).has_value());
+  REQUIRE(PumpUntil(
+      loop,
+      [&] {
+        return ch.Snapshot().turn_settled() && ch.Snapshot().prompt_runs == 3;
+      },
+      5s));
+  const auto* fresh = find_tool_rec("tc-fresh");
+  REQUIRE(fresh != nullptr);
+  CHECK(fresh->success);
+  CHECK(refresh_requests.size() == 2U);
 
   // 3. Declined refresh -> projects auth_required in ReadModel without looping.
   srv.RequireBearer("tok-4", 401);
@@ -948,7 +962,7 @@ TEST_CASE(
   REQUIRE(PumpUntil(
       loop,
       [&] {
-        return ch.Snapshot().turn_settled() && ch.Snapshot().prompt_runs == 3;
+        return ch.Snapshot().turn_settled() && ch.Snapshot().prompt_runs == 4;
       },
       5s));
   REQUIRE(refresh_requests.size() == 3U);
@@ -959,8 +973,7 @@ TEST_CASE(
   REQUIRE(tr3 != nullptr);
   CHECK_FALSE(tr3->success);
 
-  // 4. Retry also fails with 401 -> stops after 1 retry and projects
-  // auth_required.
+  // 4. Even a replacement header that would fail is saved for later calls.
   refresh_behavior =
       [&](const McpAuthRefreshRequest&,
           std::move_only_function<void(Result<McpAuthRefreshResponse>)> done) {
@@ -975,11 +988,15 @@ TEST_CASE(
   REQUIRE(PumpUntil(
       loop,
       [&] {
-        return ch.Snapshot().turn_settled() && ch.Snapshot().prompt_runs == 4;
+        return ch.Snapshot().turn_settled() && ch.Snapshot().prompt_runs == 5;
       },
       5s));
   REQUIRE(refresh_requests.size() == 4U);
-  CHECK(ch.Snapshot().mcp_servers[0].state == McpServerState::kNeedsAuth);
+  const auto* tr4 = find_tool_rec("tc-stillbad");
+  REQUIRE(tr4 != nullptr);
+  CHECK_FALSE(tr4->success);
+  CHECK(tr4->effect == ai::ToolEffect::kUnknown);
+  CHECK(srv.CountRpcMethod("tools/call") == 5);
 
   // 5. Cancellable auth refresh: InterruptRun invokes the AsyncOp::cancel hook.
   bool refresh_cancelled = false;

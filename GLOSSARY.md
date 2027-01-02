@@ -352,6 +352,10 @@ _Avoid_: Byte offset, branch cursor
 The fallback when a read misses its target. Pike can open a uniquely matching sibling file or suggest likely alternatives in the same directory.
 _Avoid_: Recursive search, blind glob fallback
 
+**File Version**:
+The device, inode, size, modification time (mtime) and status change time (ctime) of a file at authorization. Pike compares these attributes before **Atomic Replacement**. A missing target authorizes creation only.
+_Avoid_: Read snapshot, File Identity
+
 **File Identity**:
 The observed filesystem attributes Pike uses to detect changes to a file between a read or write and a later edit.
 _Avoid_: File handle, content hash
@@ -362,7 +366,7 @@ _Avoid_: Regex replacement, best-effort patch
 
 **Atomic Replacement**:
 Publishing a staged workspace file by an atomic rename, which is the cancellation boundary for workspace writes. Before it, cancellation cleans up staging and reports `definitely_no_effect`; after it, the write reports `took_effect`; a filesystem that stays stuck past the bounded wait reports `unknown`. Ordinary workspace writes use atomic rename without a per-write `fsync`.
-_Avoid_: File version check, fsync barrier
+_Avoid_: fsync barrier
 
 **Command Execution**:
 A single foreground shell command whose result includes its outcome and a bounded view of its output.
