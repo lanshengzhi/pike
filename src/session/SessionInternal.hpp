@@ -175,6 +175,7 @@ HydrateDeferredEntriesFromJsonlFile(
     const ConversationRecord& record) noexcept;
 [[nodiscard]] bool IsToolResult(const ConversationRecord& record) noexcept;
 [[nodiscard]] bool IsVisibleContent(const ConversationRecord& record) noexcept;
+[[nodiscard]] bool HasUnfinishedWork(const ConversationHistory& history);
 
 [[nodiscard]] inline std::int64_t CalculateContextTokens(
     const pike::ai::TokenUsage& u) noexcept {
@@ -638,6 +639,7 @@ struct SessionCoordinator::Impl {
   void CancelActiveRun();
   void ShutdownActiveRun();
   void AbortActiveRetry();
+  void CancelClearedHookWait(std::uint64_t cleared_through_id);
 
   // Implemented in src/session/SessionCoordinator.cpp.
   void FinishConstruction();
@@ -694,7 +696,7 @@ struct SessionCoordinator::Impl {
                               std::string forked_editor_text = {},
                               bool launching = false);
   void PublishQueue(std::vector<QueuedPrompt> prompts);
-  void ClearAllQueuedPrompts();
+  void ClearAllQueuedPrompts(bool cancel_hook_wait = true);
   Result<void> EnqueuePrompt(PreparedPrompt prepared, PromptDelivery delivery);
   void MaybeStartNextQueuedPrompt();
   void CancelInFlightMcpWork();
@@ -796,6 +798,9 @@ struct SessionCoordinator::Impl {
   pike::ActiveTaskSlot active_reconcile{};
   std::deque<ReconcileMcpServers> pending_reconciles{};
   std::uint64_t next_queued_prompt_id{1};
+  // Prompt Queue IDs at or below this watermark were explicitly cleared
+  // (including items awaiting a `user_prompt_submit` Hook when cleared).
+  std::uint64_t cleared_through_prompt_id{0};
   // Set by an interrupt or a failed run. The Prompt Queue then waits until the
   // operator submits a prompt again; no other activity releases it.
   bool prompt_queue_held{false};

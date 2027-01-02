@@ -735,30 +735,129 @@ TEST_CASE(
   }
   CHECK(saw_steered_text);
 
-  // 3. Native resume_run starts a fresh turn_id without adding a user record.
+  // 3. Post-answer resume_run is rejected (L2 Q153, L6 Q114).
+  client.SendRequest("res-1", "resume_run");
+  const auto res_resp = ParseJson(client.WaitResponse("res-1"));
+  CHECK(res_resp.GetBool("success") == false);
+  CHECK(res_resp.GetString("error_code") == "invalid_argument");
+
+  client.Close();
+}
+
+TEST_CASE(
+    "Host Protocol E2E: held queued input survives resume_run and blocks "
+    "switch") {
+  IsolatedCliEnv cli;
+  EventLoop loop;
+  bool resumed_once = false;
+  testing::LoopbackHttpServer srv{
+      loop, [&](std::string_view req) -> testing::HttpResponseScript {
+        if (req.starts_with("GET ")) return JsonResponse(R"({"data":[]})", 200);
+        if (req.find("unfinished-task") != std::string_view::npos &&
+            !resumed_once) {
+          resumed_once = true;
+          return StreamBuilder{}
+              .AnthropicMessageStart(10)
+              .AnthropicText(0, "partial")
+              .Event("content_block_stop",
+                     R"({"type":"content_block_stop","index":0})")
+              .AnthropicMessageDelta("end_turn", 4)
+              .AnthropicMessageStop()
+              .Response({1200, 0, 0, 0, 0});
+        }
+        if (req.find("HELD_MSG") != std::string_view::npos) {
+          return StreamBuilder{}
+              .AnthropicMessageStart(10)
+              .AnthropicText(0, "BUG: SENT HELD_MSG")
+              .Event("content_block_stop",
+                     R"({"type":"content_block_stop","index":0})")
+              .AnthropicMessageDelta("end_turn", 4)
+              .AnthropicMessageStop()
+              .Response();
+        }
+        return StreamBuilder{}
+            .AnthropicMessageStart(10)
+            .AnthropicText(0, "Resumed unfinished work.")
+            .Event("content_block_stop",
+                   R"({"type":"content_block_stop","index":0})")
+            .AnthropicMessageDelta("end_turn", 4)
+            .AnthropicMessageStop()
+            .Response();
+      }};
+  REQUIRE(srv.ok());
+  cli.WriteConfig(
+      R"({"default_model":"anth/model-a","providers":{"anth":{"protocol":"anthropic_messages","base_url":")" +
+      srv.BaseUrl() +
+      R"(","models":[{"id":"model-a","context_window":200000},{"id":"model-b","context_window":200000}]}}})");
+
+  HostTestClient client{loop};
+  REQUIRE(client.SpawnStdio(
+      {"--mode", "host", "--no-session", "--no-mcp", "--no-tools", "--provider",
+       "anth", "--model", "anth/model-a"},
+      cli.Env(), cli.Root()));
+
+  client.SendRequest("init", "initialize", [](json::Writer& w) {
+    w.Field("protocol_version", kHostProtocolVersion);
+  });
+  REQUIRE(ParseJson(client.WaitResponse("init")).GetBool("success") == true);
+  (void)client.WaitEvent("snapshot");
+
+  // Start a turn that streams partial text, queue a message, and interrupt.
+  client.SendRequest("p-1", "submit_prompt", [](json::Writer& w) {
+    w.Field("prompt", "unfinished-task");
+  });
+  REQUIRE(ParseJson(client.WaitResponse("p-1")).GetBool("success") == true);
+  (void)client.WaitPatch("assistant_text_delta");
+  client.SendRequest("st-held", "steer_prompt",
+                     [](json::Writer& w) { w.Field("prompt", "HELD_MSG"); });
+  REQUIRE(ParseJson(client.WaitResponse("st-held")).GetBool("success") == true);
+  client.SendRequest("int-1", "interrupt_run");
+  REQUIRE(ParseJson(client.WaitResponse("int-1")).GetBool("success") == true);
+  const auto fin_int = ParseJson(client.WaitPatch("run_finished"));
+  CHECK(JsonPath(fin_int, "patch").GetString("outcome") == "aborted");
+
+  // switch_model and switch_branch must fail with Busy while input is held.
+  client.SendRequest("sm-1", "switch_model",
+                     [](json::Writer& w) { w.Field("model", "anth/model-b"); });
+  {
+    const auto resp = ParseJson(client.WaitResponse("sm-1"));
+    CHECK(resp.GetBool("success") == false);
+    CHECK(resp.GetString("error_code") == "busy");
+  }
+  client.SendRequest("sb-1", "switch_branch",
+                     [](json::Writer& w) { w.Field("record_id", ""); });
+  {
+    const auto resp = ParseJson(client.WaitResponse("sb-1"));
+    CHECK(resp.GetBool("success") == false);
+    CHECK(resp.GetString("error_code") == "busy");
+  }
+
+  // resume_run continues unfinished work without sending HELD_MSG.
   client.SendRequest("res-1", "resume_run");
   REQUIRE(ParseJson(client.WaitResponse("res-1")).GetBool("success") == true);
-  std::vector<std::string> resume_frames;
-  const auto fin_res =
-      ParseJson(client.WaitPatch("run_finished", &resume_frames));
+  std::vector<std::string> res_frames;
+  const auto fin_res = ParseJson(client.WaitPatch("run_finished", &res_frames));
   CHECK(JsonPath(fin_res, "patch").GetString("outcome") == "completed");
-  bool saw_resumed_text = false;
-  bool appended_user_record = false;
-  for (const auto& line : resume_frames) {
-    if (line.find("Resumed cleanly.") != std::string::npos) {
-      saw_resumed_text = true;
-    }
-    const auto doc = ParseJson(line);
-    if (doc.GetString("event") == "patch" &&
-        JsonPath(doc, "patch").GetString("kind") == "record_appended") {
-      const auto* rec = JsonPath(doc, "patch").Find("record");
-      if (rec != nullptr && rec->GetString("type") == "user") {
-        appended_user_record = true;
-      }
-    }
+  for (const auto& line : res_frames) {
+    CHECK(line.find("BUG: SENT HELD_MSG") == std::string::npos);
   }
-  CHECK(saw_resumed_text);
-  CHECK_FALSE(appended_user_record);
+
+  // Held input is still present and still blocks switch until cleared.
+  client.SendRequest("sm-2", "switch_model",
+                     [](json::Writer& w) { w.Field("model", "anth/model-b"); });
+  {
+    const auto resp = ParseJson(client.WaitResponse("sm-2"));
+    CHECK(resp.GetBool("success") == false);
+    CHECK(resp.GetString("error_code") == "busy");
+  }
+  client.SendRequest("clr-1", "clear_queued_prompts");
+  REQUIRE(ParseJson(client.WaitResponse("clr-1")).GetBool("success") == true);
+  client.SendRequest("sm-3", "switch_model",
+                     [](json::Writer& w) { w.Field("model", "anth/model-b"); });
+  REQUIRE(ParseJson(client.WaitResponse("sm-3")).GetBool("success") == true);
+  client.SendRequest("sb-2", "switch_branch",
+                     [](json::Writer& w) { w.Field("record_id", ""); });
+  REQUIRE(ParseJson(client.WaitResponse("sb-2")).GetBool("success") == true);
 
   client.Close();
 }

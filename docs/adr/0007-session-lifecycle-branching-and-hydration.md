@@ -16,11 +16,11 @@ Context Compaction changes what the model sees while preserving the tree. A Comp
 
 ## Recovery and pending input
 
-Opening a session restores history. Pike retains the operator's original text alongside any expansion so edits to a Skill or Prompt Template cannot change a past prompt on replay. `resume_run` starts a fresh Prompt Run from the active context, omitting trailing failed or aborted assistant responses from the request without inventing a user prompt. A missing tool result leaves the effects of the call uncertain. Check what actually happened outside Pike before repeating work.
+Opening a session restores history. Pike retains the operator's original text alongside any expansion so edits to a Skill or Prompt Template cannot change a past prompt on replay. `resume_run` starts a fresh Prompt Run only when the active branch has unfinished work (an unanswered user prompt, custom message, completed tool results awaiting a response, unresolved tool calls, blocked stop-hook context, or a failed or aborted attempt with work left), omitting trailing failed or aborted assistant responses from the request without inventing a user prompt. It rejects empty branches, Session Genesis or configuration alone, external context alone, normal completed answers, and text answers cut off by length. A missing tool result leaves the effects of the call uncertain. Check what actually happened outside Pike before repeating work.
 
 The Prompt Queue belongs to the live session. Steering waits for the current response and its tool calls to finish. The same Prompt Run can consume Follow-Up Messages once tool work and steering are exhausted.
 
-After an interrupt or failure, Held Input cannot start a run on its own. Submitting a prompt releases the hold. A run started with `resume_run` can also consume pending messages at its normal delivery points. Callers can explicitly clear the queue, including as part of an interrupt. Reopening history cannot recover uncommitted input.
+After an interrupt or failure, Held Input cannot start a run on its own. Submitting an ordinary prompt releases the hold. `resume_run` never sends Held Input. Callers can explicitly clear the queue, including as part of an interrupt; clearing also discards queued input waiting for a `user_prompt_submit` Lifecycle Hook. Switching branches or models requires deciding on Held Input first (clearing or submitting it). Reopening history cannot recover uncommitted input.
 
 ## Copies and external context
 
