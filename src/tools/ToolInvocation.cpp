@@ -565,9 +565,12 @@ pike::Task<ToolOutcome> RunPublicationOffloaded(
   auto wrapped = [w = std::move(work)]() -> pike::Result<ToolOutcome> {
     return w();
   };
-  pike::Result<ToolOutcome> res =
-      co_await pool->RunSettled(std::move(wrapped), token,
-                                kPublicationSettleTimeout, {std::string{path}});
+  // GCC 13 fails to lower an initializer list inside a coroutine await.
+  std::vector<std::string> write_paths;
+  write_paths.emplace_back(path);
+  pike::Result<ToolOutcome> res = co_await pool->RunSettled(
+      std::move(wrapped), token, kPublicationSettleTimeout,
+      std::move(write_paths));
   if (!res.has_value()) {
     co_return UnsettledPublicationOutcome(req, std::move(res.error()),
                                           timeout_msg);
