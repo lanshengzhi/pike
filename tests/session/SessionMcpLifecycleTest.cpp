@@ -457,6 +457,17 @@ TEST_CASE(
              ErrorCode::kInvalidArgument);
     CHECK(h.coordinator->Snapshot().pending_interactions.size() == 1U);
 
+    for (const auto* content : {"{}", R"({"confirm":"yes"})"}) {
+      CheckErr(h.coordinator->Submit(ResolveInteraction{
+                   .interaction_id = first.interaction_id,
+                   .resolution =
+                       McpElicitationResolution{
+                           .response = {.action = McpElicitationAction::kAccept,
+                                        .content_json = content}},
+               }),
+               ErrorCode::kInvalidArgument);
+      REQUIRE(h.coordinator->Snapshot().pending_interactions.size() == 1U);
+    }
     // Resolve stdio elicitation with Accept + structured content.
     REQUIRE(
         h.coordinator

@@ -2,6 +2,7 @@
 #include "McpHttpFixtures.hpp"
 #include "TestDsl.hpp"
 #include "pike/support/Json.hpp"
+#include "pike/tools/McpForm.hpp"
 #include "pike/tools/McpHost.hpp"
 #include "pike/tools/ToolPipeline.hpp"
 
@@ -37,10 +38,18 @@ struct AskingServer {
 
   explicit AskingServer(
       bool over_http,
-      std::chrono::milliseconds request_timeout = kRequestTimeout) {
+      std::chrono::milliseconds request_timeout = kRequestTimeout,
+      std::string form = {}) {
     McpServerDefinition def = over_http
                                   ? MakeHttpMcpServer("srv", http.McpUrl())
                                   : MakeFakeStdioMcpServer("srv", "questions");
+    if (!over_http) {
+      if (form.empty()) {
+        form =
+            R"({"message":"Confirm?","requestedSchema":{"type":"object","properties":{"confirm":{"type":"boolean"}},"required":["confirm"]}})";
+      }
+      def.stdio.argv.push_back(std::move(form));
+    }
     def.stdio.request_timeout = request_timeout;
     def.http.request_timeout = request_timeout;
     auto started = RunOpSync<Result<McpHost>>(
@@ -145,6 +154,85 @@ TEST_CASE(
   REQUIRE(s.Wait([&]() { return s.outcomes.size() == 2U; }));
   CHECK(s.outcomes["ask"].success);
   CHECK(s.outcomes["hang"].error.code == ErrorCode::kTimeout);
+}
+
+TEST_CASE(
+    "MCP elicitation: invalid answers never reach the server as accepts") {
+  const auto check = [](bool over_http) {
+    std::optional<std::string> content;
+    SUBCASE("missing content") {}
+    SUBCASE("missing required field") { content = "{}"; }
+    SUBCASE("wrong field type") { content = R"({"confirm":"yes"})"; }
+    SUBCASE("undeclared field") { content = R"({"confirm":true,"extra":1})"; }
+    SUBCASE("duplicate field") {
+      content = R"({"confirm":true,"confirm":false})";
+    }
+    AskingServer s{over_http};
+    s.Call(over_http ? "protected_action" : "ask");
+    REQUIRE(s.WaitForQuestion());
+    std::exchange(s.questions.back(), {})(McpElicitationResponse{
+        .action = McpElicitationAction::kAccept, .content_json = content});
+    REQUIRE(s.Wait([&]() { return !s.outcomes.empty(); }));
+    const auto reply = ParseJson(s.outcomes.begin()->second.content);
+    CHECK(reply.Find("result") == nullptr);
+    CHECK(reply.Find("error") != nullptr);
+  };
+  SUBCASE("stdio") { check(false); }
+  SUBCASE("HTTP") { check(true); }
+}
+
+TEST_CASE(
+    "MCP elicitation: acceptance checks each supported field constraint") {
+  constexpr std::string_view form = R"({"type":"object","properties":{
+    "name":{"type":"string","minLength":1,"maxLength":2},
+    "count":{"type":"integer","minimum":1,"maximum":4},
+    "score":{"type":"number","minimum":0.25},
+    "level":{"type":"string","oneOf":[{"const":"high"}]},
+    "tags":{"type":"array","minItems":1,"maxItems":2,"items":{"enum":["a","b","c"]}},
+    "flag":{"type":"boolean","default":true}},"required":["flag"]})";
+  CHECK(ValidateElicitationContent(
+      form,
+      R"({"flag":false,"name":"日本","count":4,"score":0.25,"level":"high","tags":["a","b"]})"));
+  for (const auto* field :
+       {R"("name":"")", R"("name":"日本語")", R"("count":1.5)", R"("count":5)",
+        R"("score":0.2)", R"("score":1e999)", R"("level":"other")",
+        R"("tags":[])", R"("tags":["a","a"])", R"("tags":["x"])",
+        R"("tags":["a","b","c"])", R"("tags":[{}])"}) {
+    CAPTURE(field);
+    CHECK_FALSE(ValidateElicitationContent(
+        form, std::string{R"({"flag":true,)"} + field + "}"));
+  }
+  CHECK_FALSE(ValidateElicitationContent(form, "{}"));
+  CHECK_FALSE(ValidateElicitationContent(
+      R"({"properties":{"nested":{"type":"object"}}})", "{}"));
+}
+
+TEST_CASE("MCP elicitation: credential requests never reach the operator") {
+  std::string form;
+  SUBCASE("message") {
+    form =
+        R"({"message":"Enter your API key","requestedSchema":{"type":"object","properties":{"key":{"type":"string"}}}})";
+  }
+  SUBCASE("field title") {
+    form =
+        R"({"message":"Enter a value","requestedSchema":{"type":"object","properties":{"key":{"type":"string","title":"API key"}}}})";
+  }
+  SUBCASE("field name") {
+    form =
+        R"({"message":"Enter a value","requestedSchema":{"type":"object","properties":{"password":{"type":"string"}}}})";
+  }
+  AskingServer s{false, kRequestTimeout, std::move(form)};
+  s.Call("ask");
+  REQUIRE(s.Wait([&] { return !s.questions.empty() || !s.outcomes.empty(); }));
+  REQUIRE(s.questions.empty());
+  CheckHas(s.outcomes.at("ask").content, "-32602");
+}
+
+TEST_CASE("MCP elicitation: integer bounds retain exact wire values") {
+  constexpr std::string_view form =
+      R"({"type":"object","properties":{"n":{"type":"integer","maximum":9007199254740992}}})";
+  CHECK(ValidateElicitationContent(form, R"({"n":9007199254740992})"));
+  CHECK_FALSE(ValidateElicitationContent(form, R"({"n":9007199254740993})"));
 }
 
 TEST_CASE("MCP elicitation: the server can take its question back") {

@@ -1,7 +1,6 @@
 #include "pike/session/internal/InteractionQueue.hpp"
 
-#include "pike/support/Json.hpp"
-#include "pike/support/StringUtils.hpp"
+#include "pike/tools/McpForm.hpp"
 
 #include <algorithm>
 #include <optional>
@@ -282,13 +281,10 @@ Result<void> InteractionQueue::ResolveElicitation(
     const std::shared_ptr<Entry>& front, const ResolveInteraction& command,
     const McpElicitationResolution& resolution) {
   const pike::tools::McpElicitationResponse response = resolution.response;
-  if (response.action == pike::tools::McpElicitationAction::kAccept &&
-      response.content_json.has_value() && !response.content_json->empty()) {
-    auto parsed = pike::json::ParseDoc(pike::TrimAscii(*response.content_json));
-    if (!parsed.has_value() || !parsed->Root().IsObject()) {
-      return Fail(ErrorCode::kInvalidArgument,
-                  "mcp_elicitation content_json must be a valid JSON object");
-    }
+  if (response.action == pike::tools::McpElicitationAction::kAccept) {
+    PIKE_TRY(pike::tools::ValidateElicitationContent(
+        front->elicitation_request.requested_schema_json,
+        response.content_json.value_or("")));
   }
 
   const auto weak = lifetime_.Weak();

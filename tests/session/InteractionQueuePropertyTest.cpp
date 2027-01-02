@@ -479,7 +479,9 @@ struct System {
           : answer == Answer::kDecline || answer == Answer::kForSession
               ? McpElicitationAction::kDecline
               : McpElicitationAction::kAccept;
-      if (answer == Answer::kBadJson) r.response.content_json = "[1]";
+      if (r.response.action == McpElicitationAction::kAccept) {
+        r.response.content_json = answer == Answer::kBadJson ? "[1]" : "{}";
+      }
       command.resolution = std::move(r);
     } else {
       ToolApprovalResolution r;

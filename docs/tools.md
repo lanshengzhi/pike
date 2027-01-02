@@ -26,6 +26,10 @@ Use the server's exposure setting to choose how its tools reach the model.
 
 To restrict discovery to one server, use `pike --tools 'read,tool_search,mcp__docs__*'`. Omitting all `mcp__` entries can still leave indirect calls through selected helpers. An exact addition such as `--tools +mcp__docs__lookup` takes effect when the tool registers, including a deferred one. Hidden tools and explicit exclusions take precedence. On resume, Pike reapplies the current built-in selection and restores eligible MCP promotions in recorded order.
 
+`list_mcp_resources` and `list_mcp_resource_templates` report each queried server in name order. The structured `servers` array gives the `server`, its `status` (`ok` or `error`) and any `error` or `nextCursor`. A partial list includes the available records and the failures. If every server fails, the tool fails and an awaited Codemode call throws. To continue, pass the corresponding `server` and `cursor` together. A single-server result also includes `nextCursor` at the top level.
+
+Streamable HTTP reconnects use the last accepted, complete GET event for `Last-Event-ID`. An unfinished event cannot advance the position. For a POST response, Pike waits for the stream to close within the request deadline and at most five seconds after the reply. Duplicate replies, conflicting replies, malformed endings and failed finalization surface as tool failures.
+
 ## Run a script or a Hook
 
 `--codemode-mode only` limits direct declarations while keeping eligible operations available through the selected `codemode` tool. Each nested operation goes through the tool pipeline. The JavaScript worker runs in a separate process and inherits Pike's environment. On Linux it sets `no_new_privs`, and on x86-64 and aarch64 installs a seccomp-BPF syscall allowlist before reading scripts, denying worker file, socket and process syscalls (except in AddressSanitizer builds, where the filter is disabled). Keep unrelated secrets out of that environment. See [Codemode boundaries](adr/0002-codemode-parity-boundaries.md) and [execution policy](adr/0004-execution-policy-and-tool-approval-gate.md) for the security assumptions.

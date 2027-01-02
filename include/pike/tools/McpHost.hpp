@@ -95,7 +95,7 @@ struct McpElicitationRequest {
   std::string tool_call_id{};
   // Parsed `params.message` from `elicitation/create`.
   std::string message{};
-  // Verbatim JSON object of `params.requestedSchema` when present.
+  // The form schema the operator must answer, empty for a yes/no question.
   std::string requested_schema_json{};
   // Verbatim raw JSON object of the entire `elicitation/create` `params`.
   std::string params_json{};
@@ -107,7 +107,7 @@ struct McpElicitationRequest {
 // `elicitation/create` request.
 struct McpElicitationResponse {
   McpElicitationAction action{McpElicitationAction::kCancel};
-  // Optional structured JSON object returned when `action == kAccept`.
+  // Acceptance requires a JSON object matching the requested form.
   std::optional<std::string> content_json{};
 
   bool operator==(const McpElicitationResponse&) const = default;

@@ -284,43 +284,44 @@ void AppendCommonItemFields(std::string_view srv, std::string_view key_name,
   if (!desc.empty()) text += " — " + std::string{desc};
 }
 
-template <typename ItemT, typename PageT, typename StartFn, typename ExtractFn,
+std::string_view ResourceUri(const McpResourceDescriptor& item) {
+  return item.uri;
+}
+std::string_view ResourceUri(const McpResourceTemplateDescriptor& item) {
+  return item.uri_template;
+}
+
+template <typename PageT, typename StartFn, typename GetItemsFn,
           typename FormatItemFn>
 pike::AsyncOp StartListFanOutTool(
     pike::EventLoop& loop, const std::vector<McpToolSource*>& sources,
     std::string artifacts_dir, const ToolCallRequest& request,
     DynamicTool::CompletionCallback on_complete,
     std::string_view json_array_key, std::string_view empty_text,
-    StartFn start_fn, ExtractFn extract_fn, FormatItemFn format_item) {
+    StartFn start_fn, GetItemsFn get_items_fn, FormatItemFn format_item) {
   auto args = DecodeToolArgs<ListResourcesArgsWire>(request.arguments);
   if (!args.has_value()) {
     on_complete(std::unexpected(std::move(args.error())));
     return {};
   }
   const std::string server = args->server.value_or("");
-  std::vector<McpToolSource*> targets = ResourceTargets(sources, server);
+  if (server.empty() && args->cursor && !args->cursor->empty()) {
+    on_complete(Fail(ErrorCode::kInvalidArgument,
+                     "An MCP resource cursor requires a named server"));
+    return {};
+  }
+  auto targets = ResourceTargets(sources, server);
+  std::ranges::sort(targets, {}, &McpToolSource::ServerName);
   if (targets.empty() && !server.empty()) {
     on_complete(Fail(ErrorCode::kNotFound,
                      "MCP server '" + server +
                          "' is not connected or does not expose resources"));
     return {};
   }
-  if (targets.empty()) {
-    DynamicToolResult out{
-        .content = std::string{empty_text},
-        .structured_json = R"({")" + std::string{json_array_key} + R"(":[]})",
-        .effect = pike::ai::ToolEffect::kDefinitelyNoEffect,
-    };
-    FinishMcpResult(out, args->server.value_or(""), request.name,
-                    artifacts_dir);
-    on_complete(std::move(out));
-    return {};
-  }
-
   auto run = [](std::vector<McpToolSource*> target_list, std::string cursor,
                 std::string array_key, std::string empty_msg,
                 std::string for_server, std::string for_tool,
-                std::string art_dir, StartFn start, ExtractFn extract,
+                std::string art_dir, StartFn start, GetItemsFn get_items,
                 FormatItemFn fmt) -> pike::Task<Result<DynamicToolResult>> {
     const bool single = target_list.size() == 1;
     std::vector<pike::Task<std::pair<std::string, McpResult<PageT>>>> tasks;
@@ -336,38 +337,66 @@ pike::AsyncOp StartListFanOutTool(
       tasks.push_back(fetch(src, single ? cursor : std::string{}, start));
     }
     auto results = co_await pike::WhenAll(std::move(tasks));
-    std::vector<std::pair<std::string, ItemT>> items;
-    std::string next_cursor;
-    std::vector<std::string> errors;
-    for (auto& [srv, page] : results) {
-      if (!page.has_value()) {
-        errors.push_back(page.error().ToError().message);
+    pike::json::Writer status;
+    status.BeginArray();
+    std::string text;
+    std::size_t failures = 0;
+    bool more = false;
+    for (const auto& [srv, page] : results) {
+      if (!text.empty()) text += '\n';
+      status.BeginObject();
+      status.Field("server", srv);
+      if (!page) {
+        ++failures;
+        status.Field("status", "error");
+        status.Field("error", page.error().message);
+        text += "[error] " + ResourceListStatus(srv, page.error().message);
       } else {
-        extract(srv, std::move(*page), items, next_cursor, single);
+        status.Field("status", "ok");
+        text += srv + ": ok";
+        if (!page->next_cursor.empty()) {
+          more = true;
+          status.Field("nextCursor", page->next_cursor);
+          text += " (more pages)";
+        }
       }
+      status.EndObject();
     }
+    status.EndArray();
+    const std::string coverage = status.Finish();
     pike::json::Writer w;
     w.BeginObject();
+    w.RawField("servers", coverage);
+    if (single && more)
+      w.Field("nextCursor", results.front().second->next_cursor);
     w.BeginArray(array_key);
-    std::string text;
-    for (std::size_t i = 0; i < items.size(); ++i) {
-      if (i > 0) text.push_back('\n');
-      fmt(items[i].first, items[i].second, w, text);
+    bool empty = true;
+    for (const auto& [srv, page] : results) {
+      if (!page) continue;
+      if (!page->next_cursor.empty())
+        text += "\n" + srv + " next cursor: " + page->next_cursor;
+      for (const auto& item : get_items(*page)) {
+        if (IsMcpUiResource(ResourceUri(item), item.mime_type)) continue;
+        empty = false;
+        text += '\n';
+        fmt(srv, item, w, text);
+      }
     }
     w.EndArray();
-    if (!next_cursor.empty()) w.Field("nextCursor", next_cursor);
     w.EndObject();
-    if (text.empty())
-      text = empty_msg;
-    else if (!next_cursor.empty())
-      text += "\n\nNext cursor: " + next_cursor;
-    for (const std::string& e : errors) text += "\n[error] " + e;
+    if (empty && !more && failures == 0) {
+      if (!text.empty()) text += '\n';
+      text += empty_msg;
+    }
     DynamicToolResult out{
         .content = std::move(text),
-        .structured_json = w.Finish(),
-        .effect = errors.empty() ? pike::ai::ToolEffect::kDefinitelyNoEffect
-                                 : pike::ai::ToolEffect::kUnknown};
-    FinishMcpResult(out, for_server, for_tool, art_dir);
+        .is_error = failures > 0 && failures == results.size(),
+        .effect = failures == 0 ? pike::ai::ToolEffect::kDefinitelyNoEffect
+                                : pike::ai::ToolEffect::kUnknown};
+    // Codemode treats structured output as a returned value even on failure.
+    // Preserve failed coverage in the record and let the script see the error.
+    if (!out.is_error) out.structured_json = w.Finish();
+    FinishMcpResult(out, for_server, for_tool, art_dir, coverage);
     co_return out;
   };
 
@@ -376,7 +405,7 @@ pike::AsyncOp StartListFanOutTool(
       run(std::move(targets), std::move(args->cursor).value_or(""),
           std::string{json_array_key}, std::string{empty_text},
           args->server.value_or(""), request.name, std::move(artifacts_dir),
-          std::move(start_fn), std::move(extract_fn), std::move(format_item)),
+          std::move(start_fn), std::move(get_items_fn), std::move(format_item)),
       std::move(on_complete), []() -> Result<DynamicToolResult> {
         return Fail(ErrorCode::kCancelled, "Operation aborted");
       });
@@ -585,20 +614,6 @@ Status RegisterServerTools(
   return Ok();
 }
 
-template <typename ItemT, typename PageT, typename GetItemsFn,
-          typename GetUriFn>
-void ExtractFilteredPage(const std::string& srv, PageT page,
-                         std::vector<std::pair<std::string, ItemT>>& out,
-                         std::string& next, bool single, GetItemsFn get_items,
-                         GetUriFn get_uri) {
-  for (auto& item : get_items(page)) {
-    if (!IsMcpUiResource(get_uri(item), item.mime_type)) {
-      out.emplace_back(srv, std::move(item));
-    }
-  }
-  if (single && !page.next_cursor.empty()) next = std::move(page.next_cursor);
-}
-
 Result<std::vector<std::string>> RegisterMcpResourceTools(
     pike::EventLoop& loop, ToolPipeline& pipeline,
     std::vector<McpToolSource*> resource_sources, ToolExposure exposure,
@@ -634,9 +649,9 @@ Result<std::vector<std::string>> RegisterMcpResourceTools(
   };
 
   static constexpr std::string_view kListResourcesOutputSchema =
-      R"JSON({"type":"object","properties":{"resources":{"type":"array","items":{"type":"object","properties":{"server":{"type":"string"},"uri":{"type":"string"},"name":{"type":"string"},"title":{"type":"string"},"description":{"type":"string"},"mimeType":{"type":"string"},"size":{"type":"integer"}},"required":["server","uri","name"]}},"nextCursor":{"type":"string"}},"required":["resources"]})JSON";
+      R"JSON({"type":"object","properties":{"resources":{"type":"array","items":{"type":"object","properties":{"server":{"type":"string"},"uri":{"type":"string"},"name":{"type":"string"},"title":{"type":"string"},"description":{"type":"string"},"mimeType":{"type":"string"},"size":{"type":"integer"}},"required":["server","uri","name"]}},"servers":{"type":"array","items":{"type":"object","properties":{"server":{"type":"string"},"status":{"type":"string","enum":["ok","error"]},"error":{"type":"string"},"nextCursor":{"type":"string"}},"required":["server","status"]}},"nextCursor":{"type":"string"}},"required":["resources","servers"]})JSON";
   static constexpr std::string_view kListTemplatesOutputSchema =
-      R"JSON({"type":"object","properties":{"resourceTemplates":{"type":"array","items":{"type":"object","properties":{"server":{"type":"string"},"uriTemplate":{"type":"string"},"name":{"type":"string"},"title":{"type":"string"},"description":{"type":"string"},"mimeType":{"type":"string"}},"required":["server","uriTemplate","name"]}},"nextCursor":{"type":"string"}},"required":["resourceTemplates"]})JSON";
+      R"JSON({"type":"object","properties":{"resourceTemplates":{"type":"array","items":{"type":"object","properties":{"server":{"type":"string"},"uriTemplate":{"type":"string"},"name":{"type":"string"},"title":{"type":"string"},"description":{"type":"string"},"mimeType":{"type":"string"}},"required":["server","uriTemplate","name"]}},"servers":{"type":"array","items":{"type":"object","properties":{"server":{"type":"string"},"status":{"type":"string","enum":["ok","error"]},"error":{"type":"string"},"nextCursor":{"type":"string"}},"required":["server","status"]}},"nextCursor":{"type":"string"}},"required":["resourceTemplates","servers"]})JSON";
   static constexpr std::string_view kReadResourceOutputSchema =
       R"JSON({"type":"object","properties":{"contents":{"type":"array","items":{"type":"object","properties":{"uri":{"type":"string"},"mimeType":{"type":"string"},"text":{"type":"string"},"blob":{"type":"string"},"path":{"type":"string"},"size":{"type":"integer"},"error":{"type":"string"}},"required":["uri"]}}},"required":["contents"]})JSON";
 
@@ -654,19 +669,13 @@ Result<std::vector<std::string>> RegisterMcpResourceTools(
       .start =
           [&loop, shared, artifacts_dir](const ToolCallRequest& req,
                                          DynamicTool::CompletionCallback cb) {
-            return StartListFanOutTool<McpResourceDescriptor, McpResourcesPage>(
+            return StartListFanOutTool<McpResourcesPage>(
                 loop, *shared, artifacts_dir, req, std::move(cb), "resources",
                 "No MCP resources found.",
                 [](McpToolSource* s, std::string_view cur, auto done) {
                   return s->StartListResources(cur, std::move(done));
                 },
-                [](const std::string& srv, McpResourcesPage page, auto& items,
-                   std::string& next, bool single) {
-                  ExtractFilteredPage(
-                      srv, std::move(page), items, next, single,
-                      [](auto& p) -> auto& { return p.resources; },
-                      [](const auto& r) -> std::string_view { return r.uri; });
-                },
+                [](const auto& p) -> const auto& { return p.resources; },
                 [](const std::string& srv, const McpResourceDescriptor& r,
                    pike::json::Writer& w, std::string& text) {
                   AppendCommonItemFields(srv, "uri", r.uri, r.name, r.title,
@@ -688,22 +697,13 @@ Result<std::vector<std::string>> RegisterMcpResourceTools(
       .start =
           [&loop, shared, artifacts_dir](const ToolCallRequest& req,
                                          DynamicTool::CompletionCallback cb) {
-            return StartListFanOutTool<McpResourceTemplateDescriptor,
-                                       McpResourceTemplatesPage>(
+            return StartListFanOutTool<McpResourceTemplatesPage>(
                 loop, *shared, artifacts_dir, req, std::move(cb),
                 "resourceTemplates", "No MCP resource templates found.",
                 [](McpToolSource* s, std::string_view cur, auto done) {
                   return s->StartListResourceTemplates(cur, std::move(done));
                 },
-                [](const std::string& srv, McpResourceTemplatesPage page,
-                   auto& items, std::string& next, bool single) {
-                  ExtractFilteredPage(
-                      srv, std::move(page), items, next, single,
-                      [](auto& p) -> auto& { return p.templates; },
-                      [](const auto& t) -> std::string_view {
-                        return t.uri_template;
-                      });
-                },
+                [](const auto& p) -> const auto& { return p.templates; },
                 [](const std::string& srv,
                    const McpResourceTemplateDescriptor& t,
                    pike::json::Writer& w, std::string& text) {

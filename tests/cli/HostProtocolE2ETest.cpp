@@ -592,8 +592,7 @@ TEST_CASE(
     CHECK(JsonPath(hr, "payload").GetString("server_name") == "elicit_srv");
     client.SendHostResponseOk(hid, [](json::Writer& w) {
       w.Field("action", "accept");
-      w.Field("content_json",
-              R"({"confirm":true,"reason":"approved-by-host"})");
+      w.Field("content_json", R"({"confirm":true,"note":"approved-by-host"})");
     });
 
     std::vector<std::string> frames;
