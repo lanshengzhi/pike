@@ -364,6 +364,9 @@ McpResult<std::pair<std::vector<ItemT>, std::string>> ParseResourceArray(
   for (auto it = arr.ArrayIter(); it.Next();) {
     if (auto decoded = decode_item(it.Value()); decoded.has_value()) {
       items.push_back(std::move(*decoded));
+    } else if (allow_cursor) {
+      return std::unexpected(
+          ProtocolError(std::string{what} + ": invalid list entry"));
     }
   }
   return std::pair{std::move(items), std::move(next_cursor)};
@@ -400,13 +403,13 @@ McpResult<McpResourcesPage> ParseResourcesListResult(
       [](View v) -> std::optional<McpResourceDescriptor> {
         if (!v.IsObject()) return std::nullopt;
         const auto uri = v.GetString("uri");
-        if (!uri.has_value()) return std::nullopt;
+        if (!uri.has_value() || uri->empty()) return std::nullopt;
         McpResourceDescriptor d{.uri = std::string{*uri}};
-        if (!ReadResourceCommonFields(v, d)) return std::nullopt;
+        if (!ReadResourceCommonFields(v, d) || d.name.empty())
+          return std::nullopt;
         if (const View sz = v.Find("size"); sz && !sz.IsNull()) {
-          const auto num = sz.AsDouble();
-          if (!num.has_value()) return std::nullopt;
-          d.size = static_cast<std::int64_t>(*num);
+          d.size = StrictInt64(sz, 0, std::numeric_limits<std::int64_t>::max());
+          if (!d.size) return std::nullopt;
         }
         return d;
       });
@@ -422,10 +425,11 @@ McpResult<McpResourceTemplatesPage> ParseResourceTemplatesListResult(
       [](View v) -> std::optional<McpResourceTemplateDescriptor> {
         if (!v.IsObject()) return std::nullopt;
         const auto ut = v.GetString("uriTemplate");
-        if (!ut.has_value()) return std::nullopt;
+        if (!ut.has_value() || ut->empty()) return std::nullopt;
         McpResourceTemplateDescriptor d{.uri_template = std::string{*ut}};
-        return ReadResourceCommonFields(v, d) ? std::optional{std::move(d)}
-                                              : std::nullopt;
+        if (!ReadResourceCommonFields(v, d) || d.name.empty())
+          return std::nullopt;
+        return d;
       });
   if (!parsed.has_value()) return std::unexpected(std::move(parsed.error()));
   return McpResourceTemplatesPage{.templates = std::move(parsed->first),

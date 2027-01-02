@@ -117,7 +117,8 @@ Result<std::string> SaveMcpArtifact(std::string_view configured_dir,
 }
 
 void FinishMcpResult(DynamicToolResult& out, std::string_view server,
-                     std::string_view tool, std::string_view artifacts_dir) {
+                     std::string_view tool, std::string_view artifacts_dir,
+                     std::string_view list_coverage) {
   std::string saved_path;
   out.content = LimitMcpTextOutput(std::move(out.content), artifacts_dir,
                                    out.content_blocks, saved_path);
@@ -125,6 +126,7 @@ void FinishMcpResult(DynamicToolResult& out, std::string_view server,
   w.BeginObject();
   w.Field("server", server);
   w.Field("tool", tool);
+  if (!list_coverage.empty()) w.RawField("servers", list_coverage);
   if (!saved_path.empty()) w.Field("spill_path", saved_path);
   w.EndObject();
   out.record_details_json = w.Finish();

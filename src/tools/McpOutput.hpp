@@ -17,6 +17,7 @@ namespace pike::tools {
 // Limits `out.content` and describes the call for the session record. The
 // structured result repeats the content, so the record does not store it.
 void FinishMcpResult(DynamicToolResult& out, std::string_view server,
-                     std::string_view tool, std::string_view artifacts_dir);
+                     std::string_view tool, std::string_view artifacts_dir,
+                     std::string_view list_coverage = {});
 
 }  // namespace pike::tools
