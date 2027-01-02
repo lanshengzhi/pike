@@ -30,6 +30,7 @@
 #include "pike/support/Result.hpp"
 #include "pike/support/ScopedLoopTimer.hpp"
 #include "pike/tui/internal/RenderScheduler.hpp"
+#include "pike/tui/internal/QuestionFocus.hpp"
 #include "pike/tui/TuiApp.hpp"
 #include "pike/tui/internal/TuiSession.hpp"
 
@@ -75,7 +76,7 @@ class TuiController final {
   void Start();
   void Stop();
   void HandleInputBytes(std::string_view bytes);
-  void HandleInputEvent(const InputEvent& event);
+  void HandleInputEvent(const InputEvent& event, QuestionFocus::Time arrived);
   void HandleResize(int columns, int rows);
   enum class ExitOrigin : std::uint8_t { kOperator = 0, kSignal, kEof };
 
@@ -187,13 +188,20 @@ class TuiController final {
   void CopySelectedTextIfEnabled();
   bool HandleAppShortcutKey(std::string_view key_id);
   void HandleEditorKey(const InputEvent& event, std::string_view key_id);
-  void DispatchKey(const InputEvent& event, std::string_view key_id);
-  void OnKey(const InputEvent& event);
+  void DispatchKey(const InputEvent& event, std::string_view key_id,
+                   QuestionFocus::Time arrived);
+  void OnKey(const InputEvent& event, QuestionFocus::Time arrived);
   // An Interaction Request has the editor's place.
   [[nodiscard]] bool PromptShown() const noexcept {
     return approval_.IsOpen() || question_.IsOpen();
   }
+  void HandleEarlyKey(const InputEvent& event, std::string_view key_id);
   void HandlePromptKey(const InputEvent& event, std::string_view key_id);
+  [[nodiscard]] bool IsQuestion() const noexcept {
+    return PromptShown() || overlays_.IsQuestion() ||
+           (open_resume_picker_ &&
+            overlays_.ActiveKind() == OverlayKind::kSession);
+  }
   [[nodiscard]] bool ModalShown() const noexcept {
     return overlays_.IsModalOpen() && !PromptShown();
   }
@@ -391,6 +399,7 @@ class TuiController final {
   // Shown instead of the editor and any overlay, which keep their state.
   ApprovalPrompt approval_{};
   QuestionPrompt question_{};
+  QuestionFocus focus_{};
   std::string cli_tui_mode_{};
   std::string cli_use_theme_{};
   pike::config::Settings local_settings_{};
@@ -404,6 +413,7 @@ class TuiController final {
   StatusKind status_kind_{StatusKind::kNone};
   std::string pending_prompt_{};
   TerminalInputParser input_parser_{};
+  std::optional<QuestionFocus::Time> pending_arrival_{};
   PromptEditor editor_{};
   HistoryCursor history_cursor_{};
   KeybindingsManager keybindings_{};

@@ -221,8 +221,15 @@ TEST_CASE("TUI E2E: resume, trust, external editor, slow MCP, signals, HUP") {
     CreateDirectories(ws.Path() + "/.pike");
     WriteFile(ws.Path() + "/.pike/config.json",
               R"({"default_thinking":"medium"})");
-    check_pty({}, TuiEnv(cfg, ws.Path()), ws.Path(), "Trust this project?",
-              "\r", "medium", "\x04");
+    auto trust = OpenPtySession({}, TuiEnv(cfg, ws.Path()), ws.Path());
+    REQUIRE(trust.WaitFor("Trust this project?", 5000));
+    REQUIRE(trust.Write("\r"));
+    CHECK_FALSE(trust.WaitFor("medium", 550));
+    REQUIRE(trust.Write("\r"));
+    REQUIRE(trust.WaitFor("medium", 5000));
+    REQUIRE(trust.Write("\x03\x04"));
+    CHECK(trust.WaitExit(5000));
+    CHECK(trust.exit_code() == 0);
 
     const std::string ed = cfg.Path() + "/fake-editor.sh";
     WriteFile(ed, "#!/bin/sh\nprintf 'edited-by-external' > \"$1\"\n");

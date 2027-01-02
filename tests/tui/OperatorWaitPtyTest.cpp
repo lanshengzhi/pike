@@ -54,6 +54,37 @@ struct TuiProcess {
 
 }  // namespace
 
+TEST_CASE("TUI process: early keys stay in the draft until approval is safe") {
+  TuiProcess tui;
+  const std::string script = WriteHookTestScript(
+      tui.home.Path(), "ask.sh",
+      "cat >/dev/null\n"
+      "echo '{\"decision\":\"ask\",\"reason\":\"check first\"}'\n");
+  const std::string hooks = tui.home.Path() + "/h.json";
+  WriteFile(hooks, HookConfigFileBody({BuildHookJsonConfig("guard", script)}));
+  std::string mode;
+  SUBCASE("fullscreen") { mode = "fullscreen"; }
+  SUBCASE("regular") { mode = "regular"; }
+  tui.Start({BashTurn("c1", R"json({"command":"echo allowed > receipt"})json"),
+             ChatTurn("final answer")},
+            {"--hooks", hooks, "--tui-mode", mode});
+  REQUIRE(tui.process->Write("go\rbefore"));
+  REQUIRE(tui.Shows("Decline with feedback"));
+  REQUIRE(tui.process->Write("during\x1b[A\r"));
+  CHECK_FALSE(tui.Shows("final answer", 550));
+  const std::string receipt = tui.workspace.Path() + "/receipt";
+  CHECK(ReadFileOrEmpty(receipt).empty());
+  REQUIRE(tui.process->Write("\x1b[200~\x1b[A\r\x1b[201~"));
+  CHECK_FALSE(tui.Shows("final answer", 100));
+  REQUIRE(tui.process->Write("\x1b[A\r"));
+  REQUIRE(tui.Shows("final answer"));
+  CHECK(ReadFileOrEmpty(receipt) == "allowed\n");
+  CHECK(tui.vt.Contains("beforeduring"));
+  REQUIRE(tui.process->Write("\x03\x04"));
+  CHECK(tui.process->WaitExit(5000));
+  CHECK(tui.process->exit_code() == 0);
+}
+
 TEST_CASE("TUI process: the operator allows what a hook asks about") {
   TuiProcess tui;
   const std::string script = WriteHookTestScript(
@@ -69,6 +100,7 @@ TEST_CASE("TUI process: the operator allows what a hook asks about") {
   REQUIRE(tui.Shows("Waiting for approval"));
   CHECK(tui.vt.Contains("touches prod"));
   CHECK_FALSE(tui.vt.Contains("ran-42"));
+  CHECK_FALSE(tui.Shows("final answer", 550));
   REQUIRE(tui.process->Write("\x1b[A\r"));
   REQUIRE(tui.Shows("final answer"));
   REQUIRE(tui.process->Write("\x0f"));  // expands the tool card
@@ -88,6 +120,7 @@ TEST_CASE("TUI process: the operator answers an MCP server's question") {
   REQUIRE(tui.process->Write("go\r"));
   REQUIRE(tui.Shows("Waiting for an answer"));
   CHECK(tui.vt.Contains("Confirm protected action?"));
+  CHECK_FALSE(tui.Shows("final answer", 550));
   // Space sets `confirm` to true, then a note, then Submit.
   REQUIRE(tui.process->Write(" \rfine by me\r"));
   REQUIRE(tui.Shows("fine by me"));
