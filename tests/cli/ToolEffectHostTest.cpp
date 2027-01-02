@@ -1,10 +1,13 @@
 #include "HostClient.hpp"
 #include "PikeE2ERunner.hpp"
+#include "PtyHarness.hpp"
 #include "TestDsl.hpp"
 #include "pike/cli/HostProtocol.hpp"
 #include "pike/support/Json.hpp"
 
+#include <algorithm>
 #include <chrono>
+#include <csignal>
 #include <filesystem>
 #include <optional>
 #include <string>
@@ -410,6 +413,75 @@ TEST_CASE(
   CHECK(content != "No result provided");
   CHECK(content.contains("unknown"));
   CHECK(content.contains("may have taken effect"));
+}
+
+TEST_CASE("Tool effect: SIGKILL during a batch leaves both outcomes unknown") {
+  IsolatedCliEnv cli;
+  EventLoop loop;
+  std::vector<std::string> requests;
+  testing::LoopbackHttpServer server{
+      loop, [&](std::string_view req) -> testing::HttpResponseScript {
+        if (req.starts_with("GET ")) {
+          return sse::JsonResponse(R"({"data":[]})", 200);
+        }
+        requests.emplace_back(req.substr(req.find("\r\n\r\n") + 4U));
+        if (requests.size() == 1U) {
+          return sse::SseResponse({sse::ToolCallTurn({
+              {.id = "write-1",
+               .name = "write",
+               .arguments = R"({"path":"written.txt","content":"saved"})"},
+              {.id = "bash-1",
+               .name = "bash",
+               .arguments =
+                   R"({"command":"echo ran >> marker; echo command-\"started\"; exec sleep 60"})"},
+          })});
+        }
+        return sse::SseResponse({MakeTextSse("recovered")});
+      }};
+  REQUIRE(server.ok());
+  cli.WriteConfig(
+      R"({"default_model":"oai/test-m","providers":{"oai":{"protocol":"openai_chat_completions","base_url":")" +
+      server.BaseUrl() +
+      R"(","models":[{"id":"test-m","context_window":64000}]}}})");
+  const auto env = cli.Env({"PIKE_SESSION_DIR=" + cli.Root() + "/sessions"});
+  auto pike = PtyProcess::Spawn({"--mode", "json", "--session-id", "crash",
+                                 "--no-mcp", "--no-hooks", "run"},
+                                env, cli.Root());
+  REQUIRE(pike.has_value());
+  // Match the command output without matching the serialized arguments.
+  REQUIRE(pike->WaitForOnLoop(loop, "command-started", EventLoop::Now() + 10s));
+  const std::string written = cli.Root() + "/written.txt";
+  const std::string marker = cli.Root() + "/marker";
+  REQUIRE(ReadFileToString(written).value_or("") == "saved");
+  REQUIRE(ReadFileToString(marker).value_or("") == "ran\n");
+  REQUIRE(pike->Signal(SIGKILL));
+  REQUIRE(pike->WaitExit(5000));
+  // A repeated write would overwrite this change, and a repeated command
+  // would append a second line to the marker.
+  WriteFile(written, "changed after crash");
+
+  const auto resumed = RunPikeOnLoop(
+      loop,
+      {"-p", "--session-id", "crash", "--no-mcp", "--no-hooks", "recover"}, env,
+      cli.Root());
+  REQUIRE(resumed.exit_code == 0);
+  REQUIRE(requests.size() == 2U);
+  const auto request = ParseJson(requests.back());
+  const auto& messages = RequireArray(request, "messages");
+  CHECK(std::ranges::count_if(messages, [](const auto& message) {
+          return message.GetString("role") == "tool";
+        }) == 2);
+  for (const std::string_view id : {"write-1", "bash-1"}) {
+    CAPTURE(id);
+    const auto result = FindToolMessageInCapture(request, id);
+    REQUIRE(result.has_value());
+    const auto content = result->GetString("content").value_or("");
+    CAPTURE(content);
+    CHECK(content.contains("unknown"));
+    CHECK(content.contains("may have taken effect"));
+  }
+  CHECK(ReadFileToString(written).value_or("") == "changed after crash");
+  CHECK(ReadFileToString(marker).value_or("") == "ran\n");
 }
 
 }  // namespace tool_effect_host_test
