@@ -169,8 +169,9 @@ std::string Cursor(bool sel, const Theme& t, std::string_view glyph) {
 }
 
 std::string Label(bool sel, std::string_view text, const Theme& t, bool dim) {
-  return sel ? t.Bold(t.Fg(ThemeToken::kAccent, text))
-             : t.Fg(dim ? ThemeToken::kDim : ThemeToken::kText, text);
+  const auto shown = SanitizeUntrustedOutput(text);
+  return sel ? t.Bold(t.Fg(ThemeToken::kAccent, shown))
+             : t.Fg(dim ? ThemeToken::kDim : ThemeToken::kText, shown);
 }
 
 std::string CheckMark(bool on, const Theme& t) {
@@ -204,7 +205,8 @@ ModalFrame::ModalFrame(const Theme& theme, int screen_w, int screen_h,
       inner_w_(std::max(10, box_w_ - 4)),
       max_h_(std::clamp(screen_h - 4, 6, 24)) {
   lines_.push_back(BorderLine("┌", "┐"));
-  Row(theme_.Bold(theme_.Fg(ThemeToken::kAccent, title)));
+  Row(theme_.Bold(
+      theme_.Fg(ThemeToken::kAccent, SanitizeUntrustedOutput(title))));
 }
 
 std::string ModalFrame::BorderLine(const char* left, const char* right) const {
@@ -227,7 +229,8 @@ void ModalFrame::StatusBanner(std::string_view text, ThemeToken color) {
 
 void ModalFrame::InputRow(std::string_view label, std::string_view value,
                           ThemeToken label_color) {
-  Row(theme_.Fg(label_color, label) + theme_.Fg(ThemeToken::kText, value) +
+  Row(theme_.Fg(label_color, label) +
+      theme_.Fg(ThemeToken::kText, SanitizeUntrustedOutput(value)) +
       theme_.Fg(ThemeToken::kAccent, "_"));
 }
 
@@ -479,7 +482,7 @@ TrustMeta ResolveTrustMeta(const pike::session::ReadModelBase& base) {
                        (!m.trust_path.empty() && saved.path != m.trust_path
                             ? " (inherited from "
                             : " (") +
-                       SanitizeUntrustedOneLine(saved.path) + ")";
+                       RevealUntrusted(saved.path, false) + ")";
       }
     }
   }
@@ -509,7 +512,7 @@ OverlaySpec RenderOverlay(SimpleSelectorOverlay& s,
   if (is_trust) {
     const TrustMeta meta = ResolveTrustMeta(ctx.base);
     const bool sp = frame.avail_body() >= static_cast<int>(s.items.size()) + 7;
-    frame.Muted(SanitizeUntrustedOneLine(ctx.base.cwd));
+    frame.Muted(RevealUntrusted(ctx.base.cwd, false));
     if (sp) frame.Blank();
     frame.Muted("Saved decision: " + meta.saved_text);
     frame.Muted(std::string{"Current session: "} +
@@ -538,7 +541,7 @@ OverlaySpec RenderOverlay(SimpleSelectorOverlay& s,
   } else if (is_missing_cwd) {
     int reserved = 0;
     if (!s.prompt.empty()) {
-      frame.Row(t.Fg(ThemeToken::kWarning, SanitizeUntrustedOneLine(s.prompt)));
+      frame.Row(t.Fg(ThemeToken::kWarning, RevealUntrusted(s.prompt, false)));
       frame.Blank();
       reserved = 2;
     }
@@ -549,10 +552,13 @@ OverlaySpec RenderOverlay(SimpleSelectorOverlay& s,
           s.list, frame, s.items.size(),
           std::max(1, frame.avail_body() - reserved),
           [&](std::size_t i, bool sel) {
-            return Cursor(sel, t) + Label(sel, s.items[i].label, t) +
+            return Cursor(sel, t) +
+                   Label(sel, RevealUntrusted(s.items[i].label, false), t) +
                    (s.items[i].detail.empty()
                         ? ""
-                        : "  " + t.Fg(ThemeToken::kMuted, s.items[i].detail));
+                        : "  " +
+                              t.Fg(ThemeToken::kMuted,
+                                   RevealUntrusted(s.items[i].detail, false)));
           });
     }
     frame.Footer("↑↓ navigate  Enter select  Esc cancel");
@@ -566,7 +572,9 @@ OverlaySpec RenderOverlay(SimpleSelectorOverlay& s,
             return Cursor(sel, t) + Label(sel, s.items[i].label, t) +
                    (s.items[i].detail.empty()
                         ? ""
-                        : "  " + t.Fg(ThemeToken::kMuted, s.items[i].detail));
+                        : "  " +
+                              t.Fg(ThemeToken::kMuted,
+                                   SanitizeUntrustedOutput(s.items[i].detail)));
           });
     }
     frame.Footer("up/down, PageUp/PageDown, Enter, Esc");
@@ -1154,7 +1162,8 @@ std::string FormatModelNameSuffix(const pike::ai::ModelInfo& m) {
   if (const auto d = DistinctModelName(m)) {
     meta += " (" + SanitizeUntrustedOneLine(*d) + ")";
   }
-  if (!m.provider.empty()) meta += " [" + m.provider + "]";
+  if (!m.provider.empty())
+    meta += " [" + SanitizeUntrustedOneLine(m.provider) + "]";
   return meta;
 }
 
@@ -1455,7 +1464,8 @@ OverlaySpec RenderOverlay(ScopedModelsOverlay& s, const OverlayRenderCtx& ctx) {
         std::max(1, avail - 2 - det_rows - st_rows),
         [&](std::size_t i, bool sel) {
           const auto& item = s.items[i];
-          const auto& base_id = item.available ? item.model.id : item.full_id;
+          const auto base_id = SanitizeUntrustedOneLine(
+              item.available ? item.model.id : item.full_id);
           return Cursor(sel, t) + CheckMark(item.available && item.enabled, t) +
                  ((sel || item.available)
                       ? Label(sel, base_id, t)
@@ -2251,7 +2261,7 @@ OverlaySpec RenderOverlay(ProviderOverlay& p, const OverlayRenderCtx& ctx) {
                             "  Warning: non-loopback plaintext http://")));
       frame.Row(
           t.Fg(ThemeToken::kText,
-               "  Endpoint: " + SanitizeUntrustedOneLine(p.draft.base_url)));
+               "  Endpoint: " + RevealUntrusted(p.draft.base_url, false)));
       frame.Muted(
           "  Requests and credentials will be sent unencrypted over the "
           "network.");

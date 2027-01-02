@@ -140,7 +140,12 @@ void EmitInactiveProviders(std::span<const pike::ai::ProviderStatus> statuses,
   for (std::string& line : detail::FormatTableLines(rows, "  ", false)) {
     while (line.size() >= 2 && line.ends_with("  "))
       line.resize(line.size() - 2);
-    EmitOut(dim_ansi ? ("\x1b[2m" + line + "\x1b[0m") : line);
+    if (dim_ansi) {
+      const auto shown = frontend::TerminalText::Show(line).Take();
+      std::fprintf(stdout, "\x1b[2m%s\x1b[0m\n", shown.c_str());
+    } else {
+      EmitOut(line);
+    }
   }
 }
 
@@ -209,7 +214,8 @@ struct ScopedEchoOff {
 
 std::optional<std::string> PromptLine(std::string_view prompt, bool masked,
                                       std::string_view eof_err = {}) {
-  std::fwrite(prompt.data(), 1, prompt.size(), stdout);
+  const auto shown = frontend::TextForOutput(STDOUT_FILENO, prompt);
+  std::fwrite(shown.data(), 1, shown.size(), stdout);
   std::fflush(stdout);
   const bool mask = masked && IsStdinTty();
   std::optional<ScopedEchoOff> guard;

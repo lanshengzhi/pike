@@ -464,7 +464,8 @@ std::string OneLinePreview(std::string_view text, std::size_t max_chars) {
   std::string out;
   out.reserve(std::min(text.size(), max_chars));
   bool prev_space = false;
-  for (const char ch : text) {
+  const auto shown = frontend::TextForOutput(STDOUT_FILENO, text);
+  for (const char ch : shown) {
     if (ch == '\r' || ch == '\n' || ch == '\t' || ch == ' ') {
       if (!prev_space && !out.empty()) {
         out.push_back(' ');
@@ -598,6 +599,9 @@ std::string FormatPikeHelp() {
   detail::AppendHelpRow(out, "agents",
                         "Reads one JSON task per line on stdin; no positional "
                         "prompts or -p");
+  out +=
+      "\nPike removes control sequences from terminal text. Pipes and files "
+      "receive the original bytes.\n";
   out +=
       "\nOptions:\n"
       "  -h, --help                 Show this help message and exit\n"
@@ -872,8 +876,10 @@ int RunSessionCliCommand(const SessionCliPlan& plan) {
         const std::string ws = cli_app_detail::OneLinePreview(s.cwd, 28);
         const std::string title = cli_app_detail::OneLinePreview(
             s.title.empty() ? "(untitled)" : s.title, 64);
-        std::fprintf(stdout, "%-24s %-6zu %-28s %s\n", s.session_id.c_str(),
-                     s.message_count, ws.c_str(), title.c_str());
+        std::fprintf(
+            stdout, "%-24s %-6zu %-28s %s\n",
+            frontend::TextForOutput(STDOUT_FILENO, s.session_id).c_str(),
+            s.message_count, ws.c_str(), title.c_str());
       }
       return 0;
     }
@@ -891,8 +897,11 @@ int RunSessionCliCommand(const SessionCliPlan& plan) {
             cli_app_detail::OneLinePreview(hit.snippet, 96);
         const std::string title = cli_app_detail::OneLinePreview(
             hit.title.empty() ? "(untitled)" : hit.title, 40);
-        std::fprintf(stdout, "%s  [%s]  %s\n  %s\n", hit.session_id.c_str(),
-                     hit.kind.c_str(), title.c_str(), snippet.c_str());
+        std::fprintf(
+            stdout, "%s  [%s]  %s\n  %s\n",
+            frontend::TextForOutput(STDOUT_FILENO, hit.session_id).c_str(),
+            frontend::TextForOutput(STDOUT_FILENO, hit.kind).c_str(),
+            title.c_str(), snippet.c_str());
       }
       return 0;
     }

@@ -1167,7 +1167,7 @@ std::string FormatSessionListRow(const SessionOverlay& s, std::size_t i,
                            : !sum.title.empty() ? sum.title
                                                 : std::string{"(untitled)"};
   const std::string msg = TruncateToWidth(
-      SanitizeUntrustedOneLine(raw),
+      del ? RevealUntrusted(raw, false) : SanitizeUntrustedOneLine(raw),
       std::max(8, inner_w - 2 - VisibleWidth(tpref) - VisibleWidth(right) - 2),
       "...");
   const int gap = std::max(
@@ -1186,7 +1186,9 @@ void RenderTreeBrowseBody(TreeOverlay& t, const OverlayRenderCtx& ctx,
                           ModalFrame& frame) {
   const auto& th = ctx.theme;
   if (!t.search.Empty()) {
-    frame.Row(th.Fg(ThemeToken::kWarning, "search: " + t.search.value + "_"));
+    frame.Row(
+        th.Fg(ThemeToken::kWarning,
+              "search: " + SanitizeUntrustedOutput(t.search.value) + "_"));
   }
   const auto badge = TreeFilterInfo(t.filter_mode).badge;
   if (t.visible_rows.empty()) {
@@ -1536,7 +1538,7 @@ OverlaySpec RenderOverlay(SessionOverlay& s, const OverlayRenderCtx& ctx) {
         break;
       }
     }
-    frame.Dim("Target: " + SanitizeUntrustedOneLine(target_lbl));
+    frame.Dim("Target: " + RevealUntrusted(target_lbl, false));
     frame.Blank();
     frame.InputRow("name: ", DisplayTextInput(s.rename_input),
                    ThemeToken::kWarning);
@@ -1546,8 +1548,9 @@ OverlaySpec RenderOverlay(SessionOverlay& s, const OverlayRenderCtx& ctx) {
 
   const std::string safe_q = DisplayTextInput(s.list.filter);
   if (!s.search_error.empty()) {
-    frame.Row(t.Fg(ThemeToken::kWarning, "search: " + safe_q + "_") + "  " +
-              t.Fg(ThemeToken::kError, s.search_error));
+    frame.Row(
+        t.Fg(ThemeToken::kWarning, "search: " + safe_q + "_") + "  " +
+        t.Fg(ThemeToken::kError, SanitizeUntrustedOutput(s.search_error)));
   } else if (s.list.filter.Empty()) {
     frame.Muted("search: _  (fuzzy, \"phrase\", re:<pattern>)");
   } else {
@@ -1561,16 +1564,17 @@ OverlaySpec RenderOverlay(SessionOverlay& s, const OverlayRenderCtx& ctx) {
     ++reserved;
   }
   if (s.rows.empty()) {
-    frame.Dim(!s.search_error.empty() ? ("  Invalid regex: " + s.search_error)
-              : s.named_only
-                  ? (s.all_dirs
-                         ? "  No named sessions found (Ctrl+N to show all)."
-                         : "  No named sessions here (Ctrl+N all, Tab all "
-                           "dirs).")
-              : !s.list.filter.Empty() ? "  No matching sessions."
-              : s.all_dirs ? "  No sessions found."
-                           : "  No sessions in current folder (Tab to view "
-                             "all).");
+    frame.Dim(
+        !s.search_error.empty()
+            ? ("  Invalid regex: " + SanitizeUntrustedOutput(s.search_error))
+        : s.named_only
+            ? (s.all_dirs ? "  No named sessions found (Ctrl+N to show all)."
+                          : "  No named sessions here (Ctrl+N all, Tab all "
+                            "dirs).")
+        : !s.list.filter.Empty() ? "  No matching sessions."
+        : s.all_dirs ? "  No sessions found."
+                     : "  No sessions in current folder (Tab to view "
+                       "all).");
   } else {
     const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                             std::chrono::system_clock::now().time_since_epoch())
@@ -1754,7 +1758,8 @@ OverlaySpec RenderOverlay(TreeOverlay& t, const OverlayRenderCtx& ctx) {
 
   if (t.sub_mode == TreeOverlay::SubMode::kLabelInput) {
     frame.Row(
-        th.Fg(ThemeToken::kWarning, "label: " + t.label_input.value + "_"));
+        th.Fg(ThemeToken::kWarning,
+              "label: " + SanitizeUntrustedOutput(t.label_input.value) + "_"));
     frame.Dim("Target: " + t.pending_target_id);
   } else if (t.sub_mode == TreeOverlay::SubMode::kSummaryChoice) {
     std::string target_lbl =

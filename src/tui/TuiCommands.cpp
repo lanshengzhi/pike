@@ -1690,7 +1690,7 @@ void TuiController::OpenForkSelector() {
   std::vector<SelectorItem> items;
   for (const auto& msg : pike::session::ListForkableUserMessages(base_)) {
     items.push_back({ShortSessionId(msg.entry_id) + "  " +
-                         TruncateToWidth(OneLine(msg.text), 60),
+                         TruncateToWidth(RevealUntrusted(msg.text, false), 60),
                      msg.entry_id, ""});
   }
   if (items.empty()) {

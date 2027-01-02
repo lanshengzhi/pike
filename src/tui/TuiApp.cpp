@@ -3,6 +3,7 @@
 #include "TerminalCapabilities.hpp"
 #include "TextLayout.hpp"
 #include "pike/frontend/SessionChannel.hpp"
+#include "pike/frontend/TerminalText.hpp"
 #include "pike/support/ActiveTaskSlot.hpp"
 #include "pike/support/AsyncOpAwaiter.hpp"
 #include "pike/support/ProcDriver.hpp"
@@ -1432,7 +1433,10 @@ int RunTuiChannelLoop(pike::frontend::SessionChannel& channel,
                       const std::shared_ptr<TuiSession*>& active_session) {
   auto raw = RawTerminal::Enable();
   if (!raw) {
-    std::fprintf(stderr, "%s\n", pike::FormatError(raw.error()).c_str());
+    std::fprintf(
+        stderr, "%s\n",
+        frontend::TextForOutput(STDERR_FILENO, pike::FormatError(raw.error()))
+            .c_str());
     return 2;
   }
   const auto init_sz = QueryTerminalSize(STDOUT_FILENO);
@@ -1456,8 +1460,11 @@ int RunTuiChannelLoop(pike::frontend::SessionChannel& channel,
         [&session]() { session.HandleSuspendSignal(); }, on_term,
         [&port]() { return port.ExternalEditorActive(); }};
     if (!watcher.status()) {
-      std::fprintf(stderr, "%s\n",
-                   pike::FormatError(watcher.status().error()).c_str());
+      std::fprintf(
+          stderr, "%s\n",
+          frontend::TextForOutput(STDERR_FILENO,
+                                  pike::FormatError(watcher.status().error()))
+              .c_str());
       return 2;
     }
     pike::ScopedLoopTimer eof_timer{loop};
@@ -1502,7 +1509,10 @@ int RunTuiChannelLoop(pike::frontend::SessionChannel& channel,
       if (active_session) *active_session = nullptr;
       session.Stop();
       raw->Restore();
-      std::fprintf(stderr, "%s\n", pike::FormatError(reg.error()).c_str());
+      std::fprintf(
+          stderr, "%s\n",
+          frontend::TextForOutput(STDERR_FILENO, pike::FormatError(reg.error()))
+              .c_str());
       return 2;
     }
     port.SetDrainSignals([&watcher, on_term]() {
@@ -1525,7 +1535,10 @@ int RunTuiChannelLoop(pike::frontend::SessionChannel& channel,
     raw->Restore();
   }
   if (pump_failed) {
-    std::fprintf(stderr, "%s\n", pike::FormatError(pumped.error()).c_str());
+    std::fprintf(stderr, "%s\n",
+                 frontend::TextForOutput(STDERR_FILENO,
+                                         pike::FormatError(pumped.error()))
+                     .c_str());
     return 1;
   }
   return session.ExitCode();
@@ -1563,14 +1576,17 @@ int RunTui(const TuiOptions& options) {
           return;
         }
         std::fprintf(stderr,
-                     "MCP server '%.*s' requires OAuth authorization; open:\n"
-                     "%.*s\n",
-                     static_cast<int>(srv.size()), srv.data(),
-                     static_cast<int>(url.size()), url.data());
+                     "MCP server '%s' requires OAuth authorization; open:\n"
+                     "%s\n",
+                     frontend::TextForOutput(STDERR_FILENO, srv).c_str(),
+                     frontend::TextForOutput(STDERR_FILENO, url).c_str());
       });
   *startup_check = false;
   if (!channel) {
-    std::fprintf(stderr, "%s\n", pike::FormatError(channel.error()).c_str());
+    std::fprintf(stderr, "%s\n",
+                 frontend::TextForOutput(STDERR_FILENO,
+                                         pike::FormatError(channel.error()))
+                     .c_str());
     return 2;
   }
   auto ctrl_opts = options;

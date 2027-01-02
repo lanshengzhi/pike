@@ -1,5 +1,6 @@
 #include "TerminalCapabilities.hpp"
 
+#include "TerminalSanitize.hpp"
 #include "TextLayout.hpp"
 #include "Unicode.hpp"
 #include "pike/support/ImageUtils.hpp"
@@ -21,46 +22,6 @@ constexpr std::array<std::string_view, 6> kStatusStateNames = {
     "idle", "working", "blocked", "done", "error", "clear"};
 constexpr std::array<std::string_view, 3> kBlockedKindNames = {
     "permission", "question", "auth"};
-
-std::string ReplaceControlChars(std::string_view text) {
-  std::string out;
-  out.reserve(text.size());
-  bool in_ctrl = false;
-  auto emit_space = [&]() {
-    if (!std::exchange(in_ctrl, true)) out.push_back(' ');
-  };
-  for (std::size_t i = 0; i < text.size();) {
-    const auto b0 = static_cast<unsigned char>(text[i]);
-    if (b0 < 0x80U) {
-      if (b0 <= 0x1FU || b0 == 0x7FU) {
-        emit_space();
-      } else {
-        out.push_back(static_cast<char>(b0));
-        in_ctrl = false;
-      }
-      ++i;
-      continue;
-    }
-    if (const auto d = DecodeUtf8(text.substr(i)); d.bytes > 0U) {
-      if (d.codepoint >= 0x80 && d.codepoint <= 0x9F) {
-        emit_space();
-      } else {
-        out.append(text.substr(i, d.bytes));
-        in_ctrl = false;
-      }
-      i += d.bytes;
-    } else {
-      if (b0 <= 0x9FU) {
-        emit_space();
-      } else {
-        out.push_back(static_cast<char>(b0));
-        in_ctrl = false;
-      }
-      ++i;
-    }
-  }
-  return out;
-}
 
 bool IsValidApp(std::string_view app) noexcept {
   if (app.empty() || app.size() > 32) return false;
@@ -200,7 +161,7 @@ TerminalCapabilities DetectTerminalCapabilities(
 }
 
 std::string FormatWindowTitle(std::string_view title) {
-  return "\x1b]0;" + ReplaceControlChars(title) + "\x07";
+  return "\x1b]0;" + SanitizeUntrustedOneLine(title) + "\x07";
 }
 
 std::string FormatTerminalProgress(bool active) {
@@ -228,7 +189,7 @@ std::string FormatProgramStatus(const ProgramStatus& st) {
     seq += ":kind=";
     seq += kBlockedKindNames[static_cast<std::size_t>(*st.kind)];
   }
-  const std::string san = ReplaceControlChars(st.message);
+  const std::string san = SanitizeUntrustedOneLine(st.message);
   const auto trim = pike::TrimAscii(san);
   if (const auto trunc = trim.substr(0, pike::utf8::SafeCutHead(trim, 2048));
       !trunc.empty()) {

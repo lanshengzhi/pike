@@ -1392,11 +1392,13 @@ std::vector<std::string> TranscriptView::RenderNotice(
       break;
     case TranscriptNotice::Kind::kInfo:
       if (!n.title.empty()) {
-        AppendIndented(out, theme.Fg(ThemeToken::kAccent, theme.Bold(n.title)),
+        AppendIndented(out,
+                       theme.Fg(ThemeToken::kAccent,
+                                theme.Bold(SanitizeUntrustedOutput(n.title))),
                        layout);
       }
       if (!n.body.empty()) {
-        for (const auto& r : SplitLines(n.body)) {
+        for (const auto& r : SplitLines(SanitizeUntrustedOutput(n.body))) {
           if (r.empty())
             out.emplace_back();
           else
@@ -1468,7 +1470,8 @@ void TranscriptView::UpdateStreamingMarkdownCache(
     StreamingMarkdownCache& cache, std::string_view raw_text, int width,
     const Theme& theme, const TranscriptRenderOptions& opts,
     bool is_thinking) const {
-  const std::string_view trimmed = TrimAscii(raw_text);
+  const std::string clean = SanitizeUntrustedOutput(raw_text);
+  const std::string_view trimmed = TrimAscii(clean);
   if (trimmed.empty()) {
     cache.Reset();
     return;

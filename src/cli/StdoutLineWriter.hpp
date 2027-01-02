@@ -1,5 +1,6 @@
 #pragma once
 
+#include "pike/frontend/TerminalText.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/PipeFramer.hpp"
 #include "pike/support/Result.hpp"
@@ -17,6 +18,7 @@
 #include <string_view>
 #include <sys/epoll.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #include <utility>
 
 namespace pike::cli::detail {
@@ -79,7 +81,11 @@ class StdoutLineWriter {
 
   void WriteLine(std::string_view line) {
     if (failed_) return;
-    if (const auto st = framer_.EnqueueLine(line); !st.has_value()) {
+    const auto st =
+        ::isatty(fd_) != 0
+            ? framer_.EnqueueLine(frontend::TerminalText::Show(line).View())
+            : framer_.EnqueueLine(line);
+    if (!st.has_value()) {
       Fail(st.error().message);
       return;
     }
