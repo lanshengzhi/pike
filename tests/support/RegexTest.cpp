@@ -1,9 +1,9 @@
+#include "TestDsl.hpp"
 #include "pike/support/OffloadPool.hpp"
 #include "pike/support/Regex.hpp"
 
 #include <doctest/doctest.h>
 
-#include <array>
 #include <string>
 #include <utility>
 #include <string_view>
@@ -241,20 +241,27 @@ TEST_CASE("Regex: move semantics and reusable match contexts scan safely") {
                                    pike::RegexOptions{.ignore_case = true});
     REQUIRE(re.has_value());
     const std::string text = "tok_1 xx TOK_22 yy tok_333";
-    std::array<std::size_t, 4> counts{};
-    pike::OffloadPool::RunParallelSlices(
-        4, 4, [&](std::size_t worker, std::size_t) {
-          auto ctx = re->CreateMatchContext();
-          std::size_t found = 0;
-          std::size_t pos = 0;
-          while (pos <= text.size()) {
-            const std::size_t hit = re->FindNext(text, pos, ctx);
-            if (hit == std::string_view::npos) break;
-            ++found;
-            pos = hit + 5U;
-          }
-          counts[worker] = found;
-        });
+    pike::EventLoop loop;
+    auto pool = pike::OffloadPool::Create(loop, 4);
+    REQUIRE(pool.has_value());
+    std::vector<pike::Task<std::size_t>> matches;
+    for (std::size_t i = 0; i < 4; ++i) {
+      matches.push_back((*pool)->Run([&] {
+        auto ctx = re->CreateMatchContext();
+        std::size_t found = 0;
+        std::size_t pos = 0;
+        while (pos <= text.size()) {
+          const std::size_t hit = re->FindNext(text, pos, ctx);
+          if (hit == std::string_view::npos) break;
+          ++found;
+          pos = hit + 5U;
+        }
+        return found;
+      }));
+    }
+    const auto counts =
+        pike::test::RunTaskSync(loop, pike::WhenAll(std::move(matches)));
+    REQUIRE(counts.size() == 4);
     for (const std::size_t c : counts) {
       CHECK(c == 3U);
     }

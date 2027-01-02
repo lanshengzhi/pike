@@ -309,11 +309,12 @@ int RunPrintMode(const PrintOptions& options) {
     return rc;
   }
 
+  channel.Loop().BeginCleanup();
   if (json_mode) {
     if (writer->HasPending() && !write_failed) {
       drain_op = channel.Loop().CreateOp();
-      const auto drained = channel.Loop().RunUntil(
-          drain_op, pike::EventLoop::Now() + std::chrono::seconds{30});
+      const auto drained =
+          channel.Loop().RunUntil(drain_op, channel.Loop().CleanupDeadline());
       drain_op = 0;
       if (!drained) {
         detail::EmitErr(pike::FormatError(drained.error()));

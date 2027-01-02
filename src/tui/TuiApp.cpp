@@ -1115,6 +1115,7 @@ class PosixTerminalPort final : public TerminalPort {
   }
 
   void RequestExit(int) override {
+    loop_.BeginCleanup();
     exiting_ = true;
     keep_awake_.Release();
     if (editor_) editor_->CancelForExit();
@@ -1519,6 +1520,7 @@ int RunTuiChannelLoop(pike::frontend::SessionChannel& channel,
     (void)loop.RemoveFd(STDIN_FILENO);
     pump_failed = !pumped && !session.ExitRequested();
     if (pump_failed) session.HandleEof(1);
+    loop.BeginCleanup();
     port.FinishEditorForExit();
     port.SetDrainSignals({});
     if (active_session) *active_session = nullptr;

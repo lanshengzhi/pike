@@ -3569,6 +3569,7 @@ class StdioHostRunner {
               write_failed_ = true;
               detail::EmitErr("Error: failed to write stdout: " +
                               std::string{msg});
+              loop_.BeginCleanup();
               if (endpoint_) endpoint_->RequestShutdown();
               loop_.Complete(done_op_);
             }),
@@ -3611,9 +3612,11 @@ class StdioHostRunner {
     if (!stdin_registered_) {
       ScheduleBufferedStdin();
     }
-    if (!loop_.IsComplete(done_op_)) {
-      (void)loop_.RunUntil(done_op_,
-                           pike::EventLoop::Now() + std::chrono::hours{24});
+    const auto status = loop_.RunUntil(
+        done_op_, pike::EventLoop::Now() + std::chrono::hours{24});
+    if (!status) {
+      detail::EmitErr(pike::FormatError(status.error()));
+      return 1;
     }
     return write_failed_ ? 1 : 0;
   }
@@ -3632,6 +3635,7 @@ class StdioHostRunner {
   void OnStdinEof() {
     if (stdin_eof_) return;
     stdin_eof_ = true;
+    loop_.BeginCleanup();
     if (stdin_registered_) {
       (void)loop_.RemoveFd(STDIN_FILENO);
       stdin_registered_ = false;
@@ -3655,6 +3659,7 @@ class StdioHostRunner {
         if (!st.has_value()) {
           write_failed_ = true;
           detail::EmitErr("Error: stdin framing failed: " + st.error().message);
+          loop_.BeginCleanup();
           endpoint_->RequestShutdown();
           loop_.Complete(done_op_);
           return;

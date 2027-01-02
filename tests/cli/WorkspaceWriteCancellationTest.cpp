@@ -866,6 +866,21 @@ TEST_CASE(
   SUBCASE("edit") { RunStuckAtReplacementCase(EditVariant()); }
 }
 
+TEST_CASE(
+    "Host names an unsettled write when the shared exit deadline expires") {
+  using namespace workspace_write_cancellation_test;
+  HostScenario s{WriteVariant(), PauseMode::kRename};
+  s.SubmitFirst();
+  s.WaitPaused();
+  REQUIRE(s.procs.CloseStdin(s.child.op).has_value());
+  REQUIRE(pike::test::PumpUntil(
+      s.loop, [&] { return s.child.outcome.has_value(); }, 5s));
+  CAPTURE(s.child.stderr_text);
+  CHECK(s.child.stderr_text.find("Unknown write outcome") != std::string::npos);
+  CHECK(s.child.stderr_text.find("target.txt") != std::string::npos);
+  CHECK(ReadFileOrEmpty(s.target) == kBeforeContent);
+}
+
 TEST_CASE("Ordinary workspace writes do not fsync before replacement") {
   using namespace workspace_write_cancellation_test;
   if constexpr (!kDenyFsyncSupported) {

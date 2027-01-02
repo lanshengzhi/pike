@@ -355,6 +355,13 @@ int EventLoop::ComputeWaitMs(Deadline deadline) const noexcept {
   return wait_ms;
 }
 
+void EventLoop::BeginCleanup() noexcept {
+  if (CleanupDeadline() == Deadline::max()) {
+    cleanup_deadline_.store(DeadlineAfter(std::chrono::seconds{3}),
+                            std::memory_order_release);
+  }
+}
+
 Status EventLoop::RunUntil(OpId target, Deadline deadline) {
   if (pumping_) {
     return Fail(
@@ -391,6 +398,7 @@ Status EventLoop::RunUntil(OpId target, Deadline deadline) {
   ScopedPump pump{*this, target};
 
   while (!active_target_completed_) {
+    deadline = std::min(deadline, CleanupDeadline());
     if (Now() >= deadline) {
       return Fail(
           ErrorCode::kTimeout,

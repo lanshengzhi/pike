@@ -66,6 +66,10 @@ namespace detail {
     const ToolCallRequest& req, pike::Result<ToolOutcome> res,
     pike::ai::ToolEffect cancel_effect = pike::ai::ToolEffect::kUnknown) {
   if (res.has_value()) return std::move(*res);
+  if (res.error().code == pike::ErrorCode::kBusy) {
+    return FailOutcome(req, std::move(res.error()), {},
+                       pike::ai::ToolEffect::kNotStarted);
+  }
   return res.error().code == pike::ErrorCode::kCancelled
              ? CancelledOutcome(req, cancel_effect)
              : FailOutcome(req, std::move(res.error()));

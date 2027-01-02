@@ -1,3 +1,4 @@
+#include "PropertyTest.hpp"
 #include "TestDsl.hpp"
 
 #include <doctest/doctest.h>
@@ -14,6 +15,8 @@
 #include <condition_variable>
 #include <cstddef>
 #include <memory>
+#include <optional>
+#include <semaphore>
 #include <mutex>
 #include <pthread.h>
 #include <signal.h>
@@ -31,7 +34,166 @@ using namespace std::chrono_literals;
 using namespace pike;
 using namespace pike::test;
 
+struct WorkerGate {
+  std::atomic<unsigned> started{0};
+  std::counting_semaphore<4> releases{0};
+};
+
+Task<Status> HoldWorker(OffloadPool& pool, std::shared_ptr<WorkerGate> gate,
+                        bool search, CancelToken token = {}) {
+  auto work = [gate] {
+    gate->started.fetch_add(1);
+    gate->releases.acquire();
+    return Ok();
+  };
+  if (search) co_return co_await pool.RunSearch(std::move(work), token);
+  co_return co_await pool.Run(std::move(work), token);
+}
+
 }  // namespace
+
+TEST_CASE(
+    "OffloadPool reserves capacity until a cancelled search physically "
+    "returns") {
+  EventLoop loop;
+  auto pool = OffloadPool::Create(loop, 2, 50ms);
+  REQUIRE(pool.has_value());
+  auto gate = std::make_shared<WorkerGate>();
+  CancelSource stop;
+  auto first = StartTask(loop, HoldWorker(**pool, gate, true, stop.Token()));
+  REQUIRE(PumpUntil(loop, [&] { return gate->started.load() == 1; }, 2s));
+  stop.Cancel();
+  REQUIRE(loop.RunUntil(first.op, EventLoop::Now() + 2s).has_value());
+  auto second = StartTask(loop, HoldWorker(**pool, gate, true));
+  CHECK(RunTaskSync(loop, (*pool)->Run([] { return Ok(); })).has_value());
+  REQUIRE(loop.RunUntil(second.op, EventLoop::Now() + 2s).has_value());
+  CHECK(gate->started.load() == 1);
+  gate->releases.release(2);
+}
+
+TEST_CASE("OffloadPool queue expiry prevents late publication") {
+  EventLoop loop;
+  auto pool = OffloadPool::Create(loop, 2, 20ms);
+  REQUIRE(pool.has_value());
+  auto gate = std::make_shared<WorkerGate>();
+  auto one = StartTask(loop, HoldWorker(**pool, gate, false));
+  auto two = StartTask(loop, HoldWorker(**pool, gate, false));
+  REQUIRE(PumpUntil(loop, [&] { return gate->started.load() == 2; }, 2s));
+  auto published = std::make_shared<std::atomic<bool>>(false);
+  const auto result = RunTaskSync(loop, (*pool)->RunSettled(
+                                            [published] {
+                                              published->store(true);
+                                              return Ok();
+                                            },
+                                            {}, 1s));
+  CheckErr(result, ErrorCode::kBusy);
+  CHECK(result.error().message.find("did not run") != std::string::npos);
+  gate->releases.release(2);
+  REQUIRE(loop.RunUntil(one.op, EventLoop::Now() + 2s).has_value());
+  REQUIRE(loop.RunUntil(two.op, EventLoop::Now() + 2s).has_value());
+  CHECK_FALSE(published->load());
+}
+
+TEST_CASE(
+    "OffloadPool cancellation withdraws a queued write before settlement") {
+  EventLoop loop;
+  auto pool = OffloadPool::Create(loop, 1);
+  REQUIRE(pool.has_value());
+  auto gate = std::make_shared<WorkerGate>();
+  auto blocker = StartTask(loop, HoldWorker(**pool, gate, false));
+  REQUIRE(PumpUntil(loop, [&] { return gate->started.load() == 1; }, 2s));
+  auto published = std::make_shared<std::atomic<bool>>(false);
+  CancelSource stop;
+  (void)loop.ScheduleTimerAfter(0ms, [&] { stop.Cancel(); });
+  const auto result = RunTaskSync(loop, (*pool)->RunSettled(
+                                            [published] {
+                                              published->store(true);
+                                              return Ok();
+                                            },
+                                            stop.Token(), 1s));
+  CheckErr(result, ErrorCode::kCancelled);
+  gate->releases.release();
+  REQUIRE(loop.RunUntil(blocker.op, EventLoop::Now() + 2s).has_value());
+  CHECK_FALSE(published->load());
+}
+
+TEST_CASE("OffloadPool expired and abandoned jobs never execute") {
+  enum class Action { kQueue, kCancel, kAbandon, kDrain };
+  const property::Property<Action> model{
+      .generate =
+          [](property::Rng& rng) { return static_cast<Action>(rng.Below(4)); },
+      .run =
+          [](const std::vector<Action>& actions) -> std::optional<std::string> {
+        EventLoop loop;
+        auto pool = OffloadPool::Create(loop, 2, 0ms);
+        if (!pool) return "pool creation failed";
+        auto calls = std::make_shared<std::atomic<unsigned>>(0);
+        struct Request {
+          CancelSource stop;
+          AsyncOp op;
+          std::vector<ErrorCode> replies;
+          std::optional<ErrorCode> expected{ErrorCode::kBusy};
+        };
+        std::vector<std::unique_ptr<Request>> requests;
+        const auto drain = [&] {
+          for (auto& item : requests) {
+            if (!item->expected || !item->replies.empty()) continue;
+            if (!loop.RunUntil(item->op.op, EventLoop::Now() + 2s))
+              return false;
+          }
+          return true;
+        };
+        for (const Action action : actions) {
+          if (action == Action::kQueue) {
+            auto request = std::make_unique<Request>();
+            request->op = StartTask(
+                loop,
+                (*pool)->Run(
+                    [calls] {
+                      calls->fetch_add(1);
+                      return Ok();
+                    },
+                    request->stop.Token()),
+                [item = request.get()](Status result) {
+                  item->replies.push_back(result ? ErrorCode::kUnknown
+                                                 : result.error().code);
+                });
+            requests.push_back(std::move(request));
+          } else if (action == Action::kDrain) {
+            if (!drain()) return "missing reply";
+          } else if (!requests.empty()) {
+            auto& last = *requests.back();
+            if (!last.expected || !last.replies.empty()) continue;
+            if (action == Action::kCancel) {
+              last.stop.Cancel();
+              last.expected = ErrorCode::kCancelled;
+            } else {
+              last.op.Cancel();
+              last.expected.reset();
+            }
+          }
+        }
+        if (!drain()) return "missing final reply";
+        pool->reset();
+        if (calls->load() != 0) return "expired work ran";
+        for (const auto& item : requests) {
+          if (!item->expected && !item->replies.empty())
+            return "abandoned work replied";
+          if (item->expected && item->replies != std::vector{*item->expected})
+            return "incorrect reply";
+        }
+        return std::nullopt;
+      },
+      .print =
+          [](Action action) {
+            return std::to_string(static_cast<int>(action));
+          }};
+  property::Check(model);
+  property::CheckExhaustive(
+      model,
+      {Action::kQueue, Action::kCancel, Action::kAbandon, Action::kDrain},
+      {.depth = 3});
+}
 
 TEST_CASE("OffloadPool: worker threads, inline mode, cancel, dtor, signals") {
   EventLoop loop;

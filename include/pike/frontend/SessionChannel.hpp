@@ -91,6 +91,9 @@ class SessionChannel {
     // instead of creating a per-session HttpClient. Caller must keep it alive
     // until the SessionChannel is destroyed.
     pike::HttpClient* shared_http_client{nullptr};
+    // Resident sessions share the daemon's worker budget, including work
+    // still finishing after a session closes. The pool must outlive them.
+    pike::OffloadPool* shared_offload_pool{nullptr};
   };
 
   using ModelCycleResult = pike::session::SessionCoordinator::ModelCycleResult;
@@ -102,10 +105,8 @@ class SessionChannel {
   // their tools on the ToolPipeline, and opens the initial session.
   [[nodiscard]] static pike::Result<std::unique_ptr<SessionChannel>> Open(
       Options options, OAuthPromptCallback on_oauth = {});
-  // Shares a caller-owned reactor with other channels and executes offload
-  // work inline so the caller's reactor remains the only execution thread.
-  // The caller must keep `loop` alive until every attached channel is
-  // destroyed.
+  // Shares a caller-owned reactor with other channels. The caller must keep
+  // `loop` alive until every attached channel is destroyed.
   [[nodiscard]] static pike::Result<std::unique_ptr<SessionChannel>> OpenOnLoop(
       pike::EventLoop& loop, Options options,
       OAuthPromptCallback on_oauth = {});

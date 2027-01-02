@@ -116,7 +116,8 @@ struct SessionChannel::Impl {
   std::unique_ptr<pike::HttpClient> owned_http_client{};
   pike::HttpClient* http_client{nullptr};
   std::unique_ptr<pike::ai::ModelRuntime> model_runtime{};
-  std::unique_ptr<pike::OffloadPool> offload_pool{};
+  std::unique_ptr<pike::OffloadPool> owned_pool{};
+  pike::OffloadPool* offload_pool{nullptr};
   std::unique_ptr<pike::tools::ToolPipeline> pipeline{};
   std::unique_ptr<pike::session::SessionCoordinator> coordinator{};
 
@@ -130,10 +131,12 @@ struct SessionChannel::Impl {
   bool no_mcp{false};
 
   ~Impl() {
+    if (owned_loop) loop.BeginCleanup();
     lifetime.Invalidate();
     coordinator.reset();
     pipeline.reset();
-    offload_pool.reset();
+    offload_pool = nullptr;
+    owned_pool.reset();
     model_runtime.reset();
     http_client = nullptr;
     owned_http_client.reset();
@@ -263,7 +266,7 @@ struct SessionChannel::Impl {
             initial_resources.settings.merged.tui.images.auto_resize,
         .artifacts_dir = artifacts_dir,
         .selection = std::move(sel),
-        .offload_pool = offload_pool.get(),
+        .offload_pool = offload_pool,
     };
   }
 };
@@ -425,11 +428,12 @@ pike::Result<std::unique_ptr<SessionChannel>> SessionChannel::OpenInternal(
   session_config.no_hooks = options.spec.no_hooks;
   session_config.hooks_config_path = options.spec.hooks_config_path;
 
-  const bool offline = impl->model_runtime->Catalog().IsOffline();
-  PIKE_ASSIGN_OR_RETURN(impl->offload_pool,
-                        (is_mock || offline || impl->owned_loop == nullptr)
-                            ? pike::OffloadPool::CreateInline(impl->loop)
-                            : pike::OffloadPool::Create(impl->loop, 2));
+  impl->offload_pool = options.shared_offload_pool;
+  if (impl->offload_pool == nullptr) {
+    PIKE_ASSIGN_OR_RETURN(impl->owned_pool,
+                          pike::OffloadPool::Create(impl->loop));
+    impl->offload_pool = impl->owned_pool.get();
+  }
 
   pike::session::SessionOpenSpec open_spec = options.spec.ToSessionOpenSpec();
   if (open_spec.cwd.empty()) {
@@ -445,7 +449,7 @@ pike::Result<std::unique_ptr<SessionChannel>> SessionChannel::OpenInternal(
   session_config.host_instructions = options.spec.host_instructions;
   session_config.host_system_suffix = options.spec.host_system_suffix;
   session_config.user_bash_working_directory = open_spec.cwd;
-  session_config.offload_pool = impl->offload_pool.get();
+  session_config.offload_pool = impl->offload_pool;
 
   auto tool_config =
       impl->BuildToolConfig(options, initial_resources, open_spec.cwd);

@@ -4,6 +4,7 @@
 #include "pike/support/UniqueFd.hpp"
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -82,6 +83,15 @@ class EventLoop {
     const auto now_ns = now.time_since_epoch();
     if (now_ns > kMaxNs - d) return Deadline{kMaxNs};
     return Deadline{now_ns + d};
+  }
+
+  // Final cleanup is idempotent. All later pumps and worker shutdown use
+  // this same absolute deadline, including a pump already in progress.
+  void BeginCleanup() noexcept;
+  // Workers check this before claiming work. All other loop state stays on
+  // the reactor thread.
+  [[nodiscard]] Deadline CleanupDeadline() const noexcept {
+    return cleanup_deadline_.load(std::memory_order_acquire);
   }
 
   // ---- Operation completion registry ----
@@ -207,6 +217,7 @@ class EventLoop {
   OpId next_op_id_{1};
 
   // Non-reentrant RunUntil() active-pump state.
+  std::atomic<Deadline> cleanup_deadline_{Deadline::max()};
   bool pumping_{false};
   OpId active_target_{0};
   bool active_target_completed_{false};

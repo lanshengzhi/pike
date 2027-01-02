@@ -921,6 +921,36 @@ TEST_CASE("ToolPipeline bash: exec, env isolation, spills, timeout, orphan") {
   }
 }
 
+TEST_CASE(
+    "ToolPipeline reports unstarted file calls when the worker wait expires") {
+  EventLoop loop;
+  TempDir ws;
+  WriteFile(ws.Path() + "/source.txt", "original\n");
+  auto pool = OffloadPool::Create(loop, 2, 0ms);
+  REQUIRE(pool.has_value());
+  ToolPipeline pipe{loop,
+                    {.workspace_root = ws.Path(), .offload_pool = pool->get()}};
+  const auto outcomes = ExecuteBatchSync(
+      loop, pipe,
+      Reqs{
+          Req("read", "read", R"({"path":"source.txt"})"),
+          Req("grep", "grep", R"({"pattern":"original","path":"source.txt"})"),
+          Req("find", "find", R"({"pattern":"*.txt"})"),
+          Req("write", "write", R"({"path":"new.txt","content":"new"})"),
+          Req("edit", "edit",
+              R"({"path":"source.txt","old_text":"original","new_text":"changed"})")});
+  REQUIRE(outcomes.size() == 5);
+  for (const auto& outcome : outcomes) {
+    CAPTURE(outcome.error.message);
+    CHECK_FALSE(outcome.success);
+    CHECK(outcome.error.code == ErrorCode::kBusy);
+    CHECK(outcome.effect == pike::ai::ToolEffect::kNotStarted);
+    CheckHas(outcome.error.message, "did not run");
+  }
+  CHECK(ReadFileOrEmpty(ws.Path() + "/source.txt") == "original\n");
+  CHECK(::access((ws.Path() + "/new.txt").c_str(), F_OK) != 0);
+}
+
 TEST_CASE("ToolPipeline: search, dynamic tools, scheduling, cancel, teardown") {
   SUBCASE("ls, find, grep with/without PATH, cancel, and grep spill") {
     EventLoop loop;
@@ -1942,7 +1972,7 @@ TEST_CASE("ToolPipeline: edit argument tolerance and read-aware bash spill") {
   }
 
   SUBCASE(
-      "parallel work-stealing grep/find, regex prefilter soundness, and glob "
+      "native grep/find traversal, regex prefilter soundness, and glob "
       "subtree pruning") {
     ToolHarness h;
     h.Write(".gitignore", "ignored_dir/\n");

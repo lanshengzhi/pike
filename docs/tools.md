@@ -11,6 +11,12 @@ Start with `pike --tools read,grep` to offer only those built-ins, or `pike --to
 
 Tool Selection affects declarations and access through helpers. Execution Policy governs an operation at dispatch. Pike starts local headless runs with full access by default. An approval can cover a single call or grant a scope for the session. Inspect the requested operation and its targets before granting access. Recheck grants when the workspace or an MCP service changes. Project Trust controls which project resources Pike loads. None of these controls confines a shell or an external service at the OS level. Each tool result records a typed `effect` (`not_started`, `definitely_no_effect`, `took_effect` or `unknown`) from actual execution state rather than result text.
 
+## Waiting for a worker
+
+Pike uses two to four file workers based on available CPUs. Native `grep` and `find` share all but one worker, leaving room for ordinary file operations. A resident daemon shares the same pool across its sessions.
+
+If a tool waits 30 seconds for a worker, Pike reports `Busy` with `effect` `not_started` and says the tool did not run. The wait ends when a worker starts the job. A slow file can still hold a worker after interruption. [Exit cleanup](usage.md#exit-cleanup) shares a separate deadline.
+
 ## Read text in pages
 
 Use `offset` to select a one-based line or directory entry. For files, `-1` selects the last line. Use `column_offset` to skip Unicode code points on the first selected line, starting at zero. Both coordinates have a maximum magnitude of 2,147,483,647. Pike rejects an explicit zero line offset and a column beyond the line.

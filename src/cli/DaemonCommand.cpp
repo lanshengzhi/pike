@@ -19,6 +19,7 @@
 #include "pike/support/Json.hpp"
 #include "pike/support/JsonCodec.hpp"
 #include "pike/support/LifetimeGuard.hpp"
+#include "pike/support/OffloadPool.hpp"
 #include "pike/support/PipeFramer.hpp"
 #include "pike/support/ScopedLoopTimer.hpp"
 #include "pike/support/StrFormat.hpp"
@@ -926,6 +927,7 @@ struct DaemonServer::Impl {
   void RequestShutdown() {
     if (shutdown_requested) return;
     shutdown_requested = true;
+    loop.BeginCleanup();
     idle_sweep_deadline.reset();
     idle_sweep_timer.Cancel();
     if (listen_fd.Valid()) {
@@ -1507,6 +1509,11 @@ struct DaemonServer::Impl {
       shared_http = std::make_unique<pike::HttpClient>(std::move(created_http));
     }
     opts.shared_http_client = shared_http.get();
+    if (!shared_offload_pool) {
+      PIKE_ASSIGN_OR_RETURN(shared_offload_pool,
+                            pike::OffloadPool::Create(loop));
+    }
+    opts.shared_offload_pool = shared_offload_pool.get();
     const auto weak = lifetime.Weak();
     opts.on_mcp_auth_refresh =
         [weak, key](const pike::tools::McpAuthRefreshRequest& auth_req,
@@ -2788,6 +2795,7 @@ struct DaemonServer::Impl {
   // shared_model_runtime -> shared_http.
   std::unique_ptr<pike::HttpClient> shared_http{};
   std::unique_ptr<pike::ai::ModelRuntime> shared_model_runtime{};
+  std::unique_ptr<pike::OffloadPool> shared_offload_pool{};
   std::unordered_map<std::string, std::unique_ptr<ResidentSession>> sessions{};
   std::unordered_map<std::uint64_t, PendingProbeOp> pending_probes{};
   std::unordered_map<std::uint64_t, std::unique_ptr<ClientConn>> clients{};
