@@ -13,7 +13,7 @@ Tool Selection affects declarations and access through helpers. Execution Policy
 
 ## Inspect MCP services
 
-Run `pike mcp list --offline` to read static configuration without connecting. `pike mcp --help` describes adding a stdio command or Streamable HTTP endpoint, selecting the project file and managing MCP login. A configured stdio service can start a local program. Check the command, endpoint and project source before connecting. A malformed local configuration can fail a print run even when connections would start in the background.
+Run `pike mcp list --offline` to read static configuration without connecting. `pike mcp --help` describes adding a stdio command or Streamable HTTP endpoint, selecting the project file and managing MCP login. A configured stdio service can start a local program. Check the command, endpoint and project source before connecting. Malformed or invalid `mcp.json` content fails Print and stdio Host startup with exit code `2`, even when connections would start in the background; a missing `mcp.json` or `--no-mcp` still starts, and server connection failures are reported without refusing startup.
 
 Use the server's exposure setting to choose how its tools reach the model.
 

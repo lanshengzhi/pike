@@ -60,7 +60,7 @@ Send only documented fields. Pike rejects unknown envelope fields and may ignore
 
 ## Initialization
 
-**Stdio.** Start `pike --mode host` with the desired workspace, model, resources and persistence options. The process opens the session before reading input. Send `initialize` first. Its `params` accept `protocol_version`, `history_projection` and optional `client_name` and `client_version` strings. Sending a `session_spec` to `initialize` has no effect. The first successful response is followed by a `snapshot` event.
+**Stdio.** Start `pike --mode host` with the desired workspace, model, resources and persistence options. The process opens the session before reading input. Broken `mcp.json` content fails this startup with exit `2` before any frame is written (see [MCP](#mcp)). Send `initialize` first. Its `params` accept `protocol_version`, `history_projection` and optional `client_name` and `client_version` strings. Sending a `session_spec` to `initialize` has no effect. The first successful response is followed by a `snapshot` event.
 
 **Daemon.** Connect a Unix stream socket to a private socket created by `pike daemon start --socket <path>`. Use a separate connection for each attachment and another for [daemon control](#daemon-control). Send a request like this on a fresh socket.
 
@@ -181,7 +181,7 @@ For a shell command requested by the operator, `run_user_bash` takes `command`, 
 
 ## MCP
 
-`session_spec.mcp_mode` selects `discover_config`, `explicit_only` or `disabled`. Under discovery, `explicit_mcp_servers` overlays user and trusted project definitions by name. Explicit servers can run independently of project trust. Malformed `mcp.json` during `daemon_run` startup fails with `error_phase: "startup"`. `daemon_open_session` and `daemon_attach` can instead start without configured servers and report diagnostics.
+`session_spec.mcp_mode` selects `discover_config`, `explicit_only` or `disabled`. Under discovery, `explicit_mcp_servers` overlays user and trusted project definitions by name. Explicit servers can run independently of project trust. Like `pike -p`, stdio `pike --mode host` refuses malformed or invalid `mcp.json` content: it writes the configuration error to stderr and exits `2` before opening the Host endpoint. A missing `mcp.json` or `--no-mcp` still starts, and a configured server failing to connect is reported in MCP status rather than refusing startup. Malformed `mcp.json` during `daemon_run` startup fails with `error_phase: "startup"`. `daemon_open_session` and `daemon_attach` can instead start without configured servers and report diagnostics.
 
 Each explicit server requires `name`. Use `transport: "http"` (default) with `url` and optional `headers`, or `transport: "stdio"` with nonempty `argv` and optional `env` and `cwd`. `headers` and `env` are string maps. Other options include `enabled`, `description`, `initialize_timeout_ms`, `request_timeout_ms`, `exposure` and per-tool `tool_exposure`. Server status omits connection credentials.
 
