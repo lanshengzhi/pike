@@ -83,7 +83,9 @@ constexpr std::string_view kHelpText =
     "  --redirect-url <url>                Override OAuth callback redirect "
     "URL (login)\n"
     "  --timeout <seconds>                 Timeout in seconds "
-    "(list/add/login)\n";
+    "(list/add/login)\n\n"
+    "For local servers, Pike closes stdin in parallel, sends SIGTERM after "
+    "500 ms,\nthen SIGKILL after another 2 s if needed.\n";
 
 std::string ResolveCwd(std::string_view cwd) {
   return cwd.empty() ? pike::config::ResolvePath(".") : std::string{cwd};
