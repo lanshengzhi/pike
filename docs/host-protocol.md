@@ -104,15 +104,15 @@ The initial `snapshot` event contains `revision`, `history_projection` and `snap
 | --- | --- |
 | `full` (default) | All currently loaded records, including other branches, the active lineage in order and the loaded labels. A deferred prefix can still be missing. |
 | `active_window` | Records and IDs from the active branch. After compaction the latest boundary comes first, followed by the retained records and subsequent history. Labels still cover the loaded history. |
-| `metadata_only` | All three arrays are empty. Live state, queue, pending interactions, resources, tools and telemetry remain available. |
+| `metadata_only` | `records`, `lineage` and `labels` are empty. `retained_turn_ids` still lists the Turn IDs on the active branch. Live state, queue, pending interactions, resources, tools and telemetry remain available. |
 
-`record_count` counts loaded records before filtering. Every snapshot lists distinct `retained_turn_ids` in order of first appearance on the active branch, including turns whose records are still deferred. Check `active_cursor`, `has_committed_genesis`, `has_deferred_prefix` and `unsupported_record_count` separately. Use `lineage` to select records by `id` when displaying the active branch. A record can include `parent_id`, `timestamp` and `turn_id` alongside its type-specific fields. Labels carry `target_id`, `label` and optional `timestamp`.
+`record_count` counts loaded records before filtering. Every snapshot lists distinct `retained_turn_ids` in order of first appearance on the active branch, including Turn IDs from deferred records. Check `active_cursor`, `has_committed_genesis`, `has_deferred_prefix` and `unsupported_record_count` separately. Use `lineage` to select records by `id` when displaying the active branch. A record can include `parent_id`, `timestamp` and `turn_id` alongside its type-specific fields. Labels carry `target_id`, `label` and optional `timestamp`.
 
 - `get_snapshot` returns `data.revision`, `data.history_projection` and `data.snapshot`. Omitting `history_projection` reuses the initial scope. Explicit `history_projection: "full"` loads any deferred prefix. `ensure_full_history: true` requests the same loading even for a narrower result.
 - `get_history` loads any deferred prefix and returns the same shape with `history_projection: "full"` and `has_deferred_prefix: false`. Neither query changes the default scope.
 - `has_turn_on_active_branch` takes `turn_id` and returns `turn_id` and `present`. It uses the retained IDs without loading deferred records. Presence means a committed record exists on that lineage, even if the run failed.
 
-Projection controls snapshot size only. Patches can include full records even after `metadata_only`. On `session_history_hydrated`, replace the history arrays and cursor and clear the deferred flag. On `session_replaced`, install the new identity, history and branch state. A client that cannot apply a patch can fetch another snapshot. See the [Read Model](../include/pike/session/ReadModel.hpp), [patch application](../src/session/ReadModel.cpp) and [record codec](../src/session/SessionCodec.cpp).
+Projection controls snapshot size only. Patches can include full records even after `metadata_only`. On `session_history_hydrated`, replace the history arrays and cursor and clear the deferred flag. On `session_replaced`, install the new identity, history, `retained_turn_ids` and branch state. A client that cannot apply a patch can fetch another snapshot. See the [Read Model](../include/pike/session/ReadModel.hpp), [patch application](../src/session/ReadModel.cpp) and [record codec](../src/session/SessionCodec.cpp).
 
 ## Prompt Runs
 

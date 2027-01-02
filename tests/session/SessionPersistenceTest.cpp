@@ -1601,14 +1601,14 @@ TEST_CASE("JSONL v4: durable turn_id, branch_head, and AdvisoryFileLock") {
     const auto listed = ListPersistedSessions(sdir.path(), ws.Path());
     REQUIRE(listed.has_value());
     REQUIRE(listed->size() == 1U);
-    CHECK(listed->front().name == lazy_snap.session_name);
-    CHECK(listed->front().title == lazy_snap.session_name);
+    CHECK(listed->front().name == "Side Name");
+    CHECK(listed->front().title == "Side Name");
     const auto hits =
         SearchPersistedSessions("main", false, 10, ws.Path(), sdir.path());
     REQUIRE(hits.has_value());
     REQUIRE_FALSE(hits->empty());
     for (const auto& hit : *hits) {
-      CHECK(hit.title == lazy_snap.session_name);
+      CHECK(hit.title == "Side Name");
     }
     // Both compactions on the active lineage must be counted even before full
     // hydration.

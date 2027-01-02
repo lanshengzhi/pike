@@ -326,8 +326,8 @@ class SessionCoordinator {
   // memory (no-op when already complete).
   [[nodiscard]] Result<void> EnsureFullHistoryLoaded();
 
-  // Returns true for a committed turn on the active branch, including turns
-  // whose records are still deferred.
+  // Checks the Turn ID against committed records on the active branch,
+  // including deferred records.
   [[nodiscard]] Result<bool> HasTurnOnActiveBranch(std::string_view turn_id);
 
   // Commits one atomic ContextHandoffRecord onto the active branch (idle-only),

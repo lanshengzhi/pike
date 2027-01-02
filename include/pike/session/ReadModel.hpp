@@ -231,7 +231,7 @@ struct ReadModelBase {
   // They are omitted from history with parent remapping, never silently.
   std::size_t unsupported_record_count{0};
   bool has_deferred_prefix{false};
-  // Distinct turns before the active window in first-occurrence order.
+  // Distinct Turn IDs before the active window in first-occurrence order.
   std::vector<std::string> deferred_turn_ids{};
   // True once a SessionGenesisRecord is committed on the active lineage,
   // locking frozen system instructions and declared Tool Schemas for KV-cache
@@ -725,14 +725,15 @@ void ApplyReadModelPatchInPlace(ReadModelBase& base,
 [[nodiscard]] std::vector<const ReadRecord*> ActiveLineageRecords(
     const ReadModelBase& base);
 
-// Distinct committed turn IDs in first-occurrence order on the active branch.
-// The views remain valid while the snapshot's records and deferred IDs do.
+// Distinct committed Turn IDs in first-occurrence order on the active branch.
+// Views refer to the supplied records and deferred IDs.
 [[nodiscard]] std::vector<std::string_view> RetainedTurnIds(
-    const ReadModelBase& base);
+    std::span<const std::string> deferred_turn_ids,
+    std::span<const std::string> lineage, std::span<const ReadRecord> records);
 
 // Returns true when `turn_id` is stamped on at least one record along the
-// active branch, including deferred records. Dropped turns (never committed)
-// and turns committed only on inactive/rolled-back branches return false.
+// active branch, including deferred records. Prompt Runs with no committed
+// records or records only on inactive branches return false.
 [[nodiscard]] bool ActiveBranchHasTurn(const ReadModelBase& base,
                                        std::string_view turn_id);
 

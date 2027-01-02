@@ -902,8 +902,8 @@ TEST_CASE("PromptRun: prompt_dropped and active-branch turn_id lookup") {
   }
 
   SUBCASE(
-      "active-branch turn_id lookup distinguishes off-branch turns from "
-      "turns in the deferred prefix") {
+      "active-branch turn_id lookup distinguishes inactive branches from "
+      "the deferred prefix") {
     TempSessionDir sdir;
     SessionCoordinator::Config cfg{.model = "mock-model"};
     cfg.compaction.keep_recent_tokens = 1;

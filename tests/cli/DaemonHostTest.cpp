@@ -8,6 +8,7 @@
 #include "pike/support/Json.hpp"
 #include "pike/support/ProcDriver.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <csignal>
 #include <filesystem>
@@ -941,6 +942,8 @@ TEST_CASE(
   push("g0",
        pike::session::SessionGenesisRecord{.content = "sys", .timestamp_ms = 1},
        "turn-0");
+  push("store",
+       pike::session::CodemodeStoreRecord{.writes = {{"turn_id", "42"}}});
   const std::string payload(16384U, 'h');
   std::string first_kept;
   for (int i = 0; i < 72; ++i) {
@@ -1034,6 +1037,21 @@ TEST_CASE(
       JsonPath(ParseJson(c.WaitResponse("window")), "data", "snapshot");
   CHECK(window.GetBool("has_deferred_prefix") == true);
   CHECK(retained_ids(window) == first_ids);
+  CHECK(std::ranges::find(first_ids, "42") == first_ids.end());
+
+  c.SendRequest("new", "new_session");
+  REQUIRE(ParseJson(c.WaitResponse("new")).GetBool("success") == true);
+  const auto fresh =
+      JsonPath(ParseJson(c.WaitPatch("session_replaced")), "patch");
+  CHECK(retained_ids(fresh).empty());
+  c.SendRequest("resume", "resume_session", [&](json::Writer& w) {
+    w.Field("session_path_or_id", locator);
+  });
+  REQUIRE(ParseJson(c.WaitResponse("resume")).GetBool("success") == true);
+  const auto resumed =
+      JsonPath(ParseJson(c.WaitPatch("session_replaced")), "patch");
+  CHECK(resumed.GetBool("has_deferred_prefix") == true);
+  const auto resumed_ids = retained_ids(resumed);
 
   // On-demand get_history invokes EnsureFullHistoryLoaded() and returns full
   // active-branch records, lineage, labels, and pending_interactions.
@@ -1049,6 +1067,7 @@ TEST_CASE(
   CHECK(full_ids[2] == "escaped-\"turn");
   CHECK(first_ids.size() == full_ids.size());
   CHECK(first_ids == full_ids);
+  CHECK(resumed_ids == full_ids);
   const auto full_records = RequireArray(full_s, "records");
   const auto full_lineage = RequireArray(full_s, "lineage");
   CHECK(full_records.size() >= 218U);

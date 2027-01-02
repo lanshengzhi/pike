@@ -688,15 +688,18 @@ Result<ReadModelBase> ApplyReadModelPatches(
   return base;
 }
 
-std::vector<const ReadRecord*> ActiveLineageRecords(const ReadModelBase& base) {
+namespace rm_detail {
+
+std::vector<const ReadRecord*> SelectLineage(
+    std::span<const std::string> lineage, std::span<const ReadRecord> records) {
   std::unordered_map<std::string_view, const ReadRecord*> by_id;
-  by_id.reserve(base.records.size());
-  for (const ReadRecord& rec : base.records) {
+  by_id.reserve(records.size());
+  for (const ReadRecord& rec : records) {
     by_id.emplace(rec.id, &rec);
   }
   std::vector<const ReadRecord*> out;
-  out.reserve(base.lineage.size());
-  for (const std::string& id : base.lineage) {
+  out.reserve(lineage.size());
+  for (const std::string& id : lineage) {
     if (const auto it = by_id.find(id); it != by_id.end()) {
       out.push_back(it->second);
     }
@@ -704,12 +707,20 @@ std::vector<const ReadRecord*> ActiveLineageRecords(const ReadModelBase& base) {
   return out;
 }
 
-std::vector<std::string_view> RetainedTurnIds(const ReadModelBase& base) {
+}  // namespace rm_detail
+
+std::vector<const ReadRecord*> ActiveLineageRecords(const ReadModelBase& base) {
+  return rm_detail::SelectLineage(base.lineage, base.records);
+}
+
+std::vector<std::string_view> RetainedTurnIds(
+    std::span<const std::string> deferred_turn_ids,
+    std::span<const std::string> lineage, std::span<const ReadRecord> records) {
   // Some records before the window (e.g. Genesis) are already loaded.
-  std::vector<std::string_view> ids(base.deferred_turn_ids.begin(),
-                                    base.deferred_turn_ids.end());
+  std::vector<std::string_view> ids(deferred_turn_ids.begin(),
+                                    deferred_turn_ids.end());
   std::unordered_set<std::string_view> seen(ids.begin(), ids.end());
-  for (const ReadRecord* rec : ActiveLineageRecords(base)) {
+  for (const ReadRecord* rec : rm_detail::SelectLineage(lineage, records)) {
     if (rec->turn_id && !rec->turn_id->empty() &&
         seen.insert(*rec->turn_id).second) {
       ids.push_back(*rec->turn_id);

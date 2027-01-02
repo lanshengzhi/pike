@@ -844,6 +844,16 @@ void WriteReadLabel(pike::json::Writer& w, const pike::session::ReadLabel& l) {
   w.EndObject();
 }
 
+template <typename History>
+void WriteRetainedTurnIds(pike::json::Writer& w, const History& history) {
+  w.BeginArray("retained_turn_ids");
+  for (const auto id : pike::session::RetainedTurnIds(
+           history.deferred_turn_ids, history.lineage, history.records)) {
+    w.Elem(id);
+  }
+  w.EndArray();
+}
+
 void WriteReadModelSnapshot(pike::json::Writer& w,
                             const pike::session::ReadModelBase& snap,
                             pike::frontend::HistoryProjection projection) {
@@ -871,9 +881,7 @@ void WriteReadModelSnapshot(pike::json::Writer& w,
   w.Field("status", SessionStatusName(snap.status));
   w.Field("active_cursor", snap.active_cursor);
   w.Field("record_count", snap.records.size());
-  w.BeginArray("retained_turn_ids");
-  for (const auto id : pike::session::RetainedTurnIds(snap)) w.Elem(id);
-  w.EndArray();
+  WriteRetainedTurnIds(w, snap);
   w.Field("unsupported_record_count", snap.unsupported_record_count);
   w.Field("has_deferred_prefix", snap.has_deferred_prefix);
   w.Field("has_committed_genesis", snap.has_committed_genesis);
@@ -1485,6 +1493,7 @@ void WritePatchFields(pike::json::Writer& w,
   w.EndArray();
   w.Field("unsupported_record_count", p.unsupported_record_count);
   w.Field("has_deferred_prefix", p.has_deferred_prefix);
+  host_detail::WriteRetainedTurnIds(w, p);
   w.BeginArray("labels");
   for (const auto& l : p.labels) host_detail::WriteReadLabel(w, l);
   w.EndArray();

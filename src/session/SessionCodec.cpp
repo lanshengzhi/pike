@@ -1146,7 +1146,10 @@ bool TryFastIndexLine(std::string_view line, std::uint64_t offset,
   if (!id || id->empty()) return false;
   const auto parent = ExtractFastParentId(prefix);
   if (!parent) return false;
-  const auto turn = ExtractUnescapedQuotedField(prefix, "\"turn_id\":\"");
+  // The writer puts the envelope before any nested object or array. A key
+  // inside a body (such as a Script Store write) cannot identify a Prompt Run.
+  const auto envelope = prefix.substr(0, prefix.find_first_of("[{", 1));
+  const auto turn = ExtractUnescapedQuotedField(envelope, "\"turn_id\":\"");
   // Long, escaped or noncanonical fields need the same JSON decoding as replay.
   if (!turn && line.contains("\"turn_id\"")) return false;
   if (const auto ts = ExtractUnescapedQuotedField(prefix, "\"timestamp\":\"");
