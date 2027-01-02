@@ -4,8 +4,11 @@
 
 namespace pike {
 
-SseParser::SseParser(EventCallback on_event, std::size_t max_buffer_bytes)
-    : on_event_(std::move(on_event)), max_buffer_bytes_(max_buffer_bytes) {}
+SseParser::SseParser(EventCallback on_event, std::size_t max_buffer_bytes,
+                     CommentCallback on_comment)
+    : on_event_(std::move(on_event)),
+      on_comment_(std::move(on_comment)),
+      max_buffer_bytes_(max_buffer_bytes) {}
 
 std::size_t SseParser::BufferedBytes() const noexcept {
   return pending_line_.size() + data_buffer_.size() +
@@ -102,6 +105,10 @@ bool SseParser::DispatchLine() {
   }
 
   if (line.front() == ':') {
+    if (on_comment_) {
+      auto cb = on_comment_;
+      cb();
+    }
     return true;  // Comment / keepalive.
   }
 

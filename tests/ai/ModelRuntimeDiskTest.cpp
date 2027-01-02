@@ -67,7 +67,7 @@ TEST_CASE(
     REQUIRE(srv.ok());
     const OpenOptions opts = env.MakeOpenOptions();
     env.WriteUserConfig(
-        R"({"http_idle_timeout_ms":2500,"providers":{"broken_gw":{"protocol":"not_a_real_protocol","base_url":"http://127.0.0.1:9999/v1"},"valid_gw":{"protocol":"openai_chat_completions","base_url":")" +
+        R"({"gateway":{"idle_timeout_ms":2500},"providers":{"broken_gw":{"protocol":"not_a_real_protocol","base_url":"http://127.0.0.1:9999/v1"},"valid_gw":{"protocol":"openai_chat_completions","base_url":")" +
         srv.BaseUrl() +
         R"(/v1","models":[{"id":"coder-1","context_window":131072,"reasoning_levels":[]}]}}})");
     const config::ProviderCredentialStore cred{opts.data_dir};
@@ -129,7 +129,7 @@ TEST_CASE(
     REQUIRE(srv.ok());
     const OpenOptions opts = env.MakeOpenOptions();
     env.WriteUserConfig(
-        R"({"http_idle_timeout_ms":60,"providers":{"gw":{"protocol":"openai_chat_completions","base_url":")" +
+        R"({"gateway":{"idle_timeout_ms":60},"providers":{"gw":{"protocol":"openai_chat_completions","base_url":")" +
         srv.BaseUrl() + R"(/v1","models":[{"id":"alpha"},{"id":"beta"}]}}})");
     env.WriteProjectConfig(
         R"({"providers":{"proj_gw":{"protocol":"openai_chat_completions","base_url":"http://127.0.0.1:4123/v1","prompt_cache_scope":"off"},"sess_gw":{"protocol":"openai_chat_completions","base_url":"http://127.0.0.1:4123/v1","prompt_cache_scope":"session"}}})");

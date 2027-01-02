@@ -152,25 +152,22 @@ pike::Status NonNegInt(pike::json::View val, std::size_t& dst) {
   return pike::Ok();
 }
 
-pike::Status IdleTimeout(pike::json::View val,
-                         std::optional<std::uint64_t>& dst) {
-  if (const auto s = val.AsString()) {
-    if (*s == "disabled") dst = 0;
-    return pike::Ok();
+// Positive safely representable millisecond count (L4 Q198): fits int64 ms
+// (and int64 ns when converted via EventLoop::DeadlineAfter, which also
+// saturates Now() + delay without signed overflow). Assigns dst only on
+// success so a rejected override keeps any inherited value unchanged.
+pike::Status PositiveMs(pike::json::View val,
+                        std::optional<std::uint64_t>& dst) {
+  constexpr std::uint64_t kMaxMs =
+      static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) /
+      1'000'000ULL;
+  const auto u = val.IsNumber() ? val.AsUint64() : std::nullopt;
+  if (!u || *u == 0 || *u > kMaxMs) {
+    return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                      "expected a positive integer number of milliseconds");
   }
-  if (val.IsNumber()) {
-    std::uint64_t n = 0;
-    if (const auto u = val.AsUint64()) {
-      dst = u;
-    } else if (const auto d = val.AsDouble();
-               d && std::isfinite(*d) && *d >= 0.0) {
-      (void)NonNeg(val, n);
-      dst = n;
-    }
-    return pike::Ok();
-  }
-  return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                    "expected number or string");
+  dst = u;
+  return pike::Ok();
 }
 
 }  // namespace
@@ -328,6 +325,17 @@ struct JsonStruct<c::BranchSummarySettings> {
 };
 
 template <>
+struct JsonStruct<c::GatewaySettings> {
+  static constexpr auto Fields() noexcept {
+    using T = c::GatewaySettings;
+    return std::tuple{
+        Field("idle_timeout_ms", &T::idle_timeout_ms, &c::PositiveMs),
+        Field("request_timeout_ms", &T::request_timeout_ms, &c::PositiveMs),
+    };
+  }
+};
+
+template <>
 struct JsonStruct<c::RetrySettings> {
   static constexpr auto Fields() noexcept {
     using T = c::RetrySettings;
@@ -445,6 +453,7 @@ struct JsonStruct<c::Settings> {
         Field("providers", &T::providers),
         Field("compaction", &T::compaction),
         Field("retry", &T::retry),
+        Field("gateway", &T::gateway),
         Field("codemode", &T::codemode),
         Field("tui", &T::tui),
         Field("skill_dirs", &T::skill_dirs),
@@ -454,8 +463,6 @@ struct JsonStruct<c::Settings> {
         Field("steering_mode", &T::steering_mode, kQueue),
         Field("follow_up_mode", &T::follow_up_mode, kQueue),
         Field("http_proxy", &T::http_proxy),
-        Field("http_idle_timeout_ms", &T::http_idle_timeout_ms,
-              &c::IdleTimeout),
         Field("shell_path", &T::shell_path),
         Field("shell_command_prefix", &T::shell_command_prefix),
     };
@@ -842,12 +849,6 @@ void ApplyPatchToJsonObject(pike::json::Object& root,
     root.erase("default_model");
   } else if (patch.default_model) {
     root["default_model"] = *patch.default_model;
-  }
-  if (patch.http_idle_timeout_ms) {
-    root["http_idle_timeout_ms"] =
-        *patch.http_idle_timeout_ms == 0
-            ? pike::json::Value{std::string{"disabled"}}
-            : pike::json::Value{*patch.http_idle_timeout_ms};
   }
   if (patch.default_project_trust) {
     root["default_project_trust"] =

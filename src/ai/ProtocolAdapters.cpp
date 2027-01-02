@@ -1,3 +1,4 @@
+#include "ActiveHttpStreams.hpp"
 #include "AiInternal.hpp"
 #include "pike/support/Json.hpp"
 #include "pike/support/JsonCodec.hpp"
@@ -369,130 +370,6 @@ void ApplyPricingFallback(TokenUsage& usage,
                          .total_from_provider = false};
 }
 
-class ActiveHttpStreams {
- public:
-  explicit ActiveHttpStreams(pike::HttpClient& http) noexcept : http_(http) {}
-  ~ActiveHttpStreams() {
-    lifetime_.Invalidate();
-    const std::vector<pike::OpId> ops(active_ops_.begin(), active_ops_.end());
-    active_ops_.clear();
-    for (const auto op : ops) (void)http_.Cancel(op);
-  }
-  ActiveHttpStreams(const ActiveHttpStreams&) = delete;
-  ActiveHttpStreams& operator=(const ActiveHttpStreams&) = delete;
-  ActiveHttpStreams(ActiveHttpStreams&&) = delete;
-  ActiveHttpStreams& operator=(ActiveHttpStreams&&) = delete;
-
-  using FeedEventFn =
-      std::move_only_function<pike::Status(const pike::SseParser::Event&)>;
-  using FinalizeFn = std::move_only_function<pike::Status()>;
-
-  pike::Result<pike::OpId> StartSseStream(
-      pike::HttpRequest request, std::string provider_name,
-      FeedEventFn feed_sse_event, FinalizeFn on_eof,
-      detail::StreamCompletionCallback on_complete,
-      std::size_t max_sse_buffer_bytes) {
-    struct Ctx {
-      std::string provider_name{}, error_body{};
-      long http_status{0};
-      std::uint64_t retry_after_ms{0};
-      std::optional<pike::Error> decode_error{};
-      FeedEventFn feed_event{};
-      FinalizeFn finalize{};
-      detail::StreamCompletionCallback on_complete{};
-      std::unique_ptr<SseParser> parser{};
-    };
-    auto ctx = std::make_shared<Ctx>();
-    ctx->provider_name = std::move(provider_name);
-    ctx->feed_event = std::move(feed_sse_event);
-    ctx->finalize = std::move(on_eof);
-    ctx->on_complete = std::move(on_complete);
-    Ctx* raw = ctx.get();
-    ctx->parser = std::make_unique<SseParser>(
-        [raw](const SseParser::Event& ev) {
-          if (raw->decode_error) return;
-          if (const auto st = raw->feed_event(ev); !st) {
-            raw->decode_error = st.error();
-          }
-        },
-        max_sse_buffer_bytes);
-
-    const auto self = lifetime_.Weak();
-    auto started = http_.Start(
-        std::move(request),
-        {.on_headers =
-             [ctx](long status, std::span<const pike::HttpHeader> hdrs) {
-               ctx->http_status = status;
-               ctx->retry_after_ms = ParseRetryAfterMs(hdrs);
-             },
-         .on_body =
-             [ctx](std::string_view chunk) {
-               if (ctx->http_status >= 400) {
-                 if (ctx->error_body.size() < 16384) {
-                   ctx->error_body.append(
-                       chunk.substr(0, 16384 - ctx->error_body.size()));
-                 }
-                 return;
-               }
-               if (!ctx->decode_error && !ctx->parser->Feed(chunk)) {
-                 ctx->decode_error = ctx->parser->status().error();
-               }
-             },
-         .on_complete =
-             [self, ctx](pike::OpId op, const pike::HttpTransferResult& res) {
-               if (auto* owner = self.Get()) owner->active_ops_.erase(op);
-               if (!ctx->on_complete) return;
-               auto finish = [ctx](pike::Status st) {
-                 auto cb = std::move(ctx->on_complete);
-                 ctx->parser.reset();
-                 ctx->feed_event = {};
-                 ctx->finalize = {};
-                 cb(std::move(st));
-               };
-               if (!res.ok()) {
-                 if (ctx->decode_error &&
-                     res.error.code != pike::ErrorCode::kCancelled) {
-                   return finish(
-                       std::unexpected(std::move(*ctx->decode_error)));
-                 }
-                 pike::Error err = res.error;
-                 if (ctx->retry_after_ms > 0 && err.retry_after_ms == 0) {
-                   err.retry_after_ms = ctx->retry_after_ms;
-                 }
-                 return finish(std::unexpected(std::move(err)));
-               }
-               if (ctx->http_status >= 400) {
-                 return finish(std::unexpected(ClassifyProviderError(
-                     ctx->http_status, ctx->error_body, ctx->retry_after_ms,
-                     ctx->provider_name)));
-               }
-               if (!ctx->decode_error && !ctx->parser->Complete()) {
-                 ctx->decode_error = ctx->parser->status().error();
-               }
-               if (!ctx->decode_error && ctx->finalize) {
-                 if (const auto st = ctx->finalize(); !st) {
-                   ctx->decode_error = st.error();
-                 }
-               }
-               finish(ctx->decode_error ? pike::Status{std::unexpected(
-                                              std::move(*ctx->decode_error))}
-                                        : pike::Ok());
-             }});
-    if (!started) return std::unexpected(std::move(started.error()));
-    active_ops_.insert(*started);
-    return *started;
-  }
-
-  bool Cancel(pike::OpId op) noexcept {
-    return active_ops_.erase(op) > 0 && http_.Cancel(op);
-  }
-
- private:
-  pike::HttpClient& http_;
-  pike::LifetimeOwner<ActiveHttpStreams> lifetime_{this};
-  std::unordered_set<pike::OpId> active_ops_{};
-};
-
 class StreamDecoderBase {
  public:
   StreamDecoderBase(detail::StreamEventCallback on_event,
@@ -502,6 +379,8 @@ class StreamDecoderBase {
         pricing_(std::move(pricing)),
         max_buffer_bytes_(max_buffer_bytes) {}
   [[nodiscard]] bool emitted_any() const noexcept { return emitted_any_; }
+
+  detail::TerminalSignal terminal_{};
 
  protected:
   void Emit(const StreamEvent& ev) {
@@ -594,7 +473,6 @@ class StreamingProtocolAdapter final : public detail::InternalProviderAdapter {
     }
     req.connect_timeout = config_.connect_timeout;
     req.total_timeout = config_.total_timeout;
-    req.idle_timeout = config_.idle_timeout;
     const bool use_oauth_bearer =
         config_.auth_mode == RouteAuthMode::kOAuthBearer ||
         (Traits::kProtocol == ProviderProtocol::kAnthropicMessages &&
@@ -636,7 +514,11 @@ class StreamingProtocolAdapter final : public detail::InternalProviderAdapter {
             st.error().partial_output_emitted = true;
           if (cb) cb(std::move(st));
         },
-        config_.max_sse_buffer_bytes);
+        config_.max_sse_buffer_bytes,
+        detail::StreamLiveness::Config{.idle_timeout = config_.idle_timeout,
+                                       .tail_timeout = config_.tail_timeout,
+                                       .timer_hooks = config_.timer_hooks},
+        dec->terminal_);
   }
 
   bool Cancel(pike::OpId op) override { return streams_.Cancel(op); }
@@ -756,6 +638,7 @@ class OpenAiChatDecoder {
         max_buffer_bytes_(max_buf) {}
 
   [[nodiscard]] bool emitted_any() const noexcept { return emitted_any_; }
+  detail::TerminalSignal terminal_{};
   pike::Status Finalize() noexcept { return pike::Ok(); }
 
   pike::Status FeedSseEvent(const SseParser::Event& event) {
@@ -797,6 +680,7 @@ class OpenAiChatDecoder {
         if (const auto fr = ch.GetString("finish_reason")) {
           PIKE_ASSIGN_OR_RETURN(const FinishReason reason,
                                 ParseFinishReason(*fr));
+          terminal_.Emit(fr);
           FlushPendingReasoningDetails();
           PIKE_TRY(FlushToolCalls());
           Emit(StreamFinished{.reason = reason,
@@ -1224,10 +1108,12 @@ class AnthropicDecoder final : public StreamDecoderBase {
                            : *sr == "max_tokens" ? FinishReason::kLength
                            : *sr == "refusal"    ? FinishReason::kContentFilter
                                                  : FinishReason::kStop;
+          terminal_.Emit(sr);
         }
       }
       if (const auto u = FindObj(obj, "usage")) ApplyUsage(u);
     } else if (type == "message_stop") {
+      terminal_.Emit(std::nullopt);
       return Finalize();
     }
     return pike::Ok();
@@ -1952,6 +1838,7 @@ class OpenAiResponsesDecoder final : public StreamDecoderBase {
         }
       }
     } else if (type == "response.completed" || type == "response.incomplete") {
+      terminal_.Emit(type == "response.completed" ? "completed" : "incomplete");
       if (const auto r = FindObj(obj, "response")) ApplyCompletedResponse(r);
       return Finalize();
     }
@@ -2658,6 +2545,7 @@ class GeminiDecoder final : public StreamDecoderBase {
                *fr == "PROHIBITED_CONTENT" || *fr == "SPII")
                 ? FinishReason::kContentFilter
                 : FinishReason::kStop;
+        terminal_.Emit(fr);
       }
     }
     return pike::Ok();

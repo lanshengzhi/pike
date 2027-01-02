@@ -133,7 +133,10 @@ struct ProtocolAdapterConfig {
   bool allow_prompt_cache_key{true};
   std::chrono::milliseconds connect_timeout{10'000};
   std::chrono::milliseconds total_timeout{300'000};
+  // AI valid-activity idle and nonrenewable semantic tail clocks (Q195–Q197).
   std::chrono::milliseconds idle_timeout{120'000};
+  std::chrono::milliseconds tail_timeout{5'000};
+  pike::TimerHooks timer_hooks{};
   std::size_t max_sse_buffer_bytes{pike::SseParser::kDefaultMaxBufferBytes};
 };
 

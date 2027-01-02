@@ -66,6 +66,20 @@ class EventLoop {
 
   [[nodiscard]] static Deadline Now() noexcept { return Clock::now(); }
 
+  // Returns Now() + delay, saturating at Clock::duration::max() instead of
+  // overflowing the signed nanosecond count for very large delays.
+  [[nodiscard]] static Deadline DeadlineAfter(Milliseconds delay) noexcept {
+    const Deadline now = Now();
+    if (delay <= Milliseconds{0}) return now;
+    constexpr auto kMaxNs = Clock::duration::max();
+    constexpr auto kMaxMs = std::chrono::duration_cast<Milliseconds>(kMaxNs);
+    if (delay >= kMaxMs) return Deadline{kMaxNs};
+    const auto d = std::chrono::duration_cast<Clock::duration>(delay);
+    const auto now_ns = now.time_since_epoch();
+    if (now_ns > kMaxNs - d) return Deadline{kMaxNs};
+    return Deadline{now_ns + d};
+  }
+
   // ---- Operation completion registry ----
   // An OpId identifies an asynchronous operation. CreateOp() registers the
   // operation as pending; drivers call Complete() when it resolves, erasing
@@ -79,7 +93,7 @@ class EventLoop {
   // Returns an OpId usable as a timer handle with CancelTimer().
   [[nodiscard]] OpId ScheduleTimer(Deadline at, TimerCallback cb);
   [[nodiscard]] OpId ScheduleTimerAfter(Milliseconds delay, TimerCallback cb) {
-    return ScheduleTimer(Now() + delay, std::move(cb));
+    return ScheduleTimer(DeadlineAfter(delay), std::move(cb));
   }
   // Returns false if the timer already fired or was already cancelled.
   [[nodiscard]] bool CancelTimer(OpId timer) noexcept;

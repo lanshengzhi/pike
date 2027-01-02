@@ -104,3 +104,29 @@ TEST_CASE("SseParser: framing invariance, syntax, trailing flush, buffer cap") {
   CHECK_FALSE(cap2.Feed("data: 0123456789abcdef\n"));
   CHECK(cap2.overflowed());
 }
+
+TEST_CASE("SseParser: reports only complete comment lines to on_comment") {
+  const std::string doc =
+      ": one\r\n:two\n:three\rdata: x\n\nevent: ping\n:id-only\r\n:tail";
+  for (const std::size_t step :
+       {std::size_t{1}, std::size_t{2}, std::size_t{3}, doc.size()}) {
+    CAPTURE(step);
+    int comments = 0;
+    std::vector<Ev> events;
+    SseParser p{
+        [&](const SseParser::Event& e) { events.push_back({e.name, e.data}); },
+        SseParser::kDefaultMaxBufferBytes, [&] { ++comments; }};
+    for (std::size_t i = 0; i < doc.size(); i += step) {
+      REQUIRE(p.Feed(doc.substr(i, step)));
+    }
+    // ":tail" has no line ending yet, so only four complete comments fired.
+    CHECK(comments == 4);
+    CHECK(events == std::vector<Ev>{{"message", "x"}});
+  }
+
+  int comments = 0;
+  SseParser overflow_p{[](const SseParser::Event&) {}, 8, [&] { ++comments; }};
+  CHECK_FALSE(overflow_p.Feed(": toolongcommentline\n"));
+  CHECK_FALSE(overflow_p.Feed(": next\n"));
+  CHECK(comments == 0);
+}

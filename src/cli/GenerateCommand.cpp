@@ -1308,7 +1308,8 @@ std::string FormatGenerateHelp() {
   detail::AppendHelpRow(out, "    --temperature <FLOAT>",
                         "Sampling temperature (0.0-2.0)");
   detail::AppendHelpRow(out, "    --timeout-ms <MS>",
-                        "Request timeout in milliseconds");
+                        "Caller deadline in milliseconds (omitted: no caller "
+                        "deadline; gateway idle/transfer limits still apply)");
   detail::AppendHelpRow(out, "    --offline", "Disable catalog network calls");
   return out;
 }

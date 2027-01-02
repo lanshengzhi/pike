@@ -1,6 +1,7 @@
 #include "pike/support/HttpClient.hpp"
 
 #include "pike/support/LifetimeGuard.hpp"
+#include "pike/support/internal/HttpClientTimerHooks.hpp"
 #include "pike/support/ScopedLoopTimer.hpp"
 #include "pike/support/StringUtils.hpp"
 #include "pike/support/UniqueFd.hpp"
@@ -365,7 +366,7 @@ struct HttpClient::Impl {
     long status_code{0};
     bool headers_delivered{false};
     std::uint64_t bytes_received{0};
-    ScopedLoopTimer deadline_timer{};
+    ScopedTimer deadline_timer{};
     bool finished{false};
     // Must be declared last so curl_easy_cleanup() runs before request_headers,
     // request_body, and callback state are destroyed.
@@ -743,16 +744,6 @@ struct HttpClient::Impl {
       curl_easy_setopt(easy_raw, CURLOPT_TIMEOUT_MS,
                        static_cast<long>(request.total_timeout.count()));
     }
-    if (request.idle_timeout > std::chrono::milliseconds::zero()) {
-      // SSE guard: long-lived streams stay open while bytes flow, but a
-      // stalled transfer aborts cleanly.
-      curl_easy_setopt(easy_raw, CURLOPT_LOW_SPEED_LIMIT, 1L);
-      const auto idle_s =
-          std::chrono::duration_cast<std::chrono::seconds>(request.idle_timeout)
-              .count();
-      curl_easy_setopt(easy_raw, CURLOPT_LOW_SPEED_TIME,
-                       static_cast<long>(idle_s < 1 ? 1 : idle_s));
-    }
     curl_easy_setopt(easy_raw, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_2TLS);
     if (request.url.size() >= 8U &&
         EqualsIgnoreCaseAscii(std::string_view{request.url}.substr(0U, 8U),
@@ -777,9 +768,12 @@ struct HttpClient::Impl {
     // Reactor-side hard deadline: fires promptly even if libcurl's own
     // timeout accounting lags, and guarantees watch/timer cleanup.
     if (request.total_timeout > std::chrono::milliseconds::zero()) {
-      raw->deadline_timer.ScheduleAfter(
+      raw->deadline_timer.Schedule(
           loop, request.total_timeout,
-          [this, op = raw->op] { OnDeadline(op); });
+          [weak = lifetime.Weak(), op = raw->op] {
+            if (auto* self = weak.Get()) self->OnDeadline(op);
+          },
+          timer_hooks);
     }
 
     requests.emplace(raw->op, std::move(ctx));
@@ -817,6 +811,7 @@ struct HttpClient::Impl {
   std::map<curl_socket_t, std::unique_ptr<SockCtx>> socks{};
   std::map<CURL*, OpId> easy_to_op{};
   std::map<OpId, std::unique_ptr<RequestCtx>> requests{};
+  TimerHooks timer_hooks{};
   UniqueCurlMulti multi{};
   LifetimeOwner<Impl> lifetime{this};
 };
@@ -838,6 +833,12 @@ HttpClient HttpClient::CreateUntraced(EventLoop& loop) {
   HttpClient client;
   client.impl_ = std::make_unique<Impl>(loop, std::string{}, nullptr);
   return client;
+}
+
+void SetHttpClientTimerHooksForTests(HttpClient& client, TimerHooks hooks) {
+  if (client.impl_) {
+    client.impl_->timer_hooks = std::move(hooks);
+  }
 }
 
 HttpClient::~HttpClient() = default;

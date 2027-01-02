@@ -27,6 +27,10 @@
 #include <variant>
 #include <vector>
 
+namespace pike {
+struct TimerHooks;
+}
+
 namespace pike::config {
 struct Settings;
 struct ProviderCredential;
@@ -177,10 +181,13 @@ struct RuntimeConfig {
   // Injectable Unix-seconds clock for deterministic TTL testing.
   std::function<std::int64_t()> clock{};
   bool offline{false};
-  // EventLoop-driven millisecond stream idle timeout (0 disables the
-  // EventLoop guard and leaves libcurl's default transport timeout active).
-  std::chrono::milliseconds idle_timeout{0};
-  // Per-transfer HTTP timeouts and SSE/tool-argument overflow cap.
+  // AI valid-activity idle limit for inference streams: ends a stream after
+  // this much time without valid origin headers, complete SSE comments or
+  // heartbeats, or valid decoded events (L4 Q195–Q196). Non-positive values
+  // fall back to the 120 s default; partial bytes never count as activity.
+  std::chrono::milliseconds idle_timeout{120'000};
+  // Per-transfer HTTP timeouts: connect defaults to 10 s and total single
+  // transfer defaults to 300 s (nonrenewable by activity, Q195).
   std::chrono::milliseconds connect_timeout{10'000};
   std::chrono::milliseconds total_timeout{300'000};
   std::size_t max_sse_buffer_bytes{pike::SseParser::kDefaultMaxBufferBytes};
@@ -518,6 +525,9 @@ class ModelRuntime {
   [[nodiscard]] ProviderAdminView Providers() noexcept PIKE_LIFETIMEBOUND;
 
  private:
+  friend void SetModelRuntimeTimerHooksForTests(ModelRuntime& runtime,
+                                                pike::TimerHooks hooks);
+
   explicit ModelRuntime(std::unique_ptr<Impl> impl) noexcept;
 
   std::unique_ptr<Impl> impl_;

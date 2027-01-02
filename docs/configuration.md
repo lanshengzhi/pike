@@ -39,3 +39,22 @@ Project Trust and permission to execute an individual tool are separate decision
 ## MCP configuration
 
 Pike discovers MCP servers from `mcp.json` in the configuration directory and, with Project Trust, from `.pike/mcp.json` in the workspace. `PIKE_MCP_CONFIG` selects one explicit file instead, and that file must exist when set. Print (`-p`, `--mode json`) and stdio `pike --mode host` refuse to start when a loaded `mcp.json` has malformed JSON or invalid server definitions: they write the configuration error to stderr and exit `2`, even though server connections would otherwise start in the background. A missing user or project `mcp.json` is ignored, `--no-mcp` skips loading MCP configuration, and an untrusted project's `.pike/mcp.json` is not read. A configured server failing to connect after a valid load does not stop startup.
+
+## Limit inference request time
+
+An inference request ends after 120 s of complete silence or 300 s per single transfer (L4 Q195, L6 Q124). Valid activity includes origin response headers, complete SSE comments and heartbeats, and valid decoded stream events such as progress, text, reasoning, tool fragments and usage. Partial bytes, incomplete comment lines, TCP keepalive packets and malformed events do not count. Activity never extends the per-transfer limit or a caller's own deadline. After the first provisional successful terminal marker (such as a Chat `finish_reason`, Anthropic `stop_reason` or `message_stop`, Responses `response.completed` or Gemini `finishReason`), the HTTP body must complete normally within a nonrenewable 5 s semantic tail. Valid usage, `[DONE]` (for protocols that use it), consistent repeated terminal evidence and harmless heartbeats are allowed during that tail; later errors or conflicting terminal evidence fail the request.
+
+Set `gateway.idle_timeout_ms` (default `120000`) and `gateway.request_timeout_ms` (default `300000`) in `config.json`:
+
+```json
+{
+  "gateway": {
+    "idle_timeout_ms": 120000,
+    "request_timeout_ms": 300000
+  }
+}
+```
+
+Both values must be positive, safely representable integer milliseconds. Pike rejects zero, negative, fractional, overflowing and `"disabled"` values with a settings warning and keeps the default (or an inherited valid value) for that key. Limits cannot be disabled. Connection (`10 s`), discovery (`10 s` complete request and its shorter connect limits) and the `5 s` semantic tail are internal and cannot be configured in settings. Replies longer than five minutes need a higher `gateway.request_timeout_ms`. Model Discovery keeps its own shorter timeouts and ignores `gateway.*` settings.
+
+The former top-level `http_idle_timeout_ms` key and the TUI "HTTP idle timeout" setting are removed (L4 Q198). `http_idle_timeout_ms` in `config.json` is treated as an unknown key: it emits a warning and does not configure inference timeouts. Reloading settings applies to new inference requests, not requests already in flight.

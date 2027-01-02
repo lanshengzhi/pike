@@ -205,7 +205,7 @@ struct TuiCommandOps {
     void (*run)(TuiController&, const std::string&);
   };
   static const SlashHandler* FindSlashHandler(std::string_view cmd);
-  static const std::array<Descriptor, 28>& Descriptors();
+  static const std::array<Descriptor, 27>& Descriptors();
 };
 
 namespace {
@@ -227,24 +227,6 @@ using Patch = pike::config::UserSettingsPatch;
   const std::size_t ws = trimmed.find_first_of(" \t\r\n\f\v");
   if (ws == std::string_view::npos) return std::string{trimmed};
   return std::string{trimmed.substr(0, ws)};
-}
-
-std::string FormatHttpIdleTimeout(std::optional<std::uint64_t> ms) {
-  if (!ms) return "5 min";
-  switch (*ms) {
-    case 0:
-      return "disabled";
-    case 30000:
-      return "30 sec";
-    case 60000:
-      return "1 min";
-    case 120000:
-      return "2 min";
-    case 300000:
-      return "5 min";
-    default:
-      return std::to_string(*ms / 1000) + " sec";
-  }
 }
 
 std::string TrustLabel(pike::config::DefaultProjectTrust t) noexcept {
@@ -310,8 +292,6 @@ constexpr std::array<std::uint32_t, 4> kEditorPads = {0u, 1u, 2u, 3u};
 constexpr std::array<std::uint32_t, 2> kOutputPads = {0u, 1u};
 constexpr std::array<std::uint32_t, 6> kAutocompleteMaxes = {3u,  5u,  7u,
                                                              10u, 15u, 20u};
-constexpr std::array<std::uint64_t, 5> kHttpTimeouts = {
-    30000ULL, 60000ULL, 120000ULL, 300000ULL, 0ULL};
 constexpr std::array<pike::config::DefaultProjectTrust, 3> kTrustDefaults = {
     pike::config::DefaultProjectTrust::kAsk,
     pike::config::DefaultProjectTrust::kAlways,
@@ -319,8 +299,8 @@ constexpr std::array<pike::config::DefaultProjectTrust, 3> kTrustDefaults = {
 
 }  // namespace
 
-const std::array<TuiCommandOps::Descriptor, 28>& TuiCommandOps::Descriptors() {
-  static const std::array<Descriptor, 28> kDescs = {{
+const std::array<TuiCommandOps::Descriptor, 27>& TuiCommandOps::Descriptors() {
+  static const std::array<Descriptor, 27> kDescs = {{
       {"theme", "Theme", "Color theme for the interface",
        [](const TuiController& c) { return c.active_theme_selector_; },
        nullptr},
@@ -356,22 +336,6 @@ const std::array<TuiCommandOps::Descriptor, 28>& TuiCommandOps::Descriptors() {
           "follow_up_mode", "Follow-up mode",
           "Alt+Enter queues follow-up messages until agent stops "
           "('one_at_a_time' or 'all')"),
-      {"http_idle_timeout_ms", "HTTP idle timeout",
-       "Maximum idle gap while waiting for HTTP headers or body chunks",
-       [](const TuiController& c) {
-         return FormatHttpIdleTimeout(
-             c.EffectiveSettings().http_idle_timeout_ms);
-       },
-       [](TuiController& c, Outcome& o) {
-         const auto next = CycleIn(
-             c.EffectiveSettings().http_idle_timeout_ms.value_or(300000ULL),
-             kHttpTimeouts);
-         o.patch.http_idle_timeout_ms = next;
-         o.status = FormatHttpIdleTimeout(next);
-         o.apply_local = [&c, next]() {
-           c.local_settings_.http_idle_timeout_ms = next;
-         };
-       }},
       {"hide_thinking_block", "Hide thinking",
        "Hide thinking blocks in assistant responses",
        [](const TuiController& c) { return BoolStr(c.hide_thinking_); },
