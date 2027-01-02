@@ -12,6 +12,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -85,7 +86,7 @@ void AppendRecord(ReadModelBase& base, std::string record_id,
     base.streaming_reasoning.clear();
     base.streaming_tool_calls.clear();
   } else if (const auto* info = std::get_if<SessionInfoRecord>(&record)) {
-    base.session_name = info->name.value_or("");
+    base.session_name = detail::SanitizeSessionName(info->name.value_or(""));
   } else if (const auto* lbl = std::get_if<LabelRecord>(&record)) {
     UpdateLabel(base.labels, lbl->target_id, lbl->label, timestamp);
   } else if (const auto* mc = std::get_if<ModelChangeRecord>(&record)) {
@@ -579,6 +580,7 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
             next.records = v.records;
             next.unsupported_record_count = v.unsupported_record_count;
             next.has_deferred_prefix = v.has_deferred_prefix;
+            next.deferred_turn_ids = v.deferred_turn_ids;
             next.has_committed_genesis = rm_detail::HasCommittedGenesis(next);
             next.labels = v.labels;
             next.prompt.clear();
@@ -606,6 +608,7 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
             next.records = v.records;
             next.unsupported_record_count = v.unsupported_record_count;
             next.has_deferred_prefix = false;
+            next.deferred_turn_ids.clear();
             next.has_committed_genesis = rm_detail::HasCommittedGenesis(next);
             next.labels = v.labels;
           },
@@ -685,15 +688,18 @@ Result<ReadModelBase> ApplyReadModelPatches(
   return base;
 }
 
-std::vector<const ReadRecord*> ActiveLineageRecords(const ReadModelBase& base) {
+namespace rm_detail {
+
+std::vector<const ReadRecord*> SelectLineage(
+    std::span<const std::string> lineage, std::span<const ReadRecord> records) {
   std::unordered_map<std::string_view, const ReadRecord*> by_id;
-  by_id.reserve(base.records.size());
-  for (const ReadRecord& rec : base.records) {
+  by_id.reserve(records.size());
+  for (const ReadRecord& rec : records) {
     by_id.emplace(rec.id, &rec);
   }
   std::vector<const ReadRecord*> out;
-  out.reserve(base.lineage.size());
-  for (const std::string& id : base.lineage) {
+  out.reserve(lineage.size());
+  for (const std::string& id : lineage) {
     if (const auto it = by_id.find(id); it != by_id.end()) {
       out.push_back(it->second);
     }
@@ -701,9 +707,35 @@ std::vector<const ReadRecord*> ActiveLineageRecords(const ReadModelBase& base) {
   return out;
 }
 
+}  // namespace rm_detail
+
+std::vector<const ReadRecord*> ActiveLineageRecords(const ReadModelBase& base) {
+  return rm_detail::SelectLineage(base.lineage, base.records);
+}
+
+std::vector<std::string_view> RetainedTurnIds(
+    std::span<const std::string> deferred_turn_ids,
+    std::span<const std::string> lineage, std::span<const ReadRecord> records) {
+  // Some records before the window (e.g. Genesis) are already loaded.
+  std::vector<std::string_view> ids(deferred_turn_ids.begin(),
+                                    deferred_turn_ids.end());
+  std::unordered_set<std::string_view> seen(ids.begin(), ids.end());
+  for (const ReadRecord* rec : rm_detail::SelectLineage(lineage, records)) {
+    if (rec->turn_id && !rec->turn_id->empty() &&
+        seen.insert(*rec->turn_id).second) {
+      ids.push_back(*rec->turn_id);
+    }
+  }
+  return ids;
+}
+
 bool ActiveBranchHasTurn(const ReadModelBase& base, std::string_view turn_id) {
   if (turn_id.empty()) {
     return false;
+  }
+  if (std::ranges::find(base.deferred_turn_ids, turn_id) !=
+      base.deferred_turn_ids.end()) {
+    return true;
   }
   const auto active = ActiveLineageRecords(base);
   return std::any_of(active.begin(), active.end(), [&](const ReadRecord* rec) {

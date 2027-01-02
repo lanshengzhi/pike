@@ -104,15 +104,15 @@ The initial `snapshot` event contains `revision`, `history_projection` and `snap
 | --- | --- |
 | `full` (default) | All currently loaded records, including other branches, the active lineage in order and the loaded labels. A deferred prefix can still be missing. |
 | `active_window` | Records and IDs from the active branch. After compaction the latest boundary comes first, followed by the retained records and subsequent history. Labels still cover the loaded history. |
-| `metadata_only` | All three arrays are empty. Live state, queue, pending interactions, resources, tools and telemetry remain available. |
+| `metadata_only` | `records`, `lineage` and `labels` are empty. `retained_turn_ids` still lists the Turn IDs on the active branch. Live state, queue, pending interactions, resources, tools and telemetry remain available. |
 
-`record_count` counts loaded records before filtering. `retained_turn_ids` lists distinct IDs on the loaded active lineage. Check `active_cursor`, `has_committed_genesis`, `has_deferred_prefix` and `unsupported_record_count` separately. Use `lineage` to select records by `id` when displaying the active branch. A record can include `parent_id`, `timestamp` and `turn_id` alongside its type-specific fields. Labels carry `target_id`, `label` and optional `timestamp`.
+`record_count` counts loaded records before filtering. Every snapshot lists distinct `retained_turn_ids` in order of first appearance on the active branch, including Turn IDs from deferred records. Check `active_cursor`, `has_committed_genesis`, `has_deferred_prefix` and `unsupported_record_count` separately. Use `lineage` to select records by `id` when displaying the active branch. A record can include `parent_id`, `timestamp` and `turn_id` alongside its type-specific fields. Labels carry `target_id`, `label` and optional `timestamp`.
 
 - `get_snapshot` returns `data.revision`, `data.history_projection` and `data.snapshot`. Omitting `history_projection` reuses the initial scope. Explicit `history_projection: "full"` loads any deferred prefix. `ensure_full_history: true` requests the same loading even for a narrower result.
 - `get_history` loads any deferred prefix and returns the same shape with `history_projection: "full"` and `has_deferred_prefix: false`. Neither query changes the default scope.
-- `has_turn_on_active_branch` takes `turn_id` and returns `turn_id` and `present`. It checks deferred history when necessary. Presence means a committed record exists on that lineage, even if the run failed.
+- `has_turn_on_active_branch` takes `turn_id` and returns `turn_id` and `present`. It uses the retained IDs without loading deferred records. Presence means a committed record exists on that lineage, even if the run failed.
 
-Projection controls snapshot size only. Patches can include full records even after `metadata_only`. On `session_history_hydrated`, replace the history arrays and cursor and clear the deferred flag. On `session_replaced`, install the new identity, history and branch state. A client that cannot apply a patch can fetch another snapshot. See the [Read Model](../include/pike/session/ReadModel.hpp), [patch application](../src/session/ReadModel.cpp) and [record codec](../src/session/SessionCodec.cpp).
+Projection controls snapshot size only. Patches can include full records even after `metadata_only`. On `session_history_hydrated`, replace the history arrays and cursor and clear the deferred flag. On `session_replaced`, install the new identity, history, `retained_turn_ids` and branch state. A client that cannot apply a patch can fetch another snapshot. See the [Read Model](../include/pike/session/ReadModel.hpp), [patch application](../src/session/ReadModel.cpp) and [record codec](../src/session/SessionCodec.cpp).
 
 ## Prompt Runs
 
@@ -157,7 +157,7 @@ For example, if Pike asks for Tool Approval with `id: "hr_1"`, a client can decl
 | `kind` | `payload` and reply `result` |
 | --- | --- |
 | `tool_approval` | Show `tool_name`, `arguments_json`, `category`, `target_paths`, `outside_root_paths` and any `command`, `mcp_server`, `reason` or `parent_tool_call_id`. Send `decision` of `accept`, `accept_for_session`, `decline` or `cancel`. `accept_for_session` uses `proposed_session_grants` unless a nonempty `session_grants` array is supplied. `decline` can include `feedback` and lets the run continue. `cancel` interrupts it. |
-| `mcp_elicitation` | Display `server_name`, `message` and the form described by `requested_schema_json`. Send `action` of `accept`, `decline` or `cancel`. For acceptance provide `content` as an object or `content_json` as a JSON string. Pike rejects URL mode with `-32602`. |
+| `mcp_elicitation` | Display `server_name`, `message` and the form described by `requested_schema_json`. Send `action` of `accept`, `decline` or `cancel`. For acceptance provide `content` as an object or `content_json` as a JSON string. Include every required field and only declared fields, using the requested types, choices and ranges. Send `{}` for a yes/no question. Pike returns `invalid_argument` for an invalid answer and keeps the question open for correction. Pike rejects URL mode with `-32602`. |
 | `mcp_auth_refresh` | For an injected HTTP server without OAuth, `server_name` and `http_status` identify a 401 or 403. Send `refreshed: true` and a string map `headers` for one retry, or `refreshed: false` with optional `error_message`. This exchange uses just the request ID and can lead to `auth_required`. |
 
 A reply with `ok: false` and `error` declines approval, cancels elicitation or fails refresh. A valid `host_response` gets no success response. Watch `interaction_resolved` for approvals and forms. Alternatively, `resolve_interaction` accepts `interaction_id`, `kind` and the corresponding result fields directly in `params`. Answer each question once.
@@ -211,13 +211,13 @@ Retry, compaction, cache and [queue](#queue-interruption-and-recovery) overrides
 
 When idle, `new_session` (optional `session_id`, `parent_session`, `name`), `resume_session` (`session_path_or_id`), `clone_session` (copy the tree and cursor) and `import_session` (`input_path`) replace the attached session. Each returns `session_id` and `session_locator`. Opening a session does not start a Prompt Run. `export_session` returns `output_path` and emits `session_exported`. Supply an `output_path` ending in `.jsonl` for portable history. Otherwise Pike exports HTML.
 
-Use `set_session_name` with `name` to rename the session and `set_entry_label` with `target_id` and `label` to label a record. Send a null `label` to remove it.
+Use `set_session_name` with `name` to rename the whole session. The latest rename applies to every branch, including the root. Use `set_entry_label` with `target_id` and `label` to label a record. Send a null `label` to remove it.
 
 ### Switch branches
 
 `switch_branch` accepts `record_id` or `turn_id`. The latter selects the last committed record of that run on the active lineage. Send `record_id: null` or an empty string for the position before Session Genesis. Pike records the Branch Head in the same session. Switching leaves other branches and workspace files in place.
 
-`branch_switched` reports `active_cursor`, `lineage` and restored state including `session_name`, `provider`, `model`, `thinking_level` and `compaction_count`. Supply `summary` or request `generate_summary: true` with optional `summary_instructions`. Generation can outlast the response. Track `branch_summary_started` and `branch_summary_finished` (`success`, `aborted` and optional `error_code` and `error_message`). A switch can succeed before saving the summary fails.
+`branch_switched` reports `active_cursor`, `lineage`, the current `session_name` and restored branch settings including `provider`, `model`, `thinking_level` and `compaction_count`. Supply `summary` or request `generate_summary: true` with optional `summary_instructions`. Generation can outlast the response. Track `branch_summary_started` and `branch_summary_finished` (`success`, `aborted` and optional `error_code` and `error_message`). A switch can succeed before saving the summary fails.
 
 ### Fork a session
 

@@ -7,8 +7,8 @@
 #include "Theme.hpp"
 #include "pike/session/ReadModel.hpp"
 #include "pike/session/SessionCommand.hpp"
+#include "pike/tools/McpForm.hpp"
 #include "pike/tools/McpHost.hpp"
-#include "pike/tui/internal/ElicitationForm.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -18,6 +18,8 @@
 #include <vector>
 
 namespace pike::tui::detail {
+
+using tools::ElicitationField;
 
 // Asks the operator what an MCP server wants to know, in the editor's place.
 // It opens and closes with the question in the Read Model and never on its own.

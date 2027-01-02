@@ -15,7 +15,7 @@ pike session list
 pike session search 'Draft' --all
 ```
 
-- `-n` or `--name` sets the display name. In the terminal, `/name Notes` renames the session, `/session` shows its ID, file path and usage, and `/new` starts another session.
+- `-n` or `--name` sets the display name. In the terminal, `/name Notes` renames the session, `/session` shows its ID, file path and usage, and `/new` starts another session. The name applies to every branch and survives a return to the root.
 - `pike session list` and `pike session search QUERY` normally use the current directory. Add `--all` to search across workspaces. Use `--limit N` to bound search results.
 - Pike looks under `sessions/--<encoded-cwd>--/` in the [data directory](configuration.md). To use a separate directory, pass `--session-dir DIR` for both runs and management commands. It takes precedence over `PIKE_SESSION_DIR`.
 

@@ -6,6 +6,7 @@
 #include "pike/support/ScopedLoopTimer.hpp"
 #include "pike/support/StrFormat.hpp"
 #include "pike/support/StringUtils.hpp"
+#include "pike/tools/internal/McpSseParser.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -33,6 +34,7 @@ constexpr std::size_t kHardMaxHttpResponseBytes = std::size_t{32} << 20;
 constexpr std::chrono::milliseconds kDefaultGetReconnectInitialDelay{1000};
 constexpr std::chrono::milliseconds kMaxGetReconnectDelay{30000};
 constexpr std::size_t kMaxGetReconnectRetries = 5;
+constexpr std::chrono::seconds kMaxSseFinalization{5};
 
 bool HasStaticAuthorizationHeader(
     const std::vector<std::pair<std::string, std::string>>& headers) noexcept {
@@ -42,171 +44,13 @@ bool HasStaticAuthorizationHeader(
   });
 }
 
-// Incremental bounded SSE parser supporting `event:`, `data:`, `id:`, and
-// `retry:` fields for MCP Streamable-HTTP streams.
-class McpSseParser {
- public:
-  struct Event {
-    std::string name{};
-    std::string data{};
-    std::string id{};
-  };
-
-  struct Callbacks {
-    std::function<void(const Event&)> on_event{};
-    std::function<void(std::string_view)> on_id{};
-    std::function<void(std::chrono::milliseconds)> on_retry{};
-  };
-
-  McpSseParser(Callbacks callbacks, std::size_t max_buffer_bytes)
-      : callbacks_(std::move(callbacks)), max_buffer_bytes_(max_buffer_bytes) {}
-
-  bool Feed(std::string_view bytes) {
-    if (overflowed_) return false;
-    std::size_t pos = 0;
-    if (last_was_cr_ && pos < bytes.size()) {
-      last_was_cr_ = false;
-      if (bytes[pos] == '\n') ++pos;
-    }
-    while (pos < bytes.size()) {
-      const std::size_t eol = bytes.find_first_of("\r\n", pos);
-      const std::size_t run_len =
-          (eol == std::string_view::npos ? bytes.size() : eol) - pos;
-      if (run_len > 0) {
-        const std::size_t used = BufferedBytes();
-        if (used > max_buffer_bytes_ || run_len > max_buffer_bytes_ - used) {
-          return FailOverflow();
-        }
-        pending_line_.append(bytes.data() + pos, run_len);
-        pos += run_len;
-      }
-      if (eol == std::string_view::npos) break;
-      const char delim = bytes[pos++];
-      if (!DispatchLine()) return false;
-      if (delim == '\r') {
-        if (pos < bytes.size()) {
-          if (bytes[pos] == '\n') ++pos;
-        } else {
-          last_was_cr_ = true;
-        }
-      }
-    }
-    return true;
-  }
-
-  bool Complete() {
-    if (overflowed_) return false;
-    if (!pending_line_.empty() && !DispatchLine()) return false;
-    if (!data_buffer_.empty()) EmitEvent();
-    return true;
-  }
-
- private:
-  [[nodiscard]] std::size_t BufferedBytes() const noexcept {
-    return pending_line_.size() + data_buffer_.size() +
-           (has_custom_event_ ? event_name_.size() : 0U) + event_id_.size();
-  }
-
-  bool FailOverflow() {
-    overflowed_ = true;
-    std::string{}.swap(pending_line_);
-    std::string{}.swap(data_buffer_);
-    std::string{}.swap(event_id_);
-    event_name_ = "message";
-    has_custom_event_ = false;
-    return false;
-  }
-
-  bool DispatchLine() {
-    const std::string line = std::move(pending_line_);
-    pending_line_.clear();
-    if (line.empty()) {
-      if (!data_buffer_.empty()) EmitEvent();
-      event_name_ = "message";
-      has_custom_event_ = false;
-      event_id_.clear();
-      data_buffer_.clear();
-      return true;
-    }
-    if (line.front() == ':') return true;
-
-    const std::size_t colon = line.find(':');
-    const std::string_view field{
-        line.data(), colon == std::string::npos ? line.size() : colon};
-    std::string_view value{};
-    if (colon != std::string::npos) {
-      value = std::string_view{line}.substr(colon + 1U);
-      if (!value.empty() && value.front() == ' ') value.remove_prefix(1U);
-    }
-
-    if (field == "data") {
-      const std::size_t used = data_buffer_.size() +
-                               (has_custom_event_ ? event_name_.size() : 0U) +
-                               event_id_.size();
-      if (used > max_buffer_bytes_ ||
-          value.size() + 1U > max_buffer_bytes_ - used) {
-        return FailOverflow();
-      }
-      data_buffer_.append(value.data(), value.size());
-      data_buffer_.push_back('\n');
-    } else if (field == "event") {
-      const std::size_t used = data_buffer_.size() + event_id_.size();
-      if (used > max_buffer_bytes_ || value.size() > max_buffer_bytes_ - used) {
-        return FailOverflow();
-      }
-      event_name_.assign(value.data(), value.size());
-      has_custom_event_ = !event_name_.empty();
-    } else if (field == "id") {
-      if (value.find('\0') == std::string_view::npos) {
-        const std::size_t used =
-            data_buffer_.size() + (has_custom_event_ ? event_name_.size() : 0U);
-        if (used > max_buffer_bytes_ ||
-            value.size() > max_buffer_bytes_ - used) {
-          return FailOverflow();
-        }
-        event_id_.assign(value.data(), value.size());
-        if (auto on_id = callbacks_.on_id) on_id(event_id_);
-      }
-    } else if (field == "retry" && !value.empty()) {
-      std::uint64_t ms = 0;
-      const auto [ptr, ec] =
-          std::from_chars(value.data(), value.data() + value.size(), ms);
-      if (ec == std::errc{} && ptr == value.data() + value.size()) {
-        const std::uint64_t clamped = std::min<std::uint64_t>(ms, 300'000U);
-        if (auto on_retry = callbacks_.on_retry) {
-          on_retry(
-              std::chrono::milliseconds{static_cast<std::int64_t>(clamped)});
-        }
-      }
-    }
-    return true;
-  }
-
-  void EmitEvent() {
-    if (!data_buffer_.empty() && data_buffer_.back() == '\n') {
-      data_buffer_.pop_back();
-    }
-    if (event_name_.empty()) event_name_ = "message";
-    Event ev{.name = std::move(event_name_),
-             .data = std::move(data_buffer_),
-             .id = std::move(event_id_)};
-    event_name_ = "message";
-    has_custom_event_ = false;
-    data_buffer_.clear();
-    event_id_.clear();
-    if (auto on_event = callbacks_.on_event) on_event(ev);
-  }
-
-  Callbacks callbacks_{};
-  std::size_t max_buffer_bytes_{0};
-  bool overflowed_{false};
-  std::string pending_line_{};
-  std::string data_buffer_{};
-  std::string event_name_{"message"};
-  std::string event_id_{};
-  bool has_custom_event_{false};
-  bool last_was_cr_{false};
-};
+bool ValidEventId(const McpSseParser::Event& event) {
+  if (!event.id) return true;
+  return event.id->size() <= 1024U &&
+         std::ranges::none_of(*event.id, [](unsigned char byte) {
+           return byte < 0x20U || byte == 0x7fU;
+         });
+}
 
 std::string ExitDescription(const ProcDriver::Outcome& outcome) {
   switch (outcome.reason) {
@@ -843,7 +687,7 @@ class McpHttpClient final : public McpToolSource {
     std::string body{};
     bool truncated{false};
     bool is_sse{false};
-    bool sse_overflow{false};
+    std::optional<std::string> sse_error{};
     std::optional<McpIncoming> matched_sse_response{};
   };
 
@@ -852,6 +696,7 @@ class McpHttpClient final : public McpToolSource {
   struct GetStreamState {
     bool is_sse{false};
     bool received_event{false};
+    bool rejected_event{false};
     long http_status{0};
     std::optional<McpSseParser> sse_parser{};
     std::chrono::steady_clock::time_point opened_at{};
@@ -866,7 +711,6 @@ class McpHttpClient final : public McpToolSource {
     std::size_t max_bytes{0};
     std::optional<McpSseParser> sse_parser{};
     std::vector<McpIncoming> queued_requests{};
-    pike::ScopedLoopTimer drain_timer;
     // The operator is asked on behalf of this exchange.
     std::vector<std::uint64_t> server_request_keys{};
     std::uint64_t clock_key{0};
@@ -874,8 +718,11 @@ class McpHttpClient final : public McpToolSource {
     pike::OpId http_op{0};
     bool done{false};
     std::move_only_function<void(Result<ExchangeHttpResponse>)> on_complete{};
+    pike::ScopedLoopTimer drain_timer;
+    pike::ScopedLoopTimer finalization_timer;
 
-    explicit StreamExchangeState(pike::EventLoop& loop) : drain_timer(loop) {}
+    explicit StreamExchangeState(pike::EventLoop& loop)
+        : drain_timer(loop), finalization_timer(loop) {}
   };
 
   void ResetGetStreamState() noexcept {
@@ -965,20 +812,29 @@ class McpHttpClient final : public McpToolSource {
       const std::weak_ptr<GetStreamState>& weak_state,
       const McpSseParser::Event& ev) {
     const auto cur_state = weak_state.lock();
-    if (!cur_state || cur_state->done) return;
-    cur_state->received_event = true;
-    if (ev.data.empty() || (!ev.name.empty() && ev.name != "message")) {
-      return;
-    }
-    auto frame = DecodeMcpFrame(ev.data);
-    if (!frame.has_value()) return;
+    if (!cur_state || cur_state->done || cur_state->rejected_event) return;
     McpHttpClient* cur = owner.Get();
     if (cur == nullptr || cur->peer_.Ended()) return;
-    if (frame->kind == McpIncoming::Kind::kNotification) {
-      cur->EnqueueNotification(std::move(*frame), cur->pending_get_requests_);
-    } else if (frame->kind == McpIncoming::Kind::kRequest) {
-      cur->EnqueueGetServerRequest(std::move(*frame));
+    // A later ID would skip an event that could not be delivered on reconnect.
+    if (ev.name != "message" || !ValidEventId(ev)) {
+      cur_state->rejected_event = true;
+      return;
     }
+    if (!ev.data.empty()) {
+      auto frame = DecodeMcpFrame(ev.data);
+      if (!frame || frame->kind == McpIncoming::Kind::kResponse) {
+        cur_state->rejected_event = true;
+        return;
+      }
+      if (frame->kind == McpIncoming::Kind::kNotification) {
+        cur->EnqueueNotification(std::move(*frame), cur->pending_get_requests_);
+      } else {
+        cur->EnqueueGetServerRequest(std::move(*frame));
+      }
+    }
+    cur_state->received_event = true;
+    if (ev.id) cur->get_last_event_id_ = ev.id;
+    if (ev.retry) cur->get_retry_delay_ = ev.retry;
   }
 
   static void HandleGetStreamHeaders(
@@ -1003,21 +859,11 @@ class McpHttpClient final : public McpToolSource {
     state->is_sse = true;
     state->opened_at = std::chrono::steady_clock::now();
     const std::weak_ptr<GetStreamState> weak_state = state;
-    McpSseParser::Callbacks cbs;
-    cbs.on_id = [owner](std::string_view id) {
-      if (McpHttpClient* cur = owner.Get()) {
-        cur->get_last_event_id_ = std::string{id};
-      }
-    };
-    cbs.on_retry = [owner](std::chrono::milliseconds delay) {
-      if (McpHttpClient* cur = owner.Get()) {
-        cur->get_retry_delay_ = delay;
-      }
-    };
-    cbs.on_event = [owner, weak_state](const McpSseParser::Event& ev) {
-      HandleGetStreamEvent(owner, weak_state, ev);
-    };
-    state->sse_parser.emplace(std::move(cbs), max_bytes);
+    state->sse_parser.emplace(
+        [owner, weak_state](const McpSseParser::Event& ev) {
+          HandleGetStreamEvent(owner, weak_state, ev);
+        },
+        max_bytes);
   }
 
   static void HandleGetStreamComplete(
@@ -1026,10 +872,6 @@ class McpHttpClient final : public McpToolSource {
       const pike::HttpTransferResult& res) {
     if (state->done) return;
     state->done = true;
-    if (state->is_sse) {
-      auto& parser = state->sse_parser;
-      if (parser.has_value()) (void)parser->Complete();
-    }
     state->sse_parser.reset();
     McpHttpClient* cur = owner.Get();
     if (cur == nullptr) return;
@@ -1216,16 +1058,35 @@ class McpHttpClient final : public McpToolSource {
       const std::weak_ptr<StreamExchangeState>& weak_state,
       const McpSseParser::Event& ev) {
     const auto cur_state = weak_state.lock();
-    if (!cur_state || cur_state->done || ev.data.empty() ||
-        (!ev.name.empty() && ev.name != "message")) {
+    if (!cur_state || cur_state->done || cur_state->resp.sse_error) return;
+    if (ev.name != "message" || !ValidEventId(ev)) {
+      cur_state->resp.sse_error = "Invalid MCP SSE event name or id";
       return;
     }
+    if (ev.data.empty()) return;
     auto f = DecodeMcpFrame(ev.data);
-    if (!f.has_value()) return;
-    if (f->kind == McpIncoming::Kind::kResponse &&
-        f->id_kind != McpIdKind::kNone && f->id == cur_state->expected_id &&
-        !cur_state->resp.matched_sse_response.has_value()) {
-      cur_state->resp.matched_sse_response = std::move(*f);
+    if (!f) {
+      cur_state->resp.sse_error =
+          "Malformed MCP SSE event: " + f.error().message;
+      return;
+    }
+    if (f->kind == McpIncoming::Kind::kResponse) {
+      if (cur_state->resp.matched_sse_response) {
+        cur_state->resp.sse_error = "Multiple MCP SSE responses to one request";
+      } else if (f->id_kind != McpIdKind::kNumber ||
+                 f->id != cur_state->expected_id) {
+        cur_state->resp.sse_error = "MCP SSE response has an unexpected id";
+      } else {
+        cur_state->resp.matched_sse_response = std::move(*f);
+        cur_state->finalization_timer.ScheduleAfter(
+            kMaxSseFinalization, [owner, weak_state]() {
+              const auto pending = weak_state.lock();
+              McpHttpClient* cur = owner.Get();
+              if (!pending || pending->done || !cur) return;
+              pending->timed_out = true;
+              (void)cur->transport_.Cancel(pending->http_op);
+            });
+      }
       return;
     }
     if (f->kind == McpIncoming::Kind::kNotification) {
@@ -1234,7 +1095,11 @@ class McpHttpClient final : public McpToolSource {
       }
       return;
     }
-    if (f->kind != McpIncoming::Kind::kRequest) return;
+    if (cur_state->resp.matched_sse_response) {
+      cur_state->resp.sse_error =
+          "MCP SSE server request after terminal response";
+      return;
+    }
     cur_state->queued_requests.push_back(std::move(*f));
     if (!cur_state->drain_timer.Active()) {
       cur_state->drain_timer.ScheduleAfter(
@@ -1259,11 +1124,11 @@ class McpHttpClient final : public McpToolSource {
     }
     state->resp.is_sse = true;
     const std::weak_ptr<StreamExchangeState> weak_state = state;
-    McpSseParser::Callbacks cbs;
-    cbs.on_event = [owner, weak_state](const McpSseParser::Event& ev) {
-      HandleStreamSseEvent(owner, weak_state, ev);
-    };
-    state->sse_parser.emplace(std::move(cbs), state->max_bytes);
+    state->sse_parser.emplace(
+        [owner, weak_state](const McpSseParser::Event& ev) {
+          HandleStreamSseEvent(owner, weak_state, ev);
+        },
+        state->max_bytes);
   }
 
   static void HandleStreamBody(
@@ -1275,7 +1140,7 @@ class McpHttpClient final : public McpToolSource {
       // track optionals through shared_ptr-member indirection.
       auto& sse_parser = state->sse_parser;
       if (sse_parser.has_value() && !sse_parser->Feed(chunk)) {
-        state->resp.sse_overflow = true;
+        state->resp.sse_error = "MCP SSE event exceeded the response limit";
       }
       return;
     }
@@ -1319,10 +1184,11 @@ class McpHttpClient final : public McpToolSource {
       if (state->done) return;
       state->done = true;
       state->drain_timer.Cancel();
+      state->finalization_timer.Cancel();
       state->queued_requests.clear();
       if (state->resp.is_sse && state->sse_parser.has_value() &&
-          !state->sse_parser->Complete()) {
-        state->resp.sse_overflow = true;
+          !state->sse_parser->Complete() && !state->resp.sse_error) {
+        state->resp.sse_error = "Incomplete MCP SSE event at end of stream";
       }
       state->sse_parser.reset();
       if (McpHttpClient* cur = owner.Get()) {
@@ -1364,6 +1230,7 @@ class McpHttpClient final : public McpToolSource {
         .cancel =
             [owner, state]() {
               state->drain_timer.Cancel();
+              state->finalization_timer.Cancel();
               state->queued_requests.clear();
               if (McpHttpClient* cur = owner.Get()) {
                 cur->ReleaseExchange(*state);
@@ -1568,8 +1435,8 @@ class McpHttpClient final : public McpToolSource {
         co_return McpResult<void>{};
       }
 
-      // Auto-OAuth on HTTP 401 + `WWW-Authenticate: Bearer ...` when no static
-      // Authorization header is configured.
+      // Auto-OAuth on HTTP 401 + `WWW-Authenticate: Bearer ...` when no
+      // static Authorization header is configured.
       if (failed_status == 401 &&
           !HasStaticAuthorizationHeader(self->config_.headers) &&
           challenge.is_bearer_or_dpop && !auth_retried) {
@@ -1657,10 +1524,9 @@ class McpHttpClient final : public McpToolSource {
     }
     std::optional<McpIncoming> matched;
     if (response.is_sse) {
-      if (response.sse_overflow && !response.matched_sse_response.has_value()) {
-        return std::unexpected(peer_.Error(
-            McpErrorKind::kProtocolError,
-            "MCP SSE event exceeded " + std::to_string(max_bytes) + " bytes"));
+      if (response.sse_error) {
+        return std::unexpected(
+            peer_.Error(McpErrorKind::kProtocolError, *response.sse_error));
       }
       matched = response.matched_sse_response;
     } else {

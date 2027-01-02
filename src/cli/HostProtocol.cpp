@@ -51,7 +51,6 @@
 #include <type_traits>
 #include <unistd.h>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -845,17 +844,12 @@ void WriteReadLabel(pike::json::Writer& w, const pike::session::ReadLabel& l) {
   w.EndObject();
 }
 
-void WriteRetainedTurnIds(pike::json::Writer& w,
-                          const pike::session::ReadModelBase& snap) {
+template <typename History>
+void WriteRetainedTurnIds(pike::json::Writer& w, const History& history) {
   w.BeginArray("retained_turn_ids");
-  std::unordered_set<std::string_view> seen;
-  for (const pike::session::ReadRecord* rec :
-       pike::session::ActiveLineageRecords(snap)) {
-    if (rec != nullptr && rec->turn_id.has_value() && !rec->turn_id->empty()) {
-      if (seen.insert(*rec->turn_id).second) {
-        w.Elem(*rec->turn_id);
-      }
-    }
+  for (const auto id : pike::session::RetainedTurnIds(
+           history.deferred_turn_ids, history.lineage, history.records)) {
+    w.Elem(id);
   }
   w.EndArray();
 }
@@ -1499,6 +1493,7 @@ void WritePatchFields(pike::json::Writer& w,
   w.EndArray();
   w.Field("unsupported_record_count", p.unsupported_record_count);
   w.Field("has_deferred_prefix", p.has_deferred_prefix);
+  host_detail::WriteRetainedTurnIds(w, p);
   w.BeginArray("labels");
   for (const auto& l : p.labels) host_detail::WriteReadLabel(w, l);
   w.EndArray();

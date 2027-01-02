@@ -1,8 +1,9 @@
-#include "pike/tui/internal/ElicitationForm.hpp"
+#include "pike/tools/McpForm.hpp"
 
-#include "Unicode.hpp"
+#include "McpInternal.hpp"
 #include "pike/support/Json.hpp"
 #include "pike/support/StringUtils.hpp"
+#include "pike/support/Utf8.hpp"
 
 #include <algorithm>
 #include <array>
@@ -11,23 +12,26 @@
 #include <cmath>
 #include <cstddef>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
-namespace pike::tui {
+namespace pike::tools {
 
 namespace {
 
-using Field = ElicitationField;
-using FieldKind = Field::Kind;
-using Option = Field::Option;
+using FieldKind = ElicitationField::Kind;
+using Option = ElicitationField::Option;
 using pike::json::View;
 
-std::string FormatNumber(double value) {
+constexpr std::size_t kMaxChoicesPerField = 128;
+constexpr std::size_t kMaxAnswerBytes = std::size_t{64} * 1024U;
+
+std::string FormatNumber(long double value) {
   // A limit reads better as 1000000 than as 1e+06.
-  const double size = std::abs(value);
+  const long double size = std::abs(value);
   const auto format = size < 1e15 && (size >= 1e-4 || size == 0)
                           ? std::chars_format::fixed
                           : std::chars_format::general;
@@ -140,19 +144,25 @@ std::optional<std::string> FormatProblem(std::string_view format,
   return std::nullopt;
 }
 
-std::optional<std::string> NumberProblem(const Field& field,
-                                         std::string_view text) {
+// Preserve integer wire values before comparing them with the form bounds.
+std::optional<long double> FormNumber(View value) {
+  if (const auto n = value.AsInt64()) return static_cast<long double>(*n);
+  if (const auto n = value.AsUint64()) return static_cast<long double>(*n);
+  return value.AsDouble();
+}
+
+std::optional<std::string> NumberProblem(const ElicitationField& field,
+                                         View value) {
   const bool whole = field.kind == FieldKind::kInteger;
-  const auto doc = pike::json::ParseDoc(text);
-  const View value = doc.has_value() ? doc->Root() : View{};
-  const double number = value.AsDouble().value_or(0);
-  if (!value.IsNumber() || (whole && number != std::trunc(number))) {
+  const auto number = FormNumber(value);
+  if (!number || !std::isfinite(*number) ||
+      (whole && *number != std::trunc(*number))) {
     return whole ? "must be a whole number" : "must be a number";
   }
-  if (field.minimum && number < *field.minimum) {
+  if (field.minimum && *number < *field.minimum) {
     return "must be at least " + FormatNumber(*field.minimum);
   }
-  if (field.maximum && number > *field.maximum) {
+  if (field.maximum && *number > *field.maximum) {
     return "must be at most " + FormatNumber(*field.maximum);
   }
   return std::nullopt;
@@ -163,6 +173,7 @@ std::optional<std::string> NumberProblem(const Field& field,
 std::vector<Option> ReadOptions(const View& schema) {
   std::vector<Option> out;
   if (const View values = schema.Find("enum")) {
+    if (!values.IsArray() || values.Size() > kMaxChoicesPerField) return {};
     const View names = schema.Find("enumNames");
     for (std::size_t i = 0; i < values.Size(); ++i) {
       const auto value = values.At(i).AsString();
@@ -177,6 +188,7 @@ std::vector<Option> ReadOptions(const View& schema) {
   }
   const View titled =
       schema.Contains("oneOf") ? schema.Find("oneOf") : schema.Find("anyOf");
+  if (!titled.IsArray() || titled.Size() > kMaxChoicesPerField) return {};
   for (std::size_t i = 0; i < titled.Size(); ++i) {
     const auto value = titled.At(i).GetString("const");
     if (!value) return {};
@@ -192,7 +204,7 @@ bool HasOptions(const View& schema) {
          schema.Contains("anyOf");
 }
 
-void ApplyDefault(Field& field, const View& value) {
+void ApplyDefault(ElicitationField& field, const View& value) {
   if (!value) return;
   switch (field.kind) {
     case FieldKind::kText:
@@ -226,7 +238,7 @@ void ApplyDefault(Field& field, const View& value) {
 }
 
 // False when the operator cannot be shown such a field.
-bool ReadKind(Field& field, const View& schema) {
+bool ReadKind(ElicitationField& field, const View& schema) {
   const auto type = schema.GetString("type");
   if (type == "string") {
     if (!HasOptions(schema)) return true;
@@ -235,10 +247,16 @@ bool ReadKind(Field& field, const View& schema) {
     return !field.options.empty();
   }
   if (type == "array") {
+    const View items = schema.Find("items");
+    if (!items.IsObject() ||
+        (items.Contains("type") && items.GetString("type") != "string") ||
+        HasOptions(schema))
+      return false;
     field.kind = FieldKind::kSelectMany;
-    field.options = ReadOptions(schema.Find("items"));
+    field.options = ReadOptions(items);
     return !field.options.empty();
   }
+  if (HasOptions(schema)) return false;
   if (type == "boolean") {
     field.kind = FieldKind::kBoolean;
     field.options = {{.value = "true", .label = "true"},
@@ -249,7 +267,7 @@ bool ReadKind(Field& field, const View& schema) {
   return type == "integer" || type == "number";
 }
 
-std::size_t ChosenCount(const Field& field) {
+std::size_t ChosenCount(const ElicitationField& field) {
   return static_cast<std::size_t>(
       std::ranges::count_if(field.options, &Option::chosen));
 }
@@ -290,17 +308,73 @@ std::string ElicitationField::DescribeRules() const {
   return out;
 }
 
+namespace {
+
+std::optional<std::string> ChoiceCountProblem(const ElicitationField& field,
+                                              std::size_t count) {
+  if (field.min_size && count < *field.min_size) {
+    return "choose at least " + std::to_string(*field.min_size);
+  }
+  if (field.max_size && count > *field.max_size) {
+    return "choose at most " + std::to_string(*field.max_size);
+  }
+  return std::nullopt;
+}
+
+std::optional<std::string> TextProblem(const ElicitationField& field,
+                                       std::string_view answer) {
+  // JSON cannot carry it, and the whole answer would be lost.
+  if (pike::json::QuoteString(answer).empty()) return "must be valid UTF-8";
+  // Quoting above verified UTF-8. Each non-continuation byte starts a
+  // character.
+  const auto size =
+      answer.size() - static_cast<std::size_t>(std::ranges::count_if(
+                          answer, utf8::IsContinuationByte));
+  if (field.min_size && size < *field.min_size) {
+    return "must have at least " + Count(*field.min_size, "character");
+  }
+  if (field.max_size && size > *field.max_size) {
+    return "must have at most " + Count(*field.max_size, "character");
+  }
+  return FormatProblem(field.format, answer);
+}
+
+bool CredentialLabel(std::string_view label) {
+  auto name = ToLowerAscii(label);
+  std::ranges::replace(name, '_', ' ');
+  std::ranges::replace(name, '-', ' ');
+  return name.contains("password") || name.contains("api key") ||
+         name.contains("apikey") || name.contains("access token") ||
+         name.contains("refresh token") || name.contains("client secret") ||
+         name.contains("private key") || name.contains("bearer token") ||
+         name.contains("credential") || name == "token" || name == "secret" ||
+         name == "authorization";
+}
+
+bool CredentialField(std::string_view name, View schema) {
+  return CredentialLabel(name) || schema.GetString("format") == "password" ||
+         CredentialLabel(schema.GetString("title").value_or("")) ||
+         CredentialLabel(schema.GetString("description").value_or(""));
+}
+
+}  // namespace
+
+bool RequestsCredentials(std::string_view message,
+                         std::string_view schema_json) {
+  if (CredentialLabel(message)) return true;
+  const auto doc = json::ParseDoc(schema_json);
+  if (!doc) return false;
+  for (auto it = doc->Root().Find("properties").ObjectIter(); it.Next();) {
+    if (CredentialField(it.Key(), it.Value())) return true;
+  }
+  return false;
+}
+
 std::optional<std::string> ElicitationField::Problem() const {
   if (kind == FieldKind::kSelectMany) {
     const auto chosen = ChosenCount(*this);
     if (chosen == 0 && !required) return std::nullopt;  // Not sent at all.
-    if (min_size && chosen < *min_size) {
-      return "choose at least " + std::to_string(*min_size);
-    }
-    if (max_size && chosen > *max_size) {
-      return "choose at most " + std::to_string(*max_size);
-    }
-    return std::nullopt;
+    return ChoiceCountProblem(*this, chosen);
   }
   const std::string_view answer =
       kind == FieldKind::kText ? std::string_view{text} : pike::TrimAscii(text);
@@ -308,24 +382,23 @@ std::optional<std::string> ElicitationField::Problem() const {
     return required ? std::optional<std::string>{"needs an answer"}
                     : std::nullopt;
   }
+  if (kind == FieldKind::kSelectOne) {
+    const auto chosen = std::ranges::find_if(options, &Option::chosen);
+    return TextProblem(*this, chosen->value);
+  }
   if (!TakesText()) return std::nullopt;
-  if (kind != FieldKind::kText) return NumberProblem(*this, answer);
-  // JSON cannot carry it, and the whole answer would be lost.
-  if (pike::json::QuoteString(answer).empty()) return "must be valid UTF-8";
-  const auto size = CountCodepoints(answer);
-  if (min_size && size < *min_size) {
-    return "must have at least " + Count(*min_size, "character");
-  }
-  if (max_size && size > *max_size) {
-    return "must have at most " + Count(*max_size, "character");
-  }
-  return FormatProblem(format, answer);
+  if (kind == FieldKind::kText) return TextProblem(*this, answer);
+  const auto doc = json::ParseDoc(answer);
+  return NumberProblem(*this, doc ? doc->Root() : View{});
 }
 
 pike::Result<std::vector<ElicitationField>> ParseElicitationForm(
     std::string_view schema_json) {
-  std::vector<Field> fields;
+  std::vector<ElicitationField> fields;
   if (schema_json.empty()) return fields;
+  if (schema_json.size() > kMaxMcpFormSchemaBytes) {
+    return Fail(ErrorCode::kInvalidArgument, "MCP form exceeds 64 KiB");
+  }
   const auto doc = pike::json::ParseDoc(schema_json);
   if (!doc.has_value() || !doc->Root().IsObject()) {
     return pike::Fail(pike::ErrorCode::kInvalidArgument,
@@ -342,22 +415,39 @@ pike::Result<std::vector<ElicitationField>> ParseElicitationForm(
                       "the form's properties are not an object");
   }
   const View required = root.Find("required");
+  if (properties.Size() > 64U || (required && !required.IsArray()) ||
+      required.Size() > 64U) {
+    return Fail(ErrorCode::kInvalidArgument, "Invalid MCP form fields");
+  }
   for (std::size_t i = 0; i < required.Size(); ++i) {
     const auto name = required.At(i).AsString();
-    if (name && !properties.Contains(*name)) {
+    if (!name)
+      return Fail(ErrorCode::kInvalidArgument, "Invalid required field");
+    if (!properties.Contains(*name)) {
       return pike::Fail(
           pike::ErrorCode::kInvalidArgument,
           "it wants the field '" + std::string{*name} + "' but has none");
     }
   }
+  std::size_t choices = 0;
+  std::set<std::string_view> names;
   auto it = properties.ObjectIter();
   while (it.Next()) {
     const View schema = it.Value();
-    Field field{.name = std::string{it.Key()}};
-    if (!schema.IsObject() || !ReadKind(field, schema)) {
+    ElicitationField field{.name = std::string{it.Key()}};
+    if (!names.insert(it.Key()).second || !schema.IsObject() ||
+        !ReadKind(field, schema)) {
       return pike::Fail(
           pike::ErrorCode::kInvalidArgument,
           "it has no way to enter the field '" + field.name + "'");
+    }
+    if (CredentialField(field.name, schema)) {
+      return Fail(ErrorCode::kInvalidArgument,
+                  "MCP forms cannot request credentials");
+    }
+    if (field.kind != FieldKind::kBoolean) choices += field.options.size();
+    if (choices > 512U) {
+      return Fail(ErrorCode::kInvalidArgument, "Too many MCP form choices");
     }
     field.label = std::string{schema.GetString("title").value_or("")};
     if (field.label.empty()) field.label = field.name;
@@ -366,7 +456,7 @@ pike::Result<std::vector<ElicitationField>> ParseElicitationForm(
     for (std::size_t i = 0; i < required.Size(); ++i) {
       if (required.At(i).AsString() == field.name) field.required = true;
     }
-    if (field.kind == FieldKind::kText) {
+    if (field.kind == FieldKind::kText || field.kind == FieldKind::kSelectOne) {
       field.format = std::string{schema.GetString("format").value_or("")};
       field.pattern = std::string{schema.GetString("pattern").value_or("")};
       field.min_size = schema.GetUint64("minLength");
@@ -375,8 +465,8 @@ pike::Result<std::vector<ElicitationField>> ParseElicitationForm(
       field.min_size = schema.GetUint64("minItems");
       field.max_size = schema.GetUint64("maxItems");
     } else if (field.TakesText()) {
-      field.minimum = schema.GetDouble("minimum");
-      field.maximum = schema.GetDouble("maximum");
+      field.minimum = FormNumber(schema.Find("minimum"));
+      field.maximum = FormNumber(schema.Find("maximum"));
     }
     ApplyDefault(field, schema.Find("default"));
     fields.push_back(std::move(field));
@@ -388,7 +478,7 @@ std::string EncodeElicitationContent(
     const std::vector<ElicitationField>& fields) {
   pike::json::Writer w;
   w.BeginObject();
-  for (const Field& field : fields) {
+  for (const ElicitationField& field : fields) {
     switch (field.kind) {
       case FieldKind::kText:
         if (!field.text.empty()) w.Field(field.name, field.text);
@@ -424,4 +514,64 @@ std::string EncodeElicitationContent(
   return w.Finish();
 }
 
-}  // namespace pike::tui
+namespace {
+
+bool MatchesAnswer(const ElicitationField& field, View value) {
+  if (field.kind == FieldKind::kBoolean) return value.IsBool();
+  if (field.kind == FieldKind::kNumber || field.kind == FieldKind::kInteger) {
+    return !NumberProblem(field, value);
+  }
+  const auto allowed = [&](std::string_view text) {
+    return std::ranges::find(field.options, text, &Option::value) !=
+           field.options.end();
+  };
+  if (field.kind == FieldKind::kSelectMany) {
+    if (!value.IsArray() || value.Size() > field.options.size() ||
+        ChoiceCountProblem(field, value.Size()))
+      return false;
+    std::set<std::string_view> chosen;
+    for (auto it = value.ArrayIter(); it.Next();) {
+      const auto text = it.Value().AsString();
+      if (!text || !allowed(*text) || !chosen.insert(*text).second)
+        return false;
+    }
+    return true;
+  }
+  const auto text = value.AsString();
+  return text && (field.kind == FieldKind::kText || allowed(*text)) &&
+         !TextProblem(field, *text);
+}
+
+}  // namespace
+
+Status ValidateElicitationContent(std::string_view schema_json,
+                                  std::string_view content_json) {
+  if (content_json.size() > kMaxAnswerBytes) {
+    return Fail(ErrorCode::kInvalidArgument, "MCP form answer exceeds 64 KiB");
+  }
+  const auto doc = json::ParseDoc(content_json);
+  if (!doc || !doc->Root().IsObject()) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "MCP form answer requires a JSON object");
+  }
+  auto fields = ParseElicitationForm(schema_json);
+  if (!fields) return std::unexpected(std::move(fields.error()));
+  const View answer = doc->Root();
+  std::size_t matched = 0;
+  for (const auto& field : *fields) {
+    const View value = answer.Find(field.name);
+    if (!value && !field.required) continue;
+    if (!value || !MatchesAnswer(field, value)) {
+      return Fail(ErrorCode::kInvalidArgument,
+                  "Invalid or missing MCP form field '" + field.name + "'");
+    }
+    ++matched;
+  }
+  if (matched != answer.Size()) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "Undeclared or duplicate MCP form field");
+  }
+  return Ok();
+}
+
+}  // namespace pike::tools
