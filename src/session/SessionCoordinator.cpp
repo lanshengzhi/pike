@@ -547,14 +547,6 @@ std::string FormatMcpStartupStatus(
   return msg;
 }
 
-bool HasResumableContext(const ConversationHistory& history) {
-  const ActiveWindow window = history.ResolveActiveWindow();
-  return window.boundary != nullptr ||
-         std::ranges::any_of(window.records, [](const auto& entry) {
-           return detail::IsVisibleContent(*entry.record);
-         });
-}
-
 Result<std::string> ResolveSwitchBranchTarget(
     const ConversationHistory& history, const SwitchBranch& value) {
   if (!value.record_id.empty() && !value.turn_id.empty()) {
@@ -1708,9 +1700,17 @@ void SessionCoordinator::Impl::PublishQueue(std::vector<QueuedPrompt> prompts) {
   Publish(QueuedPromptsChanged{.prompts = std::move(prompts)});
 }
 
-void SessionCoordinator::Impl::ClearAllQueuedPrompts() {
+void SessionCoordinator::Impl::ClearAllQueuedPrompts(bool cancel_hook_wait) {
+  if (next_queued_prompt_id > 1U) {
+    cleared_through_prompt_id =
+        std::max(cleared_through_prompt_id, next_queued_prompt_id - 1U);
+  }
+  const auto weak = lifetime.Weak();
   if (!broker.State().queued_prompts.empty()) {
     PublishQueue({});
+  }
+  if (cancel_hook_wait && weak.Alive()) {
+    CancelClearedHookWait(cleared_through_prompt_id);
   }
 }
 
@@ -2872,10 +2872,12 @@ Result<void> SessionCoordinator::Impl::SubmitPromptRun(
 
 Result<void> SessionCoordinator::Impl::SubmitResumeRun(
     const ResumeRun& /*command*/) {
-  if (!coord_detail::HasResumableContext(history)) {
+  if (!detail::HasResumableContext(history)) {
     return Fail(ErrorCode::kInvalidArgument,
-                "cannot resume run: active branch has no conversation context");
+                "cannot resume run: active branch has no unfinished work to "
+                "resume");
   }
+  if (!broker.State().queued_prompts.empty()) prompt_queue_held = true;
   const auto weak = lifetime.Weak();
   const std::string turn_id = detail::GenerateSessionId();
   last_run_error.reset();
@@ -2890,6 +2892,10 @@ Result<void> SessionCoordinator::Impl::SubmitResumeRun(
 Result<void> SessionCoordinator::Impl::SubmitSwitchModel(
     const SwitchModel& command,
     std::optional<pike::ai::ThinkingLevel> scoped_thinking) {
+  if (!broker.State().queued_prompts.empty()) {
+    return Fail(ErrorCode::kBusy,
+                "cannot switch model while queued prompts are held");
+  }
   const auto catalog = models.Catalog();
   const auto previous_info = catalog.ResolveModel(settings.Effective().model);
   const auto selected_info = catalog.ResolveModel(command.model);
@@ -3314,7 +3320,7 @@ Result<void> SessionCoordinator::Impl::SubmitInterruptRun(
   const auto weak = lifetime.Weak();
   prompt_queue_held = true;
   if (command.clear_user_queue) {
-    ClearAllQueuedPrompts();
+    ClearAllQueuedPrompts(/*cancel_hook_wait=*/false);
     if (!weak.Alive()) {
       return Ok();
     }
@@ -3429,6 +3435,10 @@ Result<void> SessionCoordinator::Impl::CompleteSwitchBranch(
 
 Result<void> SessionCoordinator::Impl::SubmitSwitchBranch(
     const SwitchBranch& value) {
+  if (!broker.State().queued_prompts.empty()) {
+    return Fail(ErrorCode::kBusy,
+                "cannot switch branch while queued prompts are held");
+  }
   const auto weak = lifetime.Weak();
   PIKE_TRY(EnsureFullHistoryLoaded());
   if (!weak.Alive()) {

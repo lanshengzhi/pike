@@ -1003,15 +1003,15 @@ TEST_CASE("SessionChannel: turn_id, ResumeRun, prompt_dropped, and lookup") {
   REQUIRE(kept1.has_value());
   CHECK(*kept1);
 
+  // Normal completed prompt leaves no unfinished work: ResumeRun rejects it
+  // (L2 Q153, L6 Q114).
   fin.reset();
-  REQUIRE(ch->Submit(session::ResumeRun{}).has_value());
-  REQUIRE(fin.has_value());
-  CHECK(fin->outcome == session::RunOutcome::kCompleted);
-  CHECK_FALSE(fin->prompt_dropped);
-  CHECK(fin->turn_id != t1);
-  const auto kept2 = ch->HasTurnOnActiveBranch(fin->turn_id);
-  REQUIRE(kept2.has_value());
-  CHECK(*kept2);
+  const auto post_answer = ch->Submit(session::ResumeRun{});
+  CHECK_FALSE(post_answer.has_value());
+  if (!post_answer) {
+    CHECK(post_answer.error().code == ErrorCode::kInvalidArgument);
+  }
+  CHECK_FALSE(fin.has_value());
   CHECK(GenesisIds(ch->Snapshot()).size() == 1U);
   rf_sub.Reset();
 }

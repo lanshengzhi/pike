@@ -144,3 +144,234 @@ TEST_CASE("PromptQueue: a prompt sent while a run ends still starts") {
   REQUIRE(rig.Settle());
   CHECK(Prompts(session) == Texts{"first", "late"});
 }
+
+TEST_CASE("PromptQueue hold: resume, clear, and switch in every order") {
+  enum class Op { kResume, kClear, kSwitch };
+  const std::vector<std::vector<Op>> orders{
+      {Op::kResume, Op::kClear, Op::kSwitch},
+      {Op::kResume, Op::kSwitch, Op::kClear},
+      {Op::kClear, Op::kResume, Op::kSwitch},
+      {Op::kClear, Op::kSwitch, Op::kResume},
+      {Op::kSwitch, Op::kResume, Op::kClear},
+      {Op::kSwitch, Op::kClear, Op::kResume},
+  };
+
+  for (const bool switch_model : {false, true}) {
+    CAPTURE(switch_model);
+    for (std::size_t order_idx = 0; order_idx < orders.size(); ++order_idx) {
+      CAPTURE(order_idx);
+      const auto& order = orders[order_idx];
+
+      SessionTestFixture fixture;
+      auto models = pike::ai::ModelRuntime::CreateMock({
+          .turns = {FailingTurn(), TextTurn("resumed"), TextTurn("extra")},
+          .models = {{.id = "model-a", .name = "A", .provider = "mock"},
+                     {.id = "model-b", .name = "B", .provider = "mock"}},
+      });
+      auto session = OpenInMemorySession(fixture.loop, models, fixture.pipeline,
+                                         "s-order", {.model = "model-a"});
+
+      {
+        auto during = OnFirstPatch<AssistantTextDelta>(*session, [&] {
+          REQUIRE(session
+                      ->Submit(SubmitPrompt{.prompt = "queued-steer",
+                                            .delivery = PromptDelivery::kSteer})
+                      .has_value());
+          REQUIRE(
+              session
+                  ->Submit(SubmitPrompt{.prompt = "queued-follow",
+                                        .delivery = PromptDelivery::kFollowUp})
+                  .has_value());
+          REQUIRE(session->Submit(InterruptRun{}).has_value());
+        });
+        REQUIRE_FALSE(
+            PromptSync(fixture.loop, *session, "unfinished").has_value());
+      }
+      REQUIRE(Queued(*session) == Texts{"queued-steer", "queued-follow"});
+      const std::string original_model = session->Snapshot().model;
+
+      bool cleared = false;
+      bool switched = false;
+      for (const Op op : order) {
+        switch (op) {
+          case Op::kResume: {
+            const auto res = session->Submit(ResumeRun{});
+            if (switched && !switch_model) {
+              CHECK_FALSE(res.has_value());
+              if (!res) CHECK(res.error().code == ErrorCode::kInvalidArgument);
+            } else {
+              REQUIRE(res.has_value());
+              REQUIRE(PumpUntil(
+                  fixture.loop,
+                  [&] {
+                    return session->Snapshot().status == SessionStatus::kIdle;
+                  },
+                  5s));
+              CHECK(session->Snapshot().last_outcome == RunOutcome::kCompleted);
+              if (!cleared) {
+                CHECK(Queued(*session) ==
+                      Texts{"queued-steer", "queued-follow"});
+              } else {
+                CHECK(Queued(*session).empty());
+              }
+              CHECK(Prompts(*session) == Texts{"unfinished"});
+            }
+            break;
+          }
+          case Op::kClear: {
+            REQUIRE(session->Submit(ClearQueuedPrompts{}).has_value());
+            cleared = true;
+            CHECK(Queued(*session).empty());
+            break;
+          }
+          case Op::kSwitch: {
+            const std::string cursor_before = session->Snapshot().active_cursor;
+            const auto res =
+                switch_model ? session->Submit(SwitchModel{.model = "model-b"})
+                             : session->Submit(SwitchBranch{.record_id = ""});
+            if (!cleared) {
+              CHECK_FALSE(res.has_value());
+              if (!res) CHECK(res.error().code == ErrorCode::kBusy);
+              CHECK(session->Snapshot().active_cursor == cursor_before);
+              CHECK(session->Snapshot().model == original_model);
+              CHECK(Queued(*session) == Texts{"queued-steer", "queued-follow"});
+            } else {
+              REQUIRE(res.has_value());
+              switched = true;
+              if (switch_model) {
+                CHECK(session->Snapshot().model == "model-b");
+              } else {
+                CHECK(session->Snapshot().active_cursor.empty());
+              }
+            }
+            break;
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST_CASE("PromptQueue hold: CycleModel requires deciding on held input") {
+  SessionTestFixture fixture;
+  auto models = pike::ai::ModelRuntime::CreateMock({
+      .turns = {FailingTurn(), TextTurn("ok")},
+      .models = {{.id = "model-a", .name = "A", .provider = "mock"},
+                 {.id = "model-b", .name = "B", .provider = "mock"}},
+  });
+  const auto avail = models.Catalog().AvailableModels();
+  models.Catalog().SetScopedModels({{avail[0], {}}, {avail[1], {}}});
+  auto session = OpenInMemorySession(fixture.loop, models, fixture.pipeline,
+                                     "s-cycle-hold", {.model = "model-a"});
+  {
+    auto during = OnFirstPatch<AssistantTextDelta>(*session, [&] {
+      REQUIRE(session->Submit(SubmitPrompt{"held"}).has_value());
+      REQUIRE(session->Submit(InterruptRun{}).has_value());
+    });
+    REQUIRE_FALSE(PromptSync(fixture.loop, *session, "first").has_value());
+  }
+  REQUIRE(Queued(*session) == Texts{"held"});
+
+  const auto cycled = session->CycleModel(false);
+  CHECK_FALSE(cycled.has_value());
+  if (!cycled) CHECK(cycled.error().code == ErrorCode::kBusy);
+  CHECK(session->Snapshot().model == "model-a");
+  CHECK(Queued(*session) == Texts{"held"});
+
+  REQUIRE(session->Submit(ClearQueuedPrompts{}).has_value());
+  const auto cycled_ok = session->CycleModel(false);
+  REQUIRE(cycled_ok.has_value());
+  CHECK(session->Snapshot().model == "model-b");
+}
+
+TEST_CASE(
+    "PromptQueue hold: ResumeRun rejects when active branch has no unfinished "
+    "work") {
+  SessionTestFixture fixture;
+
+  SUBCASE("empty branch") {
+    Rig rig{{TextTurn("unused")}};
+    const auto res = rig.session().Submit(ResumeRun{});
+    CHECK_FALSE(res.has_value());
+    if (!res) CHECK(res.error().code == ErrorCode::kInvalidArgument);
+  }
+
+  SUBCASE("external context handoff alone") {
+    Rig rig{{TextTurn("unused")}};
+    REQUIRE(rig.session()
+                .InjectHistory(InjectHistory{
+                    .context = "External context",
+                    .messages = {{.role = "user", .text = "prior"},
+                                 {.role = "assistant", .text = "reply"}}})
+                .has_value());
+    const auto res = rig.session().Submit(ResumeRun{});
+    CHECK_FALSE(res.has_value());
+    if (!res) CHECK(res.error().code == ErrorCode::kInvalidArgument);
+  }
+
+  SUBCASE("normal completed answer") {
+    Rig rig{{TextTurn("done"), TextTurn("should not run")}};
+    REQUIRE(PromptSync(rig.fixture.loop, rig.session(), "hello").has_value());
+    const auto res = rig.session().Submit(ResumeRun{});
+    CHECK_FALSE(res.has_value());
+    if (!res) CHECK(res.error().code == ErrorCode::kInvalidArgument);
+  }
+
+  SUBCASE("text answer cut off by length") {
+    pike::ai::MockScript script;
+    script.turns.push_back({.events = {TextDelta{"truncated"},
+                                       pike::ai::StreamFinished{
+                                           pike::ai::FinishReason::kLength}}});
+    script.turns.push_back(TextTurn("should not run"));
+    SessionTestFixture::Run run{fixture.loop,
+                                fixture.pipeline,
+                                std::move(script),
+                                "s-length",
+                                {.model = "mock-model"}};
+    REQUIRE(
+        PromptSync(fixture.loop, run.coordinator, "write essay").has_value());
+    const auto res = run.coordinator.Submit(ResumeRun{});
+    CHECK_FALSE(res.has_value());
+    if (!res) CHECK(res.error().code == ErrorCode::kInvalidArgument);
+  }
+}
+
+TEST_CASE(
+    "PromptQueue hold: ordinary submission after ResumeRun releases held "
+    "input in order") {
+  Rig rig{{FailingTurn(), TextTurn("resumed"), TextTurn("d"), TextTurn("b"),
+           TextTurn("a"), TextTurn("c")}};
+  auto& session = rig.session();
+  {
+    auto during = OnFirstPatch<AssistantTextDelta>(session, [&] {
+      REQUIRE(session
+                  .Submit(SubmitPrompt{.prompt = "A",
+                                       .delivery = PromptDelivery::kFollowUp})
+                  .has_value());
+      REQUIRE(session
+                  .Submit(SubmitPrompt{.prompt = "B",
+                                       .delivery = PromptDelivery::kSteer})
+                  .has_value());
+      REQUIRE(session
+                  .Submit(SubmitPrompt{.prompt = "C",
+                                       .delivery = PromptDelivery::kFollowUp})
+                  .has_value());
+      REQUIRE(session.Submit(InterruptRun{}).has_value());
+    });
+    REQUIRE_FALSE(PromptSync(rig.fixture.loop, session, "first").has_value());
+  }
+  REQUIRE(Queued(session) == Texts{"A", "B", "C"});
+
+  // ResumeRun finishes "first" without touching A, B, or C.
+  REQUIRE(session.Submit(ResumeRun{}).has_value());
+  REQUIRE(PumpUntil(
+      rig.fixture.loop,
+      [&] { return session.Snapshot().status == SessionStatus::kIdle; }, 5s));
+  CHECK(Queued(session) == Texts{"A", "B", "C"});
+  CHECK(Prompts(session) == Texts{"first"});
+
+  // Ordinary submission D leads, then held Steering B, then Follow-Ups A, C.
+  REQUIRE(PromptSync(rig.fixture.loop, session, "D").has_value());
+  CHECK(session.Snapshot().settled());
+  CHECK(Prompts(session) == Texts{"first", "D", "B", "A", "C"});
+}

@@ -342,6 +342,8 @@ struct SessionCoordinator::Impl::PromptRun
 
   pike::CancelSource run_cancel{};
   pike::CancelSource retry_cancel{};
+  pike::CancelSource drain_hook_cancel{};
+  std::uint64_t draining_prompt_id{0};
   pike::AsyncOp task_op{};
   bool waiting_retry{false};
   bool retry_aborted{false};
@@ -679,7 +681,12 @@ struct SessionCoordinator::Impl::PromptRun
     const auto& current = host.broker.State().queued_prompts;
     merged.reserve(items.size() - from_index + current.size());
     for (std::size_t i = from_index; i < items.size(); ++i) {
-      merged.push_back(items[i]);
+      if (items[i].id > host.cleared_through_prompt_id) {
+        merged.push_back(items[i]);
+      }
+    }
+    if (merged.empty()) {
+      return;
     }
     for (const auto& q : current) {
       merged.push_back(q);
@@ -688,7 +695,8 @@ struct SessionCoordinator::Impl::PromptRun
   }
 
   pike::Task<prompt_hook_detail::UserPromptHookFold> RunUserPromptHooks(
-      prompt_hook_detail::UserPromptHookInput fields) {
+      prompt_hook_detail::UserPromptHookInput fields,
+      pike::CancelToken cancel_token = {}) {
     prompt_hook_detail::UserPromptHookFold result{};
     Host* host = host_handle.Get();
     if (!host || finished ||
@@ -705,7 +713,8 @@ struct SessionCoordinator::Impl::PromptRun
     req.default_sandbox = host->active_hooks->sandbox;
     req.sandbox_writable_roots =
         host->BuildHookSandboxWritableRoots(req.context.cwd);
-    req.cancel_token = run_cancel.Token();
+    req.cancel_token =
+        cancel_token.CanBeCancelled() ? cancel_token : run_cancel.Token();
     req.write_event_fields = [fields](pike::json::Writer& w) {
       prompt_hook_detail::WriteUserPromptHookFields(w, fields);
     };
@@ -751,11 +760,101 @@ struct SessionCoordinator::Impl::PromptRun
     co_return co_await RunUserPromptHooks(std::move(fields));
   }
 
+  struct PendingDrainItem {
+    std::uint64_t id{0};
+    std::vector<ConversationRecord> records{};
+  };
+
+  static std::vector<ConversationRecord> FlattenUncleared(
+      std::vector<PendingDrainItem>& pending,
+      std::uint64_t cleared_through_id) {
+    std::vector<ConversationRecord> flat;
+    for (auto& entry : pending) {
+      if (entry.id <= cleared_through_id) {
+        continue;
+      }
+      for (auto& rec : entry.records) {
+        flat.push_back(std::move(rec));
+      }
+    }
+    return flat;
+  }
+
+  pike::Task<prompt_hook_detail::UserPromptHookFold> RunQueuedItemHook(
+      const QueuedPrompt& item, std::string_view delivery_name) {
+    const std::string raw = item.raw_text.empty() ? item.text : item.raw_text;
+    prompt_hook_detail::UserPromptHookInput fields{};
+    fields.prompt = raw;
+    fields.delivery = std::string{delivery_name};
+    fields.template_name = item.template_name;
+    fields.invoked_skills = item.invoked_skills;
+
+    drain_hook_cancel = pike::CancelSource{};
+    draining_prompt_id = item.id;
+    std::weak_ptr<PromptRun> weak_self = weak_from_this();
+    auto link_reg = run_cancel.Token().OnCancel([weak_self] {
+      if (auto self = weak_self.lock()) {
+        self->drain_hook_cancel.Cancel();
+      }
+    });
+    auto fold = co_await RunUserPromptHooks(std::move(fields),
+                                            drain_hook_cancel.Token());
+    link_reg.Reset();
+    draining_prompt_id = 0;
+    co_return fold;
+  }
+
+  void InterruptQueuedDrain(const std::vector<QueuedPrompt>& queued) {
+    Host* host = host_handle.Get();
+    if (!host || finished) {
+      return;
+    }
+    RequeuePromptsFront(*host, queued, 0);
+    host = host_handle.Get();
+    if (!host || finished) {
+      return;
+    }
+    Finish(*host,
+           pike::Fail(pike::ErrorCode::kCancelled, "prompt run interrupted"));
+  }
+
+  bool HandleDeniedQueuedItem(const std::vector<QueuedPrompt>& queued,
+                              std::size_t index,
+                              std::vector<PendingDrainItem>& pending,
+                              std::string reason) {
+    Host* host = host_handle.Get();
+    if (!host || finished) {
+      return false;
+    }
+    // Drop the denied item permanently, restore unprocessed later items,
+    // commit already-allowed earlier items, and fail with the hook reason.
+    RequeuePromptsFront(*host, queued, index + 1U);
+    host = host_handle.Get();
+    if (!host || finished) {
+      return false;
+    }
+    std::vector<ConversationRecord> extra =
+        FlattenUncleared(pending, host->cleared_through_prompt_id);
+    if (!extra.empty()) {
+      if (const auto st = FlushPendingAndAppend(*host, extra); !st) {
+        Finish(*host, std::unexpected(st.error()));
+        return false;
+      }
+      host = host_handle.Get();
+      if (!host || finished) {
+        return false;
+      }
+    }
+    Finish(*host,
+           pike::Fail(pike::ErrorCode::kPermissionDenied, std::move(reason)));
+    return false;
+  }
+
   pike::Task<bool> TryDrainQueued(PromptDelivery delivery, bool& out_drained) {
     out_drained = false;
     Host* host = host_handle.Get();
-    if (!host || finished) {
-      co_return false;
+    if (!host || finished || host->prompt_queue_held) {
+      co_return true;
     }
     const auto queued = host->TakeQueuedPrompts(delivery);
     host = host_handle.Get();
@@ -766,10 +865,9 @@ struct SessionCoordinator::Impl::PromptRun
       co_return true;
     }
 
-    std::vector<ConversationRecord> extra;
-    extra.reserve(queued.size() * 2U);
-    std::size_t committed_items = 0;
-    const std::string delivery_name =
+    std::vector<PendingDrainItem> pending;
+    pending.reserve(queued.size());
+    const std::string_view delivery_name =
         delivery == PromptDelivery::kSteer ? "steer" : "follow_up";
 
     for (std::size_t i = 0; i < queued.size(); ++i) {
@@ -778,64 +876,40 @@ struct SessionCoordinator::Impl::PromptRun
         co_return false;
       }
       if (run_cancel.IsCancelled() || host->IsInterruptRequested()) {
-        RequeuePromptsFront(*host, queued, 0);
-        host = host_handle.Get();
-        if (!host || finished) {
-          co_return false;
-        }
-        Finish(*host, pike::Fail(pike::ErrorCode::kCancelled,
-                                 "prompt run interrupted"));
+        InterruptQueuedDrain(queued);
         co_return false;
       }
 
       const auto& item = queued[i];
-      const std::string raw = item.raw_text.empty() ? item.text : item.raw_text;
-      prompt_hook_detail::UserPromptHookInput fields{};
-      fields.prompt = raw;
-      fields.delivery = delivery_name;
-      fields.template_name = item.template_name;
-      fields.invoked_skills = item.invoked_skills;
+      if (item.id <= host->cleared_through_prompt_id) {
+        continue;
+      }
+      auto fold = co_await RunQueuedItemHook(item, delivery_name);
 
-      auto fold = co_await RunUserPromptHooks(std::move(fields));
       host = host_handle.Get();
       if (!host || finished) {
         co_return false;
       }
-      if (fold.cancelled || run_cancel.IsCancelled() ||
-          host->IsInterruptRequested()) {
-        RequeuePromptsFront(*host, queued, 0);
-        host = host_handle.Get();
-        if (!host || finished) {
-          co_return false;
-        }
-        Finish(*host, pike::Fail(pike::ErrorCode::kCancelled,
-                                 "prompt run interrupted"));
+      if (run_cancel.IsCancelled() || host->IsInterruptRequested()) {
+        InterruptQueuedDrain(queued);
+        co_return false;
+      }
+      if (item.id <= host->cleared_through_prompt_id) {
+        continue;
+      }
+      if (fold.cancelled) {
+        InterruptQueuedDrain(queued);
         co_return false;
       }
       if (fold.denied) {
-        // Drop the denied item permanently, restore unprocessed later items,
-        // commit already-allowed earlier items, and fail with the hook reason.
-        RequeuePromptsFront(*host, queued, i + 1U);
-        host = host_handle.Get();
-        if (!host || finished) {
-          co_return false;
-        }
-        if (!extra.empty()) {
-          if (const auto st = FlushPendingAndAppend(*host, extra); !st) {
-            Finish(*host, std::unexpected(st.error()));
-            co_return false;
-          }
-          host = host_handle.Get();
-          if (!host || finished) {
-            co_return false;
-          }
-        }
-        Finish(*host, pike::Fail(pike::ErrorCode::kPermissionDenied,
-                                 std::move(fold.reason)));
-        co_return false;
+        co_return HandleDeniedQueuedItem(queued, i, pending,
+                                         std::move(fold.reason));
       }
 
-      extra.emplace_back(UserPromptRecord{
+      const std::string raw = item.raw_text.empty() ? item.text : item.raw_text;
+      PendingDrainItem drained{};
+      drained.id = item.id;
+      drained.records.emplace_back(UserPromptRecord{
           .text = raw,
           .expanded_text = (item.text != raw) ? item.text : std::string{},
           .invoked_skills = item.invoked_skills,
@@ -843,19 +917,28 @@ struct SessionCoordinator::Impl::PromptRun
           .attachments = item.attachments,
           .timestamp_ms = detail::NowMs()});
       if (!fold.context_block.empty()) {
-        extra.emplace_back(
+        drained.records.emplace_back(
             RuntimeContextDeltaRecord{.kind = "hook_context",
                                       .content = std::move(fold.context_block),
                                       .timestamp_ms = detail::NowMs()});
       }
-      ++committed_items;
+      pending.push_back(std::move(drained));
     }
 
+    host = host_handle.Get();
+    if (!host || finished) {
+      co_return false;
+    }
+    std::vector<ConversationRecord> extra =
+        FlattenUncleared(pending, host->cleared_through_prompt_id);
+    if (extra.empty()) {
+      co_return true;
+    }
     if (const auto st = FlushPendingAndAppend(*host, extra); !st) {
       Finish(*host, std::unexpected(st.error()));
       co_return false;
     }
-    out_drained = committed_items > 0;
+    out_drained = true;
     co_return true;
   }
 
@@ -1497,6 +1580,12 @@ struct SessionCoordinator::Impl::PromptRun
     }
   }
 
+  void CancelClearedHookWait(std::uint64_t cleared_through_id) {
+    if (draining_prompt_id != 0 && draining_prompt_id <= cleared_through_id) {
+      drain_hook_cancel.Cancel();
+    }
+  }
+
   void AbortRetryOnly() {
     if (!finished && waiting_retry) {
       retry_aborted = true;
@@ -1617,5 +1706,35 @@ void SessionCoordinator::Impl::AbortActiveRetry() {
     run->AbortRetryOnly();
   }
 }
+
+void SessionCoordinator::Impl::CancelClearedHookWait(
+    std::uint64_t cleared_through_id) {
+  if (auto run = active_run) {
+    run->CancelClearedHookWait(cleared_through_id);
+  }
+}
+
+namespace detail {
+
+bool HasResumableContext(const ConversationHistory& history) {
+  const ActiveWindow window = history.ResolveActiveWindow();
+  for (std::size_t i = window.records.size(); i > 0; --i) {
+    const auto& record = *window.records[i - 1].record;
+    if (std::holds_alternative<UserPromptRecord>(record) ||
+        std::holds_alternative<ToolExecutionRecord>(record) ||
+        std::holds_alternative<CustomMessageRecord>(record)) {
+      return true;
+    }
+    if (const auto* asst = std::get_if<AssistantTurnRecord>(&record)) {
+      if (asst->stop_reason == "aborted" || asst->stop_reason == "error") {
+        continue;
+      }
+      return false;
+    }
+  }
+  return false;
+}
+
+}  // namespace detail
 
 }  // namespace pike::session
