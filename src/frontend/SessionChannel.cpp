@@ -531,6 +531,18 @@ pike::Result<void> SessionChannel::Submit(
   return impl_->coordinator->Submit(command);
 }
 
+void SessionChannel::SubmitPromptAsync(
+    pike::session::SubmitPrompt command,
+    std::move_only_function<void(pike::Status)> on_complete,
+    std::move_only_function<void()> before_admission) {
+  impl_->coordinator->SubmitPromptAsync(
+      std::move(command), std::move(on_complete), std::move(before_admission));
+}
+
+bool SessionChannel::HasPendingSubmission() const noexcept {
+  return impl_->coordinator->HasPendingSubmission();
+}
+
 pike::Result<void> SessionChannel::EnsureFullHistoryLoaded() {
   if (impl_->coordinator == nullptr) {
     return pike::Ok();
@@ -568,13 +580,15 @@ pike::session::ReadModelSubscription SessionChannel::Subscribe(
   return impl_->coordinator->Subscribe(std::move(callback));
 }
 
-pike::Result<void> SessionChannel::SwitchModel(std::string_view model) {
+pike::Result<void> SessionChannel::SwitchModel(
+    std::string_view model, std::optional<pike::ai::ThinkingLevel> thinking) {
   if (impl_->coordinator == nullptr) {
     return pike::Fail(pike::ErrorCode::kInvalidArgument,
                       "no active session attached to SessionChannel");
   }
-  return impl_->coordinator->Submit(pike::session::SessionCommand{
-      pike::session::SwitchModel{.model = std::string{model}}});
+  return impl_->coordinator->Submit(
+      pike::session::SessionCommand{pike::session::SwitchModel{
+          .model = std::string{model}, .thinking = thinking}});
 }
 
 pike::Result<std::optional<SessionChannel::ModelCycleResult>>

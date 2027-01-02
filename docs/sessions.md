@@ -47,7 +47,11 @@ The [Host Protocol's `fork_session`](host-protocol.md#fork-a-session) copies com
 
 Copies inherit context and usage from the records they include. `/session` totals can include other branches. Adding totals across copies can count earlier work twice.
 
-`/compact` summarizes older context for the model while preserving the tree. Switching branches restores recorded model and thinking choices. Explicit launch choices take precedence on initial resume.
+`/compact` summarizes older context for the model while preserving the tree. Pike keeps the current task and unanswered input in the Active Window, including steering and tool results for work in progress. When no safe cut exists, Pike stops before requesting a summary and explains why.
+
+With automatic compaction enabled, Pike can recover from a provider error with `code` set to `context_length_exceeded`. An HTTP 413 alone reports a request that is too large. Error text and token counts cannot trigger overflow recovery. If the model reaches its output limit, Pike preserves the partial reply and usage, skips tool calls and holds pending input. Send a new prompt to continue.
+
+Switching branches restores recorded model and thinking choices. Explicit launch choices take precedence on initial resume.
 
 ## Export, import or delete
 
@@ -72,7 +76,7 @@ Pike checks the SHA-256 of stored bytes on replay. If a blob is missing or its c
 
 ## Recover after an interruption
 
-1. **Review pending input.** During a run, Esc or Ctrl+C in the editor interrupts work and restores queued text. Alt+Up retrieves queued text without interrupting. Check attachments before resubmitting. Input still queued after an interrupt or error does not start a run on its own. A new ordinary prompt releases Held Input in order; `resume_run` never sends Held Input. Inspect the queue and clear unwanted messages before continuing (clearing also discards queued input waiting for a Lifecycle Hook). Switching branches or models requires clearing or submitting pending queued prompts first. Reopening the file cannot recover uncommitted input.
+1. **Review pending input.** During a run, Esc or Ctrl+C in the editor interrupts work and restores queued text. Alt+Up retrieves queued text without interrupting. Check attachments before resubmitting. Input still queued after an interrupt, error or truncated reply does not start a run on its own. A new ordinary prompt releases Held Input in order; `resume_run` never sends Held Input. Inspect the queue and clear unwanted messages before continuing (clearing also discards queued input waiting for a Lifecycle Hook). Switching branches or models requires clearing or submitting pending queued prompts first. Reopening the file cannot recover uncommitted input.
 2. **Check what happened.** Review the branch, changed files and external operations before retrying. Streamed output can precede a commit. Pike saves tool results after the batch finishes. If Pike is killed during a command, even a completed write earlier in the batch can lack a saved result. On the next request, Pike tells the model that each missing result has an unknown outcome and the call may have taken effect. Opening or resuming the session never repeats those calls automatically.
 
    Persisted `tool_result` records carry a typed `effect` (`not_started`, `definitely_no_effect`, `took_effect` or `unknown`, defaulting to `unknown` when absent). Pike preserves the result of an interrupted call and warns the model when its effect is unknown. Workspace `write` and `edit` use [atomic replacement](tools.md#workspace-file-replacement-and-cancellation) as their cancellation boundary. `definitely_no_effect` means the target was not replaced, `took_effect` means it was, and `unknown` after a bounded wait means a late write may still land. Check file bytes before repeating the write. Switching branches cannot undo external effects.

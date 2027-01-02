@@ -4,6 +4,8 @@
 
 A local path can change between submission and replay. Pike reads image and PDF inputs at submission, checks their signatures and size limits, and stores accepted media before recording references. With a data directory, sessions share a private, content-addressed Media Blob Store. Without a durable store, media stays in memory.
 
+[L6 Q119](https://github.com/lanshengzhi/pike/issues/229#issuecomment-8254222313) moves attachment preparation to workers. The Session admits submissions in order after preparation. A slow file can delay the submission reply while the Host answers queries and handles interrupts. An interrupt cancels submissions still awaiting admission. A late read cannot start a Prompt Run or publish a prompt. Workers can finish a content-addressed blob write after cancellation.
+
 Keeping bytes out of prompt history and Read Model updates avoids copying large encoded payloads whenever a client attaches or forks a session. A JSONL export therefore depends on separately available blobs. Pike also collapses identical inputs within a submission by digest, so even differently named copies can yield a single attachment.
 
 Under [L6 Q101](https://github.com/lanshengzhi/pike/issues/229#issuecomment-8254041895), Pike compares the stored bytes with the validated input before reusing a blob and after publishing a new or repaired copy. Each retrieval checks the SHA-256 of the bytes read against the Media Reference, even when the Session already has a Base64 encoding. This adds a bounded read and a hash per retrieved blob. The Context Compiler can share the verified result across references in one request.
@@ -16,7 +18,9 @@ The Context Compiler loads bytes for the Active Window as needed. It can substit
 
 ## Generate
 
-Ordinary [Generate calls](../usage.md) use the Model Runtime directly so a utility request needs no session history or workspace tools. The Resident Daemon can reuse its connections for these calls.
+Ordinary [Generate calls](../usage.md) use the Model Runtime directly so a utility request needs no session history or workspace tools. The Resident Daemon can reuse its connections for these calls. The caller deadline includes loading and validating attachments, including those for `investigate`.
+
+At the output limit, unstructured Generate returns `outcome` set to `truncated` with partial text and any reported usage. An investigation ends immediately and skips schema synthesis. HTTP 413 alone ends the request with an error, preserving the caller's choice of attachments and schema. [L6 Q103–104](https://github.com/lanshengzhi/pike/issues/229#issuecomment-8254041895)
 
 To accommodate provider differences, Pike can currently retry an upstream HTTP 400 bad request without inline media when text is available, or replace native schema parameters with instructions in the prompt. Both fallbacks can occur in one call. Warnings on success tell the caller how the request changed.
 

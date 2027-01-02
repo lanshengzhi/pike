@@ -346,6 +346,8 @@ std::string_view FormatStopReason(pike::ai::FinishReason reason,
       return "aborted";
     case RunOutcome::kError:
       return "error";
+    case RunOutcome::kTruncated:
+      return "length";
     case RunOutcome::kCompleted:
       break;
   }
@@ -478,8 +480,10 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
           [](const UserBashOutputDelta&) {},
           [&](const UserBashFinished&) { next.user_bash.reset(); },
           [&](const BranchSummaryStarted&) { next.summarizing_branch = true; },
-          [&](const BranchSummaryFinished&) {
+          [&](const BranchSummaryFinished& v) {
             next.summarizing_branch = false;
+            if (v.uncommitted_usage)
+              next.uncommitted_summary_usage.push_back(*v.uncommitted_usage);
           },
           [&](const BranchSwitched& v) {
             rm_detail::ApplyBranchSwitched(next, v);
@@ -563,6 +567,7 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
             }
           },
           [&](const SessionReplaced& v) {
+            next.uncommitted_summary_usage.clear();
             next.session_id = v.session_id;
             next.session_timestamp = v.session_timestamp;
             next.session_locator = v.session_locator;
@@ -793,6 +798,9 @@ SessionStats ComputeSessionStats(
     const ReadModelBase& base,
     const std::optional<pike::ai::ModelInfo>& active_model) {
   SessionStats stats;
+  for (const auto& rec : base.uncommitted_summary_usage) {
+    rm_detail::AccumulateStatsUsage(rec.usage, stats, rec.model, active_model);
+  }
   if (active_model) {
     stats.context_window = active_model->context_window;
   }
@@ -1040,6 +1048,13 @@ void ReadModelBroker::Publish(ReadModelPatchPayload payload) {
   if (!notifying_) {
     DrainOutbox();
   }
+}
+
+void ReadModelBroker::PublishBatch(const std::function<void()>& publish) {
+  const bool already_notifying = notifying_;
+  notifying_ = true;
+  publish();
+  if (!already_notifying) DrainOutbox();
 }
 
 void ReadModelBroker::Notify(const ReadModelPatch& patch) {

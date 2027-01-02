@@ -10,6 +10,7 @@
 #include "pike/tools/ToolPipeline.hpp"
 
 #include <sys/types.h>
+#include <time.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -196,15 +197,33 @@ struct DeviceInode {
   bool operator==(const DeviceInode&) const = default;
 };
 
+struct FileTimestamp {
+  time_t seconds{};
+  long nanoseconds{};
+  bool operator==(const FileTimestamp&) const = default;
+};
+
+struct FileVersion {
+  DeviceInode identity{};
+  off_t size{};
+  FileTimestamp mtime{};
+  FileTimestamp ctime{};
+  bool operator==(const FileVersion&) const = default;
+};
+
 // The file a `write`, `edit`, or `edit_many` entry was approved to change.
 struct ApprovedTarget {
+  // Caller-supplied path, used in diagnostics.
+  std::string display_path{};
   std::string resolved_path{};
   // Where the write lands once every symlink in `resolved_path`, including in
   // its parent directories, is followed. Fixed before approval; the write is
   // refused when `resolved_path` leads elsewhere by then.
   std::string write_target{};
-  // Identity at approval time; empty when the file did not exist yet.
-  std::optional<DeviceInode> authorized_identity{};
+  // Empty only when the file was absent at authorization.
+  std::optional<FileVersion> authorized_version{};
+  // Mode from authorization for an existing file, or default creation mode.
+  mode_t file_mode{0644};
 };
 
 struct ValidatedCall {

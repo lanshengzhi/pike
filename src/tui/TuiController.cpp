@@ -6,6 +6,7 @@
 #include "pike/config/ProjectTrust.hpp"
 #include "pike/session/SessionDirectory.hpp"
 #include "pike/support/ImageUtils.hpp"
+#include "pike/support/OffloadPool.hpp"
 #include "pike/support/Overloaded.hpp"
 #include "pike/support/StringUtils.hpp"
 #include "pike/support/Utf8.hpp"
@@ -457,6 +458,8 @@ struct PreparedClipboardImage {
   std::string mime_type{};
   std::optional<pike::ImageDimensions> dims{};
   std::string status_suffix{};
+  std::string digest{};
+  std::string encoded{};
 };
 
 pike::Result<PreparedClipboardImage> PrepareClipboardImage(
@@ -529,6 +532,12 @@ pike::Result<PreparedClipboardImage> PrepareClipboardImage(
       out.status_suffix = note.substr(nl + 1);
     }
   }
+  const std::span<const std::uint8_t> bytes{
+      reinterpret_cast<const std::uint8_t*>(out.bytes.data()),
+      out.bytes.size()};
+  if (auto validated = pike::ValidateMediaBytes(bytes))
+    out.digest = std::move(validated->sha256);
+  out.encoded = pike::Base64Encode(bytes);
   return out;
 }
 
@@ -581,6 +590,7 @@ TuiController::TuiController(pike::frontend::SessionChannel& channel,
     editor_.SetText(options.initial_prompt, kEditorEnd);
     ResetHistoryCursor(history_cursor_, history_);
   }
+  initial_positionals_ = options.initial_positionals;
   for (const std::string& msg : options.initial_messages) {
     pending_initial_messages_.push_back(msg);
   }
@@ -606,11 +616,13 @@ void TuiController::CancelTimersAndOps(bool include_flash) noexcept {
   esc_timer_.Cancel();
   progress_timer_.Cancel();
   interrupt_retry_timer_.Cancel();
+  initial_input_.Cancel();
   initial_msg_timer_.Cancel();
   regular_resize_timer_.Cancel();
 }
 
 void TuiController::ResetClipboardState() noexcept {
+  clipboard_image_.Cancel();
   clipboard_read_in_flight_ = false;
   ++clipboard_paste_generation_;
   ++clipboard_write_generation_;
@@ -855,6 +867,12 @@ void TuiController::HandleTerminalColorReply(std::string_view raw_seq) {
 void TuiController::HandleRunFinished(const pike::session::RunFinished& p) {
   interrupt_retries_ = 0;
   interrupt_retry_timer_.Cancel();
+  if (p.outcome != pike::session::RunOutcome::kCompleted) {
+    initial_input_.Cancel();
+    pending_initial_messages_.clear();
+    pending_initial_attachments_.clear();
+    initial_msg_timer_.Cancel();
+  }
   switch (p.outcome) {
     case pike::session::RunOutcome::kCompleted:
       ClearStatus();
@@ -871,20 +889,16 @@ void TuiController::HandleRunFinished(const pike::session::RunFinished& p) {
       }
       break;
     case pike::session::RunOutcome::kAborted:
-      pending_initial_messages_.clear();
-      pending_initial_attachments_.clear();
-      initial_msg_timer_.Cancel();
-      SetTransientStatus("aborted");
+    case pike::session::RunOutcome::kTruncated:
+      SetTransientStatus(std::string{pike::session::RunOutcomeName(p.outcome)});
       resting_program_status_ = {.state = ProgramStatusState::kIdle};
-      if (!HasTrailingTerminalAssistantRecord(base_, "aborted")) {
+      if (p.outcome == pike::session::RunOutcome::kAborted &&
+          !HasTrailingTerminalAssistantRecord(base_, "aborted")) {
         AddNotice({.kind = TranscriptNotice::Kind::kAborted,
                    .body = p.error_message});
       }
       break;
     case pike::session::RunOutcome::kError:
-      pending_initial_messages_.clear();
-      pending_initial_attachments_.clear();
-      initial_msg_timer_.Cancel();
       SetPersistentStatus(p.error_code + ": " + p.error_message);
       resting_program_status_ = {
           .state = ProgramStatusState::kError,
@@ -902,6 +916,8 @@ void TuiController::HandleRunFinished(const pike::session::RunFinished& p) {
 void TuiController::HandleSessionReplaced(
     const pike::session::SessionReplaced& p) {
   pending_prompt_.clear();
+  initial_input_.Cancel();
+  initial_positionals_.clear();
   pending_initial_messages_.clear();
   pending_initial_attachments_.clear();
   initial_msg_timer_.Cancel();
@@ -1906,77 +1922,10 @@ void TuiController::ClearEditor() {
   overlays_.CloseCompletion();
 }
 
-void TuiController::StageInitialImages() {
-  if (pending_initial_attachments_.empty()) return;
-  auto atts = std::move(pending_initial_attachments_);
-  pending_initial_attachments_.clear();
-  const bool block_images = EffectiveSettings().tui.images.block_images;
-  bool blocked_any = false;
-  for (auto& att : atts) {
-    const std::string mime = att.mime_type.value_or("");
-    const bool is_pdf = (mime == "application/pdf");
-    if (!is_pdf && block_images) {
-      blocked_any = true;
-      continue;
-    }
-    PendingImageMeta meta{};
-    if (!is_pdf) {
-      std::optional<std::string> raw;
-      if (att.data.has_value() && !att.data->empty()) {
-        if (auto dec = pike::Base64Decode(*att.data)) {
-          raw = std::move(*dec);
-        }
-      } else if (att.path.has_value() && !att.path->empty()) {
-        if (auto bytes = pike::ReadMediaFileBounded(
-                *att.path, pike::kMaxImageAttachmentBytes)) {
-          raw = std::move(*bytes);
-        }
-      }
-      if (raw) {
-        meta.byte_size = raw->size();
-        const std::span<const std::uint8_t> bytes{
-            reinterpret_cast<const std::uint8_t*>(raw->data()), raw->size()};
-        if (auto validated = pike::ValidateMediaBytes(bytes);
-            validated.has_value()) {
-          inline_media_blobs_.try_emplace(validated->sha256, *raw);
-        }
-        const std::string eff_mime =
-            !mime.empty()
-                ? mime
-                : pike::DetectSupportedImageMimeType(bytes).value_or("");
-        if (const auto dims = pike::ParseImageDimensions(bytes, eff_mime)) {
-          meta.width = dims->width;
-          meta.height = dims->height;
-        }
-      }
-    }
-    pending_attachments_.push_back(std::move(att));
-    pending_image_meta_.push_back(meta);
-  }
-  if (blocked_any) {
-    SetPersistentStatus(
-        "initial images blocked by settings (tui.images.block_images=true)");
-  }
-}
-
-void TuiController::DispatchNextInitialMessage() {
-  if (pending_initial_messages_.empty()) {
-    if (!pending_initial_attachments_.empty()) {
-      StageInitialImages();
-      Render();
-    }
-    return;
-  }
-  std::string msg = std::move(pending_initial_messages_.front());
-  pending_initial_messages_.pop_front();
-  StageInitialImages();
-  SubmitPromptLine(msg, pike::session::PromptDelivery::kSteer);
-}
-
 void TuiController::StartClipboardPaste() {
   const bool closed = overlays_.IsCompletionOpen();
   overlays_.CloseCompletion();
-  if (clipboard_read_in_flight_) {
+  if (clipboard_read_in_flight_ || clipboard_image_.Active()) {
     if (closed) Render();
     return;
   }
@@ -2002,34 +1951,52 @@ void TuiController::HandleClipboardReadResult(ClipboardPaste result) {
         SetPersistentStatus(
             "clipboard image blocked by settings "
             "(tui.images.block_images=true)");
-      } else if (auto prepared = PrepareClipboardImage(
-                     result.bytes, eff.tui.images.auto_resize);
-                 !prepared.has_value()) {
-        SetPersistentStatus(prepared.error().message);
       } else {
-        const std::span<const std::uint8_t> final_bytes{
-            reinterpret_cast<const std::uint8_t*>(prepared->bytes.data()),
-            prepared->bytes.size()};
-        if (auto validated = pike::ValidateMediaBytes(final_bytes);
-            validated.has_value()) {
-          inline_media_blobs_.try_emplace(validated->sha256, prepared->bytes);
-        }
-        pending_attachments_.push_back(pike::AttachmentInput{
-            .data = pike::Base64Encode(final_bytes),
-            .mime_type = prepared->mime_type,
-            .filename =
-                "clipboard-" + std::to_string(pending_attachments_.size() + 1U),
-        });
-        pending_image_meta_.push_back(
-            {prepared->dims ? prepared->dims->width : 0,
-             prepared->dims ? prepared->dims->height : 0, final_bytes.size()});
-        std::string msg = "attached image #" +
-                          std::to_string(pending_attachments_.size()) + " (" +
-                          prepared->mime_type + ")";
-        if (!prepared->status_suffix.empty()) {
-          msg += " " + prepared->status_suffix;
-        }
-        SetTransientStatus(std::move(msg));
+        const auto weak = lifetime_.Weak();
+        auto& pool = channel_.Offload();
+        clipboard_image_.Start(
+            channel_.Loop(),
+            [&pool, bytes = std::move(result.bytes),
+             resize =
+                 eff.tui.images.auto_resize](pike::CancelToken token) mutable {
+              return pool.RunOwned(
+                  [bytes = std::move(bytes), resize]() {
+                    return PrepareClipboardImage(bytes, resize);
+                  },
+                  token);
+            },
+            [weak](pike::Result<PreparedClipboardImage> prepared) {
+              auto* self = weak.Get();
+              if (!self || self->exit_requested_) return;
+              if (!prepared) {
+                self->SetPersistentStatus(prepared.error().message);
+              } else {
+                const auto size = prepared->bytes.size();
+                if (!prepared->digest.empty()) {
+                  self->inline_media_blobs_.try_emplace(
+                      prepared->digest, std::move(prepared->bytes));
+                }
+                const auto number =
+                    std::to_string(self->pending_attachments_.size() + 1U);
+                self->pending_attachments_.push_back(pike::AttachmentInput{
+                    .data = std::move(prepared->encoded),
+                    .mime_type = prepared->mime_type,
+                    .filename = "clipboard-" + number,
+                });
+                self->pending_image_meta_.push_back(
+                    {prepared->dims ? prepared->dims->width : 0,
+                     prepared->dims ? prepared->dims->height : 0, size});
+                std::string msg = "attached image #" + number + " (" +
+                                  prepared->mime_type + ")";
+                if (!prepared->status_suffix.empty())
+                  msg += " " + prepared->status_suffix;
+                self->SetTransientStatus(std::move(msg));
+              }
+              self->SyncActivity();
+              self->Render();
+            });
+        if (!weak.Alive()) return;
+        SyncActivity();
       }
       return Render();
     case ClipboardPaste::Kind::kText:
@@ -2205,8 +2172,12 @@ void TuiController::UpdateWindowTitle() {
 }
 
 SessionActivity TuiController::Activity() const {
-  return exit_requested_ ? SessionActivity{}
-                         : CurrentActivity(base_, pending_oauth_.has_value());
+  if (exit_requested_) return {};
+  if (initial_input_.Active() || clipboard_image_.Active() ||
+      channel_.HasPendingSubmission()) {
+    return {.kind = SessionActivity::Kind::kRunning, .busy = true};
+  }
+  return CurrentActivity(base_, pending_oauth_.has_value());
 }
 
 void TuiController::SyncToolClocks() {

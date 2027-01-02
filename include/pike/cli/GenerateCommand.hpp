@@ -18,6 +18,10 @@
 #include <tuple>
 #include <vector>
 
+namespace pike {
+class OffloadPool;
+}
+
 namespace pike::cli {
 
 // Optional native JSON Schema wire constraint for `daemon_generate_text` and
@@ -135,6 +139,8 @@ struct GenerateTextResponse {
   std::optional<std::string> response_model{};
   std::optional<GenerateUsageWire> usage{};
   std::vector<std::string> warnings{};
+  // Present when generation ends at the model's output limit.
+  std::optional<std::string> outcome{};
 
   static constexpr auto JsonFields() noexcept {
     using pike::json::Field;
@@ -147,6 +153,7 @@ struct GenerateTextResponse {
         Field("response_model", &T::response_model),
         Field("usage", &T::usage),
         Field("warnings", &T::warnings, {.omit_empty = true}),
+        Field("outcome", &T::outcome),
     };
   }
 
@@ -187,6 +194,8 @@ struct GenerateRuntimeOptions {
   // Optional shared HttpClient on `loop` for opening a runtime or running
   // ephemeral `investigate` mode.
   pike::HttpClient* shared_http_client{nullptr};
+  // A daemon shares its file workers across concurrent Generate requests.
+  pike::OffloadPool* shared_offload_pool{nullptr};
 };
 
 // Converts an internal `pike::Error` into a redacted `{ code, http_status?,
