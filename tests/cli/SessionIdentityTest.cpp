@@ -103,6 +103,18 @@ TEST_CASE(
           pike::session::UserPromptRecord{.text = "survived"}) +
       "\n";
   WriteFile(path, history);
+  SUBCASE("missing required record field") {
+    const auto invalid =
+        history.substr(0, history.find('\n') + 1) +
+        R"({"type":"user","id":"u1","parent_id":null,"timestamp":"2026-01-01T00:00:01.000Z"})"
+        "\n";
+    WriteFile(path, invalid);
+    const auto result = RunPike({"-p", "--session", path, "continue"}, env);
+    CHECK(result.exit_code != 0);
+    CheckHas(result.stderr_text, "line 2");
+    CHECK(ReadFileOrEmpty(path) == invalid);
+    return;
+  }
   SUBCASE("direct path") {
     const auto result = RunPike({"-p", "--session", path, "continue"}, env);
     CHECK(result.exit_code != 0);

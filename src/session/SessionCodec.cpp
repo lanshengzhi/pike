@@ -308,7 +308,8 @@ template <>
 struct JsonStruct<pike::config::SystemPromptSection> {
   static constexpr auto Fields() noexcept {
     using T = pike::config::SystemPromptSection;
-    return std::make_tuple(Field("name", &T::name), Field("text", &T::text));
+    return std::make_tuple(Field("name", &T::name),
+                           Field("text", &T::text, {.required = true}));
   }
 };
 
@@ -382,7 +383,7 @@ struct JsonStruct<pike::session::UserPromptRecord> {
   static constexpr auto Fields() noexcept {
     using T = pike::session::UserPromptRecord;
     return std::make_tuple(
-        Field("text", &T::text),
+        Field("text", &T::text, {.required = true}),
         Field("expanded_text", &T::expanded_text, {.omit_empty = true}),
         Field("invoked_skills", &T::invoked_skills, {.omit_empty = true}),
         Field("template_name", &T::template_name),
@@ -406,7 +407,8 @@ struct JsonStruct<pike::session::AssistantTurnRecord> {
         Field("provider", &T::provider, {.omit_empty = true}),
         Field("model", &T::model, {.omit_empty = true}),
         Field("thinking_level", &T::thinking_level, {.omit_empty = true}),
-        Field("usage", &T::usage), Field("stop_reason", &T::stop_reason),
+        Field("usage", &T::usage),
+        Field("stop_reason", &T::stop_reason, {.required = true}),
         Field("error_message", &T::error_message, {.omit_empty = true}),
         Field("timestamp_ms", &T::timestamp_ms),
         Field("blocks", &T::blocks, {.omit_empty = true}));
@@ -418,8 +420,8 @@ struct JsonStruct<pike::session::ToolExecutionRecord> {
   static constexpr auto Fields() noexcept {
     using T = pike::session::ToolExecutionRecord;
     return std::make_tuple(
-        Field("tool_call_id", &T::tool_call_id),
-        Field("tool_name", &T::tool_name),
+        Field("tool_call_id", &T::tool_call_id, {.required = true}),
+        Field("tool_name", &T::tool_name, {.required = true}),
         Field("arguments_json", &T::arguments_json, {.omit_empty = true}),
         Field("success", &T::success), Field("effect", &T::effect),
         Field("content", &T::content, {.omit_empty = true}),
@@ -439,8 +441,9 @@ struct JsonStruct<pike::session::UserBashRecord> {
   static constexpr auto Fields() noexcept {
     using T = pike::session::UserBashRecord;
     return std::make_tuple(
-        Field("command", &T::command), Field("output", &T::output),
-        Field("exit_code", &T::exit_code), Field("signal", &T::signal),
+        Field("command", &T::command, {.required = true}),
+        Field("output", &T::output), Field("exit_code", &T::exit_code),
+        Field("signal", &T::signal),
         Field("execution_stop", &T::execution_stop),
         Field("incomplete_output", &T::incomplete_output),
         Field("success", &T::success), Field("cancelled", &T::cancelled),
@@ -456,7 +459,8 @@ struct JsonStruct<pike::session::CustomMessageRecord> {
   static constexpr auto Fields() noexcept {
     using T = pike::session::CustomMessageRecord;
     return std::make_tuple(
-        Field("custom_type", &T::custom_type), Field("text", &T::text),
+        Field("custom_type", &T::custom_type, {.required = true}),
+        Field("text", &T::text, {.required = true}),
         Field("content_blocks", &T::content_blocks, {.omit_empty = true}),
         Field("display", &T::display),
         Field("details_json", &T::details_json, {.omit_empty = true}),
@@ -469,7 +473,7 @@ struct JsonStruct<pike::session::ModelChangeRecord> {
   static constexpr auto Fields() noexcept {
     using T = pike::session::ModelChangeRecord;
     return std::make_tuple(Field("provider", &T::provider),
-                           Field("model_id", &T::model_id));
+                           Field("model_id", &T::model_id, {.required = true}));
   }
 };
 
@@ -478,7 +482,7 @@ struct JsonStruct<pike::session::ThinkingLevelChangeRecord> {
   static constexpr auto Fields() noexcept {
     using T = pike::session::ThinkingLevelChangeRecord;
     return std::make_tuple(
-        Field("thinking_level", &T::thinking_level),
+        Field("thinking_level", &T::thinking_level, {.required = true}),
         Field("requested_level", &T::requested_level, {.omit_empty = true}));
   }
 };
@@ -499,7 +503,7 @@ struct JsonStruct<pike::session::BranchSummaryRecord> {
   static constexpr auto Fields() noexcept {
     using T = pike::session::BranchSummaryRecord;
     return std::make_tuple(
-        Field("summary", &T::summary),
+        Field("summary", &T::summary, {.required = true}),
         Field("source_branch_id", &T::source_branch_id, {.omit_empty = true}),
         Field("source_record_id", &T::source_record_id, {.omit_empty = true}),
         Field("details_json", &T::details_json, {.omit_empty = true}),
@@ -513,8 +517,9 @@ template <>
 struct JsonStruct<pike::session::BranchHeadRecord> {
   static constexpr auto Fields() noexcept {
     using T = pike::session::BranchHeadRecord;
-    return std::make_tuple(Field("target_id", &T::target_id,
-                                 {.nullable = true, .emit_null = true}));
+    return std::make_tuple(
+        Field("target_id", &T::target_id,
+              {.required = true, .nullable = true, .emit_null = true}));
   }
 };
 
@@ -523,7 +528,7 @@ struct JsonStruct<pike::session::CompactionBoundaryRecord> {
   static constexpr auto Fields() noexcept {
     using T = pike::session::CompactionBoundaryRecord;
     return std::make_tuple(
-        Field("summary", &T::summary),
+        Field("summary", &T::summary, {.required = true}),
         Field("compacted_record_count", &T::compacted_record_count),
         Field("first_kept_record_id", &T::first_kept_record_id),
         Field("tokens_before", &T::tokens_before),
@@ -538,8 +543,9 @@ template <>
 struct JsonStruct<pike::session::LabelRecord> {
   static constexpr auto Fields() noexcept {
     using T = pike::session::LabelRecord;
-    return std::make_tuple(Field("target_id", &T::target_id),
-                           Field("label", &T::label, {.omit_empty = true}));
+    return std::make_tuple(
+        Field("target_id", &T::target_id, {.required = true}),
+        Field("label", &T::label, {.omit_empty = true}));
   }
 };
 
@@ -555,7 +561,7 @@ template <>
 struct JsonStruct<pike::session::CodemodeStoreRecord> {
   static constexpr auto Fields() noexcept {
     using T = pike::session::CodemodeStoreRecord;
-    return std::make_tuple(Field("writes", &T::writes));
+    return std::make_tuple(Field("writes", &T::writes, {.required = true}));
   }
 };
 
@@ -563,7 +569,8 @@ template <>
 struct JsonStruct<pike::session::ContextHandoffMessage> {
   static constexpr auto Fields() noexcept {
     using T = pike::session::ContextHandoffMessage;
-    return std::make_tuple(Field("role", &T::role), Field("text", &T::text));
+    return std::make_tuple(Field("role", &T::role, {.required = true}),
+                           Field("text", &T::text, {.required = true}));
   }
 };
 
@@ -573,7 +580,7 @@ struct JsonStruct<pike::session::ContextHandoffRecord> {
     using T = pike::session::ContextHandoffRecord;
     return std::make_tuple(
         Field("handoff_id", &T::handoff_id, {.omit_empty = true}),
-        Field("context", &T::context),
+        Field("context", &T::context, {.required = true}),
         Field("messages", &T::messages, {.omit_empty = true}),
         Field("timestamp_ms", &T::timestamp_ms));
   }
@@ -776,7 +783,19 @@ template <typename RecordT>
 std::optional<ConversationRecord> DecodeWireRecord(
     pike::json::View e, std::int64_t fallback_ts_ms) {
   RecordT rec{};
-  if (!pike::json::FromJson(e, rec, kSessionPolicy)) return std::nullopt;
+  auto policy = kSessionPolicy;
+  if constexpr (std::is_same_v<RecordT, ToolExecutionRecord>) {
+    // Older tool results can omit the effect or use an unrecognized value.
+    // Preserve the conservative unknown outcome without defaulting other
+    // fields.
+    if (const auto effect = e.GetString("effect");
+        effect && !pike::ai::ParseToolEffect(*effect)) {
+      policy.include_root_field = [](std::string_view key) {
+        return key != "effect";
+      };
+    }
+  }
+  if (!pike::json::FromJson(e, rec, policy)) return std::nullopt;
   if constexpr (requires { rec.timestamp_ms; }) {
     if (rec.timestamp_ms == 0) {
       rec.timestamp_ms = fallback_ts_ms;
@@ -833,7 +852,8 @@ std::optional<SessionHeader> ParseHeader(pike::json::View e,
   SessionHeader hdr{.version = kCurrentSessionVersion,
                     .cwd = std::string{fallback_cwd}};
   if (!pike::json::FromJson(e, hdr, kSessionPolicy) ||
-      !IsValidSessionId(hdr.id) || hdr.version != kCurrentSessionVersion) {
+      !IsValidSessionId(hdr.id) || hdr.version != kCurrentSessionVersion ||
+      !ParseIsoTimestampMs(hdr.timestamp)) {
     return std::nullopt;
   }
   return hdr;
