@@ -16,6 +16,7 @@
 #include "pike/tools/ExecutionPolicy.hpp"
 #include "pike/tools/McpConfig.hpp"
 #include "pike/tools/McpHost.hpp"
+#include "pike/tools/ToolPipeline.hpp"
 
 #include <chrono>
 #include <cstddef>
@@ -257,6 +258,8 @@ class SessionCoordinator {
     // Optional explicit retry budget override from PIKE_RECOVERY_MAX_RETRIES
     // (takes precedence over config.json retry.max_retries on reload).
     std::optional<std::uint32_t> env_recovery_max_retries{};
+    // Launch time zone for scripts, subject to current credential sources.
+    pike::tools::WorkerTimeZone worker_time_zone{};
     // Optional worker pool used for pure-value background filesystem work
     // (`/reload` / `/trust` resource scanning).
     pike::OffloadPool* offload_pool{nullptr};

@@ -98,6 +98,8 @@ struct McpServerDefinition {
   std::string source_path{};
   // Non-empty when a trusted project mcp.json overrode a user server's policy.
   std::string override_path{};
+  // Environment names used by service headers, OAuth or stdio env values.
+  std::vector<std::string> credential_env{};
 
   [[nodiscard]] const std::string& Name() const noexcept {
     return transport == McpTransport::kStdio ? stdio.name : http.name;

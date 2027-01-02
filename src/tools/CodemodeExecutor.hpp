@@ -18,6 +18,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace pike::tools::codemode {
@@ -40,6 +41,7 @@ struct NestedCallHost {
   using NestedCompletionCallback = std::move_only_function<void(HostReply)>;
   using OperatorWaitObserver = std::function<void(bool waiting)>;
 
+  WorkerTimeZone worker_time_zone{};
   std::vector<CallableToolEntryWire> callable_tools{};
   std::map<std::string, std::string> initial_store{};
   std::optional<WorkspaceEnvWire> workspace_env{};
@@ -80,6 +82,9 @@ class CodemodeExecutor {
   CodemodeExecutor& operator=(CodemodeExecutor&&) = delete;
 
   void UpdateWorkspaceRoot(std::string workspace_root);
+  void SetWorkerCommandForTests(std::vector<std::string> argv) {
+    worker_command_ = std::move(argv);
+  }
   void SetProgressObserver(ToolPipeline::ProgressObserver observer);
   [[nodiscard]] bool HasProgressObserver() const noexcept {
     return static_cast<bool>(progress_observer_);
@@ -103,6 +108,7 @@ class CodemodeExecutor {
   pike::EventLoop& loop_;
   pike::ProcDriver& procs_;
   CodemodeConfig config_{};
+  std::vector<std::string> worker_command_{};
   std::string workspace_root_{};
   std::string artifacts_dir_{};
   ToolPipeline::ProgressObserver progress_observer_{};

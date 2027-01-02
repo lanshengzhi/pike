@@ -748,18 +748,19 @@ bool ApplyChildSandbox(const PreparedSandbox& sb) noexcept {
   _exit(127);
 }
 
-bool BuildChildEnvironment(
-    const std::vector<std::pair<std::string, std::string>>& env_set,
-    const std::vector<std::string>& env_unset,
-    std::vector<std::string>& storage, std::vector<char*>& ptrs) {
-  if (env_set.empty() && env_unset.empty()) {
+bool BuildChildEnvironment(const ProcDriver::SpawnConfig& config,
+                           std::vector<std::string>& storage,
+                           std::vector<char*>& ptrs) {
+  const auto& env_set = config.env_set;
+  const auto& env_unset = config.env_unset;
+  if (config.inherit_environment && env_set.empty() && env_unset.empty()) {
     return false;
   }
   auto matches_key = [](std::string_view entry, std::string_view key) {
     return entry.size() > key.size() && entry.starts_with(key) &&
            entry[key.size()] == '=';
   };
-  if (::environ != nullptr) {
+  if (config.inherit_environment && ::environ != nullptr) {
     for (char** it = ::environ; *it != nullptr; ++it) {
       const std::string_view entry{*it};
       bool drop = false;
@@ -848,8 +849,8 @@ Result<OpId> ProcDriver::Spawn(std::vector<std::string> argv,
 
   std::vector<std::string> env_storage;
   std::vector<char*> envp_ptrs;
-  const bool has_custom_env = BuildChildEnvironment(
-      config.env_set, config.env_unset, env_storage, envp_ptrs);
+  const bool has_custom_env =
+      BuildChildEnvironment(config, env_storage, envp_ptrs);
 
   const pid_t parent_pid = ::getpid();
 

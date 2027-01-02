@@ -401,6 +401,9 @@ pike::Result<std::unique_ptr<SessionChannel>> SessionChannel::OpenInternal(
 
   pike::session::SessionCoordinator::Config session_config{};
   session_config.env_recovery_max_retries = max_retries;
+  if (const char* zone = std::getenv("TZ")) {
+    session_config.worker_time_zone = pike::tools::WorkerTimeZone{zone};
+  }
   session_config.recovery.max_retries =
       max_retries.value_or(initial_resources.settings.merged.retry.max_retries);
   if (!selection.model_key.empty() &&

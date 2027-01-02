@@ -128,9 +128,11 @@ class ProcDriver {
     // ExitReason::kSpawnFailed (`exec_errno` and `spawn_error` carrying
     // kSubprocessFailed with the errno in sys_or_http_code).
     std::optional<std::string> working_directory{};
-    // Environment variable overrides applied to the child's inherited
-    // environment before exec. `env_unset` removes named keys first; `env_set`
-    // then inserts or replaces each (key, value) pair.
+    // Start from the parent environment by default. With inheritance disabled,
+    // env_set is the entire environment, including when it is empty.
+    bool inherit_environment{true};
+    // env_unset removes named keys first. env_set then inserts or replaces
+    // each (key, value) pair.
     std::vector<std::pair<std::string, std::string>> env_set{};
     std::vector<std::string> env_unset{};
     // Optional Linux kernel sandbox (Landlock write allowlist + setrlimit).

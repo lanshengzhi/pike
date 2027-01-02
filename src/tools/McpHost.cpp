@@ -757,35 +757,11 @@ McpServerSnapshot MakeBaseSnapshot(const McpServerDefinition& def) {
   };
 }
 
-bool OAuthConfigEqual(const std::optional<McpOAuthConfig>& a,
-                      const std::optional<McpOAuthConfig>& b) noexcept {
-  return a == b;
-}
-
 bool ServerTransportEqual(const McpServerDefinition& a,
                           const McpServerDefinition& b) noexcept {
   if (a.transport != b.transport || a.enabled != b.enabled) return false;
-  if (a.transport == McpTransport::kStdio) {
-    return a.stdio.name == b.stdio.name && a.stdio.argv == b.stdio.argv &&
-           a.stdio.env == b.stdio.env && a.stdio.cwd == b.stdio.cwd &&
-           a.stdio.initialize_timeout == b.stdio.initialize_timeout &&
-           a.stdio.request_timeout == b.stdio.request_timeout &&
-           a.stdio.max_frame_bytes == b.stdio.max_frame_bytes &&
-           a.stdio.max_stderr_bytes == b.stdio.max_stderr_bytes;
-  }
-  return a.http.name == b.http.name && a.http.url == b.http.url &&
-         a.http.headers == b.http.headers &&
-         a.http.initialize_timeout == b.http.initialize_timeout &&
-         a.http.request_timeout == b.http.request_timeout &&
-         a.http.max_response_bytes == b.http.max_response_bytes &&
-         OAuthConfigEqual(a.http.oauth, b.http.oauth) &&
-         a.http.credential_store_path == b.http.credential_store_path;
-}
-
-bool ServerDefsEqual(const McpServerDefinition& a,
-                     const McpServerDefinition& b) noexcept {
-  return ServerTransportEqual(a, b) && a.exposure == b.exposure &&
-         a.tool_exposure == b.tool_exposure && a.description == b.description;
+  return a.transport == McpTransport::kStdio ? a.stdio == b.stdio
+                                             : a.http == b.http;
 }
 
 struct TopologyToolSig {
@@ -1143,6 +1119,7 @@ struct McpHost::Impl {
 
   void ApplyPolicyOnlyUpdate(ServerEntry& e, const McpServerDefinition& def) {
     e.def.exposure = def.exposure;
+    e.def.credential_env = def.credential_env;
     e.def.tool_exposure = def.tool_exposure;
     e.def.description = def.description;
     e.snapshot.exposure = def.exposure;
@@ -2010,12 +1987,17 @@ struct McpHost::Impl {
           if (ptr->def.enabled) queue_connect(ptr);
           return true;
         }
-        if (ServerDefsEqual(existing->def, def) &&
+        const auto& previous = existing->def;
+        const bool same_transport = ServerTransportEqual(previous, def);
+        if (same_transport && previous.exposure == def.exposure &&
+            previous.credential_env == def.credential_env &&
+            previous.tool_exposure == def.tool_exposure &&
+            previous.description == def.description &&
             (existing->snapshot.state == McpServerState::kConnected ||
-             !existing->def.enabled)) {
+             !previous.enabled)) {
           return false;
         }
-        if (ServerTransportEqual(existing->def, def) &&
+        if (same_transport &&
             existing->snapshot.state == McpServerState::kConnected &&
             existing->client != nullptr && existing->client->Running()) {
           ApplyPolicyOnlyUpdate(*existing, def);
@@ -2308,6 +2290,12 @@ bool McpHost::HasPendingDeclarations() const {
     if (impl_->pipeline->MayDeclareMcpTools(entry->def)) return true;
   }
   return false;
+}
+
+bool McpHost::UsesCredentialEnvironment(std::string_view name) const {
+  return impl_ && std::ranges::any_of(impl_->entries, [&](const auto& entry) {
+           return std::ranges::contains(entry->def.credential_env, name);
+         });
 }
 
 std::size_t McpHost::ServerCount() const noexcept {

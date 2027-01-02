@@ -277,6 +277,7 @@ class McpHost {
   void Stop() noexcept;
 
   [[nodiscard]] bool HasPendingDeclarations() const;
+  [[nodiscard]] bool UsesCredentialEnvironment(std::string_view name) const;
   [[nodiscard]] std::size_t ServerCount() const noexcept;
   [[nodiscard]] std::size_t ToolCount() const noexcept;
   [[nodiscard]] bool HasTools() const noexcept { return ToolCount() > 0; }

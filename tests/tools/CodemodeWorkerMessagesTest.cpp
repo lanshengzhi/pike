@@ -1,5 +1,8 @@
 #include "PropertyTest.hpp"
 #include "TestDsl.hpp"
+#include "TestLauncher.hpp"
+#include "pike/tools/CodemodeWorker.hpp"
+#include "pike/tools/internal/WorkerCommand.hpp"
 #include "pike/tools/internal/WorkerMessageLedger.hpp"
 
 #include <algorithm>
@@ -33,11 +36,18 @@ constexpr std::string_view kComplete =
     R"({"type":"complete","script_stop":"completed","store_writes":{"ok":"1"}})"
     "\n";
 
+void UseScriptedWorker(ToolHarness& h, bool linger = false) {
+  std::vector<std::string> argv{"/proc/self/exe", "--scripted-worker",
+                                h.Path("frames")};
+  if (linger) argv.emplace_back("--linger");
+  pike::tools::SetWorkerCommandForTests(h.pipeline, std::move(argv));
+}
+
 void CheckRejected(std::string frames, bool first_started = false,
                    std::map<std::string, std::string> initial = {}) {
   ToolHarness h;
   h.Write("frames", frames);
-  const ScopedEnv worker{"PIKE_TEST_WORKER_FRAMES", h.Path("frames")};
+  UseScriptedWorker(h);
   const auto result = h.Call("codemode", MakeCodeArgs("return 1", 5000U),
                              "script", {.codemode_store = std::move(initial)});
   CHECK_FALSE(result.success);
@@ -85,7 +95,7 @@ TEST_CASE(
         R"({"type":"tool_call","call_id":1,"name":"mcp__slow__missing","arguments_json":"{}"})"
         "\n" +
             CallFrame(2, "later") + std::string{kComplete});
-    const ScopedEnv worker{"PIKE_TEST_WORKER_FRAMES", h.Path("frames")};
+    UseScriptedWorker(h);
     const auto result = h.Code("return 1", "script", 5000U);
     CHECK(ToolDetails(result).GetString("script_stop") == "worker_failed");
     CHECK_FALSE(std::filesystem::exists(h.Path("later")));
@@ -176,7 +186,7 @@ TEST_CASE(
 TEST_CASE("Codemode Worker output must fit the advertised limits") {
   ToolHarness h{{.codemode = {.worker_max_output_chars = 4U,
                               .worker_max_output_items = 2U}}};
-  const ScopedEnv worker{"PIKE_TEST_WORKER_FRAMES", h.Path("frames")};
+  UseScriptedWorker(h);
   constexpr std::string_view output =
       R"({"type":"output","channel":"text","text":"ab"})"
       "\n";
@@ -205,7 +215,7 @@ TEST_CASE("Codemode Worker applies Store deletions before checking the total") {
       "frames",
       R"({"type":"complete","script_stop":"completed","store_writes":{"ok":"null","a":null}})"
       "\n");
-  const ScopedEnv worker{"PIKE_TEST_WORKER_FRAMES", h.Path("frames")};
+  UseScriptedWorker(h);
   const auto result = h.Call("codemode", MakeCodeArgs("return 1"), "script",
                              {.codemode_store = FullStore()});
   REQUIRE(result.success);
@@ -218,8 +228,7 @@ TEST_CASE("Codemode reaps a Worker that stays alive after completion") {
   using namespace std::chrono_literals;
   ToolHarness h;
   h.Write("frames", kComplete);
-  const ScopedEnv worker{"PIKE_TEST_WORKER_FRAMES", h.Path("frames")};
-  const ScopedEnv linger{"PIKE_TEST_WORKER_LINGER", "1"};
+  UseScriptedWorker(h, true);
   const auto start = std::chrono::steady_clock::now();
   const auto result = h.Code("return 1");
   CHECK(result.success);
@@ -239,13 +248,28 @@ TEST_CASE("Codemode Worker rejects queued work on the first invalid request") {
       "\n" +
           CallFrame(2, "later") + CallFrame(2, "later") +
           std::string{kComplete});
-  const ScopedEnv worker{"PIKE_TEST_WORKER_FRAMES", h.Path("frames")};
+  UseScriptedWorker(h);
   const auto result = h.Code("return 1", "script", 5000U);
   CHECK(started);
   CHECK(ToolDetails(result).GetString("script_stop") == "worker_failed");
   CHECK_FALSE(std::filesystem::exists(h.Path("later")));
   CHECK(result.codemode_store_writes.empty());
 }
+
+#if defined(__x86_64__) || defined(__aarch64__)
+TEST_CASE("Codemode Worker refuses to run when filter installation fails") {
+  if (kAddressSanitizerActive) return;
+  ToolHarness h;
+  pike::tools::SetWorkerCommandForTests(
+      h.pipeline, {TestLauncherBin(), "--deny-pr-set-seccomp", PikeBin(),
+                   std::string{pike::tools::kInternalCodemodeWorkerFlag}});
+  const auto result =
+      h.Code("await tools.write({path: 'effect', content: 'ran'});");
+  CHECK_FALSE(result.success);
+  CHECK(ToolDetails(result).GetString("script_stop") == "worker_failed");
+  CHECK_FALSE(std::filesystem::exists(h.Path("effect")));
+}
+#endif
 
 TEST_CASE("Codemode Worker validates Script Store changes before mutation") {
   ToolHarness h;

@@ -160,6 +160,10 @@ class ProviderCredentialStore {
   std::string credentials_path_{};
 };
 
+// Check template references without reading values or running commands.
+[[nodiscard]] bool ConfigValueReferencesEnv(std::string_view raw_value,
+                                            std::string_view name);
+
 // Resolves a provider secret or header config value synchronously:
 // - Non-command values interpolate `$VAR` / `${VAR}` from the environment
 //   (returning `std::nullopt` if any referenced variable is unset or empty),

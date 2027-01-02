@@ -10,7 +10,7 @@
 
 #include <csignal>
 #include <cstdio>
-#include <cstdlib>
+#include <string_view>
 
 namespace {
 
@@ -41,8 +41,6 @@ void ScrubAmbientEnv() {
       "PIKE_MOCK_MODELS",
       "PIKE_MOCK_ERROR",
       "PIKE_RECOVERY_MAX_RETRIES",
-      "PIKE_TEST_WORKER_FRAMES",
-      "PIKE_TEST_WORKER_LINGER",
       "XDG_CONFIG_HOME",
       "XDG_DATA_HOME",
       "XDG_STATE_HOME",
@@ -63,20 +61,21 @@ const char* CheckScriptPath() noexcept { return PIKE_CHECK_SH_PATH; }
 }  // namespace pike::test
 
 int main(int argc, char** argv) {
-  if (pike::tools::IsCodemodeWorkerInvocation(argc, argv)) {
-    if (const char* path = std::getenv("PIKE_TEST_WORKER_FRAMES")) {
-      const auto frames = pike::ReadFileToString(path);
-      if (!frames) return 1;
-      // Consume the start frame before sending the scripted Worker transcript.
-      int byte = std::getchar();
-      while (byte != '\n' && byte != EOF) byte = std::getchar();
-      if (byte == EOF || !pike::WriteAllFd(STDOUT_FILENO, *frames)) return 1;
-      while (std::getchar() != EOF) {
-      }
-      // A completed Worker can remain alive after the parent closes stdin.
-      if (std::getenv("PIKE_TEST_WORKER_LINGER")) (void)::sleep(3);
-      return 0;
+  if ((argc == 3 || argc == 4) &&
+      std::string_view{argv[1]} == "--scripted-worker") {
+    const auto frames = pike::ReadFileToString(argv[2]);
+    if (!frames) return 1;
+    // Consume the start frame before sending the scripted Worker transcript.
+    int byte = std::getchar();
+    while (byte != '\n' && byte != EOF) byte = std::getchar();
+    if (byte == EOF || !pike::WriteAllFd(STDOUT_FILENO, *frames)) return 1;
+    while (std::getchar() != EOF) {
     }
+    // A completed Worker can remain alive after the parent closes stdin.
+    if (argc == 4 && std::string_view{argv[3]} == "--linger") (void)::sleep(3);
+    return 0;
+  }
+  if (pike::tools::IsCodemodeWorkerInvocation(argc, argv)) {
     return pike::tools::RunCodemodeWorkerProcess();
   }
   ScrubAmbientEnv();

@@ -1407,6 +1407,10 @@ pike::tools::ToolBatchContext SessionCoordinator::Impl::BeginToolBatch() {
       (info->provider == "anthropic" || info->id.starts_with("claude"))) {
     max_image_dim = 1568U;
   }
+  const bool protected_zone =
+      config.worker_time_zone.HasValue() &&
+      (models.Providers().UsesCredentialEnvironment("TZ") ||
+       (mcp && mcp->mcp_host.UsesCredentialEnvironment("TZ")));
   return {
       .bash_session_env = BuildBashSessionEnv(),
       .supports_image_input = info && info->SupportsImageInput(),
@@ -1417,6 +1421,8 @@ pike::tools::ToolBatchContext SessionCoordinator::Impl::BeginToolBatch() {
               : std::nullopt,
       .max_image_dimension = max_image_dim,
       .codemode_store = history.CollectCodemodeStore(),
+      .worker_time_zone = protected_zone ? pike::tools::WorkerTimeZone{}
+                                         : config.worker_time_zone,
   };
 }
 

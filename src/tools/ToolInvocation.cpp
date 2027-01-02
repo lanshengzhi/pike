@@ -1250,6 +1250,7 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
       co_return co_await AwaitOwnedAsyncTool(
           std::move(owner), call.request,
           [&call, parent_id = call.request.id, bash_env = ctx.bash_env,
+           worker_time_zone = ctx.worker_time_zone,
            initial_store = ctx.codemode_store != nullptr
                                ? *ctx.codemode_store
                                : std::map<std::string, std::string>{}](
@@ -1261,6 +1262,7 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
               done(NotStartedCancelledOutcome(call.request));
               return {};
             }
+            host.worker_time_zone = std::move(worker_time_zone);
             return cur.codemode_executor.StartScript(
                 call.request, std::get<detail::CodemodeArgs>(call.args),
                 bash_env.session_id, std::move(host), std::move(done));

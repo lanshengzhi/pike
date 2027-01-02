@@ -2830,6 +2830,27 @@ pike::Result<LoginProviderResult> ModelRuntime::ProviderAdminView::LoginOAuth(
   impl_->BroadcastCatalogUpdated();
   return res;
 }
+bool ModelRuntime::ProviderAdminView::UsesCredentialEnvironment(
+    std::string_view name) const {
+  if (!impl_) return false;
+  const auto references = [name](std::string_view value) {
+    return pike::config::ConfigValueReferencesEnv(value, name);
+  };
+  for (const auto& [provider, route] : impl_->config.providers) {
+    (void)provider;
+    if (route.api_key_env == name || references(route.api_key) ||
+        references(route.stored_api_key) ||
+        std::ranges::any_of(route.extra_headers, [&](const auto& entry) {
+          return references(entry.second);
+        })) {
+      return true;
+    }
+  }
+  return std::ranges::any_of(
+      impl_->config.stored_api_keys,
+      [&](const auto& entry) { return references(entry.second); });
+}
+
 pike::Task<pike::Result<std::string>>
 ModelRuntime::ProviderAdminView::ResolveApiKey(std::string_view name,
                                                pike::CancelToken tok) const {

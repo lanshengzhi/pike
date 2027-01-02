@@ -493,6 +493,9 @@ class ModelRuntime {
     [[nodiscard]] pike::Status SetProject(std::string cwd,
                                           bool project_trusted) const;
 
+    // Does a configured provider use this environment name for a key or header?
+    [[nodiscard]] bool UsesCredentialEnvironment(std::string_view name) const;
+
     // Resolves a static API key for `name` (evaluating `$VAR` and `!command`
     // values asynchronously and rejecting OAuth-only providers).
     [[nodiscard]] pike::Task<pike::Result<std::string>> ResolveApiKey(
