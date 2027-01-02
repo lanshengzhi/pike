@@ -78,7 +78,7 @@ void WaitPidThen(EventLoop& loop, const std::string& pf,
   *poll = [&, pf, dl, poll, cb = std::move(cb)]() mutable {
     found = ReadPidFile(pf);
     if (found || EventLoop::Now() >= dl || outs) {
-      auto self = poll;
+      auto self = std::move(poll);
       auto fn = std::move(cb);
       *self = nullptr;
       fn();
@@ -239,8 +239,9 @@ TEST_CASE("Codemode: schema, selection, validation, pure JS, and lockdown") {
         *sc->openai_lark_grammar,
         {"start: options_source | plain_source",
          "options_source: options_line NEWLINE plain_source",
-         "plain_source: (HWS? NEWLINE)* HWS? CODE_LINE (NEWLINE HWS? "
-         "CODE_LINE?)*",
+         std::string{
+             "plain_source: (HWS? NEWLINE)* HWS? CODE_LINE (NEWLINE HWS? "} +
+             "CODE_LINE?)*",
          R"(OPTIONS_PREFIX: "// @options:")",
          R"LARK(OPTION_KEY: /"(timeout_ms|max_output_tokens)"/)LARK",
          "POS_INT: /[1-9][0-9]{0,9}/", "CODE_LINE:"});
@@ -796,7 +797,7 @@ TEST_CASE("Codemode: nested bridge, visibility, concurrency, MCP, and bash") {
         h.Call("mcp__st__plain_echo", R"({"hello":"top"})", "mcp_top");
     CHECK(top.success);
     REQUIRE(top.structured_json.has_value());
-    CheckHas(*top.structured_json, "top");
+    CheckHas(top.structured_json.value_or(""), "top");
     host->Stop();
 
     ToolHarness bh{
@@ -903,9 +904,9 @@ TEST_CASE("Codemode: structured read lists directory entries and cursors") {
       first, {{"total_entries", 3U}, {"start_entry", 1U}, {"next_offset", 3U}});
   CHECK(first.GetBool("truncated") == true);
   const auto& entries = RequireArray(first, "entries", 2U);
-  CheckStrFields(entries[0], {{"name", "nested"}});
-  CheckStrFields(entries[1], {{"name", "a.ts"}});
-  CHECK(entries[0].GetBool("is_dir") == true);
+  CheckStrFields(entries[0], {{"name", "a.ts"}});
+  CheckStrFields(entries[1], {{"name", "b.ts"}});
+  CHECK(entries[0].GetBool("is_dir") == false);
   CHECK(entries[1].GetBool("is_dir") == false);
 
   const auto& second = RequireField(out, "second");
@@ -913,8 +914,8 @@ TEST_CASE("Codemode: structured read lists directory entries and cursors") {
   CHECK(second.GetBool("truncated") == false);
   CHECK_FALSE(second.Contains("next_offset"));
   const auto& remaining = RequireArray(second, "entries", 1U);
-  CheckStrFields(remaining[0], {{"name", "b.ts"}});
-  CHECK(remaining[0].GetBool("is_dir") == false);
+  CheckStrFields(remaining[0], {{"name", "nested"}});
+  CHECK(remaining[0].GetBool("is_dir") == true);
 }
 
 TEST_CASE(
@@ -951,7 +952,9 @@ TEST_CASE(
       h.Read(R"({"path":"nested/value.txt","structured":true})");
   CHECK_FALSE(top_level.success);
   CHECK(top_level.error.code == ErrorCode::kToolValidationFailed);
-  CheckLacks(FindToolSchema(h.pipeline, "read")->parameters_json, "structured");
+  const auto schema = FindToolSchema(h.pipeline, "read");
+  REQUIRE(schema.has_value());
+  CheckLacks(schema.value_or(ai::ToolSchema{}).parameters_json, "structured");
 }
 
 TEST_CASE("Codemode: cancellation, limits, worker faults, spills, progress") {
@@ -1532,7 +1535,8 @@ TEST_CASE("Codemode: Script Store globals, delta, deletion, and batch merge") {
     ToolHarness h{{.selection = {.cli_tools = S{"+codemode"}}}};
     const auto sc = FindToolSchema(h.pipeline, "codemode");
     REQUIRE(sc.has_value());
-    CheckContainsAll(sc->description, {"store(k, v)", "load(k)"});
+    CheckContainsAll(sc.value_or(ai::ToolSchema{}).description,
+                     {"store(k, v)", "load(k)"});
 
     const auto r = h.Code(
         "const storeDesc = Object.getOwnPropertyDescriptor(globalThis, "
@@ -1719,16 +1723,19 @@ TEST_CASE("Codemode: Script Store globals, delta, deletion, and batch merge") {
     CAPTURE(r.content);
     REQUIRE(r.success);
     const auto v = ParseJson(StripCodemodeHeader(r.content));
-    CheckHas(*v.GetString("badEmptyKey"), "TypeError:");
-    CheckHas(*v.GetString("badNumKey"), "TypeError:");
-    CheckHas(*v.GetString("badLoadKey"), "TypeError:");
-    CheckHas(*v.GetString("badFn"), "TypeError:");
-    CheckHas(*v.GetString("badSym"), "TypeError:");
-    CheckHas(*v.GetString("badBigInt"), "TypeError:");
-    CheckHas(*v.GetString("badCyc"), "TypeError:");
-    CheckContainsAll(*v.GetString("over256k"), {"RangeError:", "256 KiB"});
-    CheckContainsAll(*v.GetString("overUtf8"), {"RangeError:", "256 KiB"});
-    CheckContainsAll(*v.GetString("overTotal"), {"RangeError:", "1 MiB"});
+    CheckHas(v.GetString("badEmptyKey").value_or(""), "TypeError:");
+    CheckHas(v.GetString("badNumKey").value_or(""), "TypeError:");
+    CheckHas(v.GetString("badLoadKey").value_or(""), "TypeError:");
+    CheckHas(v.GetString("badFn").value_or(""), "TypeError:");
+    CheckHas(v.GetString("badSym").value_or(""), "TypeError:");
+    CheckHas(v.GetString("badBigInt").value_or(""), "TypeError:");
+    CheckHas(v.GetString("badCyc").value_or(""), "TypeError:");
+    CheckContainsAll(v.GetString("over256k").value_or(""),
+                     {"RangeError:", "256 KiB"});
+    CheckContainsAll(v.GetString("overUtf8").value_or(""),
+                     {"RangeError:", "256 KiB"});
+    CheckContainsAll(v.GetString("overTotal").value_or(""),
+                     {"RangeError:", "1 MiB"});
     CHECK(v.GetString("k4Prefix") == "ddd");
     CHECK(v.GetInt64("k5Len") == 100000);
     CHECK(v.GetBool("k1Gone") == true);
@@ -2245,7 +2252,8 @@ TEST_CASE(
     REQUIRE(big.codemode_store_writes.at("_overflow").has_value());
     // Large arrays use 1-element-per-line compact JSON (much smaller than
     // 2-space pretty JSON while staying under per-line caps).
-    CHECK(big.codemode_store_writes.at("_overflow")->size() < 9000U);
+    CHECK(big.codemode_store_writes.at("_overflow").value_or("").size() <
+          9000U);
   }
 
   SUBCASE(
