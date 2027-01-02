@@ -193,9 +193,16 @@ TEST_CASE("Hooks daemon: daemon_open_session and daemon_attach hooks drift") {
     };
   };
 
+  SUBCASE("conflicting hook options fail at open") {
+    const auto result = rig.Call("o0", "daemon_open_session", "k-conflict",
+                                 spec_with(true, p1));
+    CHECK(result.GetBool("success") == false);
+    CHECK(result.GetString("error_code") == "invalid_argument");
+  }
+
   SUBCASE("identical reuse succeeds; no_hooks drift fails invalid_argument") {
     const auto r1 =
-        rig.Call("o1", "daemon_open_session", "k-open", spec_with(true, p1));
+        rig.Call("o1", "daemon_open_session", "k-open", spec_with(true, ""));
     REQUIRE(r1.GetBool("success") == true);
     CHECK(r1.GetString("command").value_or("") == "daemon_open_session");
     const auto data1 = JsonPath(r1, "data");
@@ -203,12 +210,12 @@ TEST_CASE("Hooks daemon: daemon_open_session and daemon_attach hooks drift") {
     CHECK(data1.GetBool("reused") == false);
 
     const auto r2 =
-        rig.Call("o2", "daemon_open_session", "k-open", spec_with(true, p1));
+        rig.Call("o2", "daemon_open_session", "k-open", spec_with(true, ""));
     REQUIRE(r2.GetBool("success") == true);
     CHECK(JsonPath(r2, "data").GetBool("reused") == true);
 
     const auto drift =
-        rig.Call("o3", "daemon_open_session", "k-open", spec_with(false, p1));
+        rig.Call("o3", "daemon_open_session", "k-open", spec_with(false, ""));
     CHECK(drift.GetBool("success") == false);
     CHECK(drift.GetString("error_code") == "invalid_argument");
     CheckHas(drift.GetString("error").value_or(""), "no_hooks");
@@ -247,7 +254,7 @@ TEST_CASE("Hooks daemon: daemon_open_session and daemon_attach hooks drift") {
     REQUIRE(r1.GetBool("success") == true);
 
     const auto d1 =
-        rig.Call("a1", "daemon_attach", "k-att", spec_with(true, p1));
+        rig.Call("a1", "daemon_attach", "k-att", spec_with(true, ""));
     CHECK(d1.GetBool("success") == false);
     CHECK(d1.GetString("error_code") == "invalid_argument");
 
@@ -263,7 +270,7 @@ TEST_CASE("Hooks daemon: daemon_open_session and daemon_attach hooks drift") {
     REQUIRE(ok.GetBool("success") == true);
   }
 
-  SUBCASE("open fail-fast on bad explicit path, no_hooks precedence wins") {
+  SUBCASE("bad explicit paths and conflicting options fail at open") {
     const std::string missing = rig.cli.Root() + "/absent-hooks.json";
     const auto bad = rig.Call("ob", "daemon_open_session", "k-bad",
                               spec_with(false, missing));
@@ -273,7 +280,8 @@ TEST_CASE("Hooks daemon: daemon_open_session and daemon_attach hooks drift") {
     const auto prec = rig.Call("op", "daemon_open_session", "k-prec",
                                spec_with(true, missing));
     CAPTURE(prec.GetString("error").value_or(""));
-    CHECK(prec.GetBool("success") == true);
+    CHECK(prec.GetBool("success") == false);
+    CHECK(prec.GetString("error_code") == "invalid_argument");
   }
 }
 

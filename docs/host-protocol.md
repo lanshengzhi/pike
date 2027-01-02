@@ -206,7 +206,7 @@ Set `session_spec.disabled_skills` initially. `set_disabled_skills` takes and re
 
 ## Session Settings
 
-Read effective settings from the snapshot. `session_settings_changed` carries only changed fields in one patch. `branch_switched` and `session_replaced` carry the model and thinking level they restore. `resources_reloaded` reports resource changes. Use `reload_resources` to reread files.
+Read effective settings from the snapshot. `session_settings_changed` carries only changed fields in one patch. `branch_switched` and `session_replaced` carry the model and thinking level they restore. `resources_reloaded` reports resource changes. Use `reload_resources` to reread files. The response reports validation of the candidate. Invalid Hook configuration returns an error and retains the previous authorized checks. A successful publication produces `resources_reloaded`.
 
 - `get_available_models` returns `models` with `key`, `id`, `provider`, `name`, `context_window`, `max_output_tokens`, `supports_reasoning` and `reasoning_levels`, plus `active_provider` and `active_model`. When idle, use `switch_model` with `model` or `cycle_model` with optional `backward`.
 - `get_available_thinking_levels` returns `levels` and `active_thinking_level`. Use `set_thinking_level` with `level` or `cycle_thinking_level`. Pike clamps `thinking_level` to the active model. A `thinking_level_change` record can preserve a different `requested_level` for a later model.

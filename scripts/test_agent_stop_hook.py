@@ -148,6 +148,16 @@ class AgentStopHookTest(unittest.TestCase):
         self.assert_not_run(output, 'exceeded 0.5 s')
         self.assertFalse((self.root / 'build' / 'agent_stop_hook.passed').exists())
 
+    def test_pike_reports_unavailable_verification_as_a_failed_check(self):
+        self.write('src/a.cpp', 'int b;\n')
+        shutil.rmtree(self.root / 'build')
+        result = subprocess.run([str(self.root / 'scripts' / SCRIPT.name)],
+                                input=json.dumps({'event': 'stop', 'stop_hook_active': False}),
+                                env=self.env, capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('no existing build', result.stderr)
+        self.assertEqual(result.stdout, '')
+
     def test_no_build_directory(self):
         self.write('src/a.cpp', 'int b;\n')
         shutil.rmtree(self.root / 'build')

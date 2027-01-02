@@ -136,7 +136,6 @@ TEST_CASE("HookRunner: protocol exit 0 pass, JSON decisions, and trust fold") {
         dir.Path(), "nodec.sh", "echo '{\"reason\":\"only reason\"}'\n");
 
     auto h1 = MakeHook(allow_u, "u-allow", HookSource::kUser);
-    h1.status_message = "checking safety";
     auto h2 = MakeHook(ask_u, "u-ask", HookSource::kUser);
     auto h3 = MakeHook(deny_u, "u-deny", HookSource::kUser);
     auto h4 = MakeHook(pass_explicit, "u-pass", HookSource::kUser);
@@ -161,7 +160,7 @@ TEST_CASE("HookRunner: protocol exit 0 pass, JSON decisions, and trust fold") {
     CHECK(log.completed[0].status == "completed");
     CHECK(log.completed[2].status == "blocked");
     CHECK(log.completed[0].tool_call_id == "tc-42");
-    CHECK(log.completed[0].status_message == "checking safety");
+    CHECK(log.completed[0].status_message.empty());
     CHECK(pike::test::HookHasEntry(log.completed[0].entries, "system_message",
                                    "auto-approved"));
     CHECK(pike::test::HookHasEntry(log.completed[2].entries, "feedback",
@@ -214,32 +213,19 @@ TEST_CASE("HookRunner: protocol exit 0 pass, JSON decisions, and trust fold") {
     CHECK_FALSE(s.outcomes[0].name.empty());
   }
 
-  SUBCASE(
-      "exit 0 decodes additional_context, updated_arguments, updated_output "
-      "types") {
-    auto ok = pike::test::WriteHookTestScript(
-        dir.Path(), "okfields.sh",
-        "echo '{\"additional_context\":\"ctx\",\"updated_arguments\":"
-        "{\"command\":\"ls\"},\"updated_output\":\"new out\"}'\n");
-    auto s = RunSync(
-        loop, runner,
-        BaseRequest(HookEventKind::kPreToolUse, {MakeHook(ok)}, dir.Path()));
+  SUBCASE("exit 0 decodes event-specific updates") {
+    auto script = pike::test::WriteHookTestScript(
+        dir.Path(), "updates.sh",
+        "echo '{\"additional_context\":\"ctx\",\"updated_output\":\"new "
+        "out\"}'\n");
+    auto s = RunSync(loop, runner,
+                     BaseRequest(HookEventKind::kPostToolUse,
+                                 {MakeHook(script)}, dir.Path()));
     REQUIRE(s.outcomes.size() == 1U);
-    CHECK_FALSE(s.outcomes[0].hook_error);
     CHECK(s.outcomes[0].additional_context == "ctx");
-    REQUIRE(s.outcomes[0].updated_arguments_json.has_value());
-    CHECK(s.outcomes[0].updated_arguments_json->find("\"ls\"") !=
-          std::string::npos);
     REQUIRE(s.outcomes[0].updated_output.has_value());
     CHECK(*s.outcomes[0].updated_output == "new out");
   }
-}
-
-TEST_CASE("HookRunner: stdin wire fields, environment isolation, and pipes") {
-  using namespace hook_runner_test;
-  EventLoop loop;
-  TempDir dir;
-  HookRunner runner{loop};
 
   SUBCASE("stdin common/tool fields and PIKE_* environment are exact") {
     const std::string dump_path = dir.Path() + "/dump.json";
@@ -475,8 +461,8 @@ TEST_CASE("HookRunner: exit 2 shorthand, hook_error, and on_error policies") {
                                  {MakeHook(ex2_blank)}, dir.Path()));
     REQUIRE(s.outcomes.size() == 1U);
     CHECK(s.outcomes[0].hook_error);
-    CHECK(s.outcomes[0].decision == HookDecision::kPass);  // default warn
-    CHECK(s.outcomes[0].error_warned);
+    CHECK(s.outcomes[0].decision == HookDecision::kDeny);
+    CHECK_FALSE(s.outcomes[0].error_warned);
   }
 
   SUBCASE("a lost pre-tool status blocks even with the default policy") {
@@ -506,7 +492,7 @@ TEST_CASE("HookRunner: exit 2 shorthand, hook_error, and on_error policies") {
     for (const auto& o : s.outcomes) {
       CHECK(o.hook_error);
       CHECK_FALSE(o.cancelled);
-      CHECK(o.decision == HookDecision::kPass);
+      CHECK(o.decision == HookDecision::kDeny);
       CHECK(o.error_detail.find("timed out") == std::string::npos);
     }
   }
@@ -548,63 +534,23 @@ TEST_CASE("HookRunner: exit 2 shorthand, hook_error, and on_error policies") {
     for (std::size_t i = 0; i < s.outcomes.size(); ++i) {
       CAPTURE(i);
       CHECK(s.outcomes[i].hook_error);
-      CHECK(s.outcomes[i].decision == HookDecision::kPass);
-      CHECK(s.outcomes[i].error_warned);
+      CHECK(s.outcomes[i].decision == HookDecision::kDeny);
+      CHECK_FALSE(s.outcomes[i].error_warned);
       CHECK_FALSE(s.outcomes[i].error_detail.empty());
       CHECK(log.completed[i].status == "failed");
-      CHECK(pike::test::HookHasEntry(log.completed[i].entries, "warning"));
+      CHECK(pike::test::HookHasEntry(log.completed[i].entries, "error"));
     }
   }
 
-  SUBCASE("on_error warn, ignore, and deny map hook errors distinctly") {
+  SUBCASE("pre-tool failure blocks even with a warning policy") {
     auto bad =
-        pike::test::WriteHookTestScript(dir.Path(), "bad.sh", "echo broken\n");
-    auto pass_marker = pike::test::WriteHookTestScript(
-        dir.Path(), "after.sh",
-        "touch \"$MARK\"\necho '{\"decision\":\"ask\"}'\n");
-
-    // warn: continues to next hook, emits warning entry.
-    {
-      ProgressLog log;
-      log.Attach(runner);
-      auto w = MakeHook(bad, "w-bad");
-      w.on_error = HookErrorPolicy::kWarn;
-      auto after = MakeHook(pass_marker, "after");
-      after.env["MARK"] = dir.Path() + "/warn_mark";
-      auto s = RunSync(
-          loop, runner,
-          BaseRequest(HookEventKind::kPreToolUse, {w, after}, dir.Path()));
-      REQUIRE(s.outcomes.size() == 2U);
-      CHECK(s.outcomes[0].decision == HookDecision::kPass);
-      CHECK(s.outcomes[1].decision == HookDecision::kAsk);
-      REQUIRE(log.completed.size() == 2U);
-      CHECK(log.completed[0].status == "failed");
-      CHECK(pike::test::HookHasEntry(log.completed[0].entries, "warning"));
-    }
-
-    // ignore: continues silently with failed status and no warning entry.
-    {
-      ProgressLog log;
-      log.Attach(runner);
-      auto ig = MakeHook(bad, "ig-bad");
-      ig.on_error = HookErrorPolicy::kIgnore;
-      auto after = MakeHook(pass_marker, "after");
-      after.env["MARK"] = dir.Path() + "/ignore_mark";
-      auto s = RunSync(
-          loop, runner,
-          BaseRequest(HookEventKind::kPreToolUse, {ig, after}, dir.Path()));
-      REQUIRE(s.outcomes.size() == 2U);
-      CHECK(s.outcomes[0].decision == HookDecision::kPass);
-      CHECK(s.outcomes[1].decision == HookDecision::kAsk);
-      REQUIRE(log.completed.size() == 2U);
-      CHECK(log.completed[0].status == "failed");
-      CHECK(log.completed[0].entries.empty());
-    }
-
+        pike::test::WriteHookTestScript(dir.Path(), "bad.sh", "exit 1\n");
+    auto pass_marker = pike::test::WriteHookTestScript(dir.Path(), "after.sh",
+                                                       "touch \"$MARK\"\n");
     // deny: fail-closed -> kDeny and caller short-circuit stops later hooks.
     {
       auto dn = MakeHook(bad, "dn-bad");
-      dn.on_error = HookErrorPolicy::kDeny;
+      dn.on_error = HookErrorPolicy::kWarn;
       auto after = MakeHook(pass_marker, "after");
       const std::string deny_mark = dir.Path() + "/deny_mark";
       after.env["MARK"] = deny_mark;
@@ -773,8 +719,8 @@ TEST_CASE(
                                                               t0)
             .count();
     REQUIRE(s.outcomes.size() == 1U);
-    CHECK_FALSE(s.outcomes[0].hook_error);
-    CHECK(s.outcomes[0].decision == HookDecision::kPass);
+    CHECK(s.outcomes[0].hook_error);
+    CHECK(s.outcomes[0].decision == HookDecision::kDeny);
     CHECK(elapsed_ms < 4000);
     const auto pid = ReadPidFile(pid_file);
     REQUIRE(pid.has_value());
@@ -871,7 +817,7 @@ TEST_CASE("HookRunner: matcher, short-circuit, depth guard, and liveness") {
         dir.Path(), "edit_hook.sh",
         "touch \"" + marker + "\"\necho '{\"decision\":\"deny\"}'\n");
     auto def = MakeHook(script);
-    def.matcher = "edit";
+    def.match = {"edit"};
     auto m = pike::config::HookMatcher::Compile("edit");
     REQUIRE(m.has_value());
     def.compiled_matcher = *m;
@@ -916,7 +862,7 @@ TEST_CASE("HookRunner: matcher, short-circuit, depth guard, and liveness") {
     CHECK_FALSE(std::filesystem::exists(m2, ec));
   }
 
-  SUBCASE("PIKE_HOOK_DEPTH >= 1 skips all hooks without patches or spawns") {
+  SUBCASE("PIKE_HOOK_DEPTH >= 1 denies recursive execution") {
     HookRunner runner{loop};
     ProgressLog log;
     log.Attach(runner);
@@ -924,14 +870,14 @@ TEST_CASE("HookRunner: matcher, short-circuit, depth guard, and liveness") {
     auto script = pike::test::WriteHookTestScript(dir.Path(), "depth.sh",
                                                   "touch \"" + marker + "\"\n");
     pike::test::ScopedEnv depth_env{"PIKE_HOOK_DEPTH", "1"};
-    CHECK(HookRunner::HooksDisabledByDepth());
     auto req =
         BaseRequest(HookEventKind::kPreToolUse, {MakeHook(script)}, dir.Path());
     auto s = RunSync(loop, runner, std::move(req));
     CHECK_FALSE(s.cancelled);
-    CHECK(s.outcomes.empty());
-    CHECK(log.started.empty());
-    CHECK(log.completed.empty());
+    REQUIRE(s.outcomes.size() == 1U);
+    CHECK(s.outcomes[0].decision == HookDecision::kDeny);
+    CHECK(log.started.size() == 1U);
+    CHECK(log.completed.size() == 1U);
     std::error_code ec;
     CHECK_FALSE(std::filesystem::exists(marker, ec));
   }
@@ -940,7 +886,6 @@ TEST_CASE("HookRunner: matcher, short-circuit, depth guard, and liveness") {
       "invalid inherited PIKE_HOOK_DEPTH treated as zero and child gets 1") {
     HookRunner runner{loop};
     pike::test::ScopedEnv depth_env{"PIKE_HOOK_DEPTH", "garbage"};
-    CHECK_FALSE(HookRunner::HooksDisabledByDepth());
     auto script = pike::test::WriteHookTestScript(
         dir.Path(), "depth_val.sh",
         "echo '{\"decision\":\"pass\",\"reason\":\"'\"$PIKE_HOOK_DEPTH\""

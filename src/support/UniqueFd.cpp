@@ -6,7 +6,8 @@
 
 namespace pike {
 
-Result<std::string> ReadFileToString(const std::string& path) {
+Result<std::string> ReadFileToString(const std::string& path,
+                                     std::size_t max_bytes) {
   UniqueFile file = OpenFile(path.c_str(), "rb");
   if (file == nullptr) {
     const int err = errno;
@@ -20,6 +21,9 @@ Result<std::string> ReadFileToString(const std::string& path) {
   while (true) {
     const std::size_t n =
         std::fread(buffer.data(), 1, buffer.size(), file.get());
+    if (n > max_bytes - content.size()) {
+      return Fail(ErrorCode::kInvalidArgument, "file exceeds size limit");
+    }
     if (n > 0) {
       content.append(buffer.data(), n);
     }

@@ -582,15 +582,13 @@ pike::Task<ToolOutcome> RunMultiFileWork(
     pike::CancelToken token, WorkFn work, bool is_read_only,
     std::vector<std::string>* deferred_observed = nullptr) {
   pike::Result<detail::MultiFileOutcome> done{};
-  if (is_read_only) {
-    done = pool == nullptr
-               ? work()
-               : co_await pool->Run(std::move(work), std::move(token));
+  if (pool == nullptr) {
+    done = work();
+  } else if (is_read_only) {
+    done = co_await pool->Run(std::move(work), std::move(token));
   } else {
-    done = pool == nullptr
-               ? work()
-               : co_await pool->RunSettled(std::move(work), token,
-                                           kPublicationSettleTimeout);
+    done = co_await pool->RunSettled(std::move(work), token,
+                                     kPublicationSettleTimeout);
   }
   if (!done.has_value()) {
     if (!is_read_only) {

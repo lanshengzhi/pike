@@ -2827,6 +2827,15 @@ struct HostSessionEndpoint::Impl {
                                   std::string_view params_json, bool& handled) {
     handled = true;
     const auto weak = lifetime.Weak();
+    const auto reply = [weak, id = env.id, command = std::string{cmd}](
+                           const pike::Status& status) {
+      auto* self = weak.Get();
+      if (!self) return;
+      if (status)
+        self->SendOk(id, command);
+      else
+        self->SendError(id, command, status.error());
+    };
 
     if (cmd == "manage_mcp") {
       host_wire::ManageMcpParamsWire p{};
@@ -2847,12 +2856,7 @@ struct HostSessionEndpoint::Impl {
               .server = std::move(p.server),
               .exposure = std::move(p.exposure),
           }});
-      if (!weak.Alive()) return;
-      if (!st.has_value()) {
-        SendError(env.id, cmd, st.error());
-        return;
-      }
-      SendOk(env.id, cmd);
+      reply(st);
       return;
     }
 
@@ -2876,24 +2880,14 @@ struct HostSessionEndpoint::Impl {
       }
       const auto st = channel.Submit(pike::session::SessionCommand{
           pike::session::SetProjectTrust{.action = *act}});
-      if (!weak.Alive()) return;
-      if (!st.has_value()) {
-        SendError(env.id, cmd, st.error());
-        return;
-      }
-      SendOk(env.id, cmd);
+      reply(st);
       return;
     }
 
     if (cmd == "reload_resources") {
-      const auto st = channel.Submit(
-          pike::session::SessionCommand{pike::session::ReloadResources{}});
-      if (!weak.Alive()) return;
-      if (!st.has_value()) {
-        SendError(env.id, cmd, st.error());
-        return;
-      }
-      SendOk(env.id, cmd);
+      const auto st = channel.Submit(pike::session::SessionCommand{
+          pike::session::ReloadResources{.on_validated = reply}});
+      if (!st) reply(st);
       return;
     }
     handled = false;

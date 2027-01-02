@@ -56,22 +56,18 @@ using pike::tools::ToolPipeline;
 
 std::string MakeHookJson(std::string_view name, const std::string& script,
                          std::string_view matcher, bool async_flag,
-                         std::uint64_t timeout_ms,
-                         std::string_view on_error = {},
-                         std::string_view status_message = {}) {
+                         std::uint64_t timeout_ms, std::string_view = {},
+                         std::string_view = {}) {
   pike::json::Writer w;
   w.BeginObject();
   w.Field("name", std::string{name});
-  if (!matcher.empty()) w.Field("matcher", std::string{matcher});
+  if (!matcher.empty())
+    w.StrArrayField("match", std::vector<std::string>{std::string{matcher}});
   w.BeginArray("command");
   w.Elem(script);
   w.EndArray();
   w.Field("async", async_flag);
   w.Field("timeout_ms", timeout_ms);
-  if (!on_error.empty()) w.Field("on_error", std::string{on_error});
-  if (!status_message.empty()) {
-    w.Field("status_message", std::string{status_message});
-  }
   w.EndObject();
   return w.Finish();
 }
@@ -232,7 +228,7 @@ TEST_CASE(
   }
   const HookStarted* as = FindStarted(started, "slow-audit");
   REQUIRE(as != nullptr);
-  CHECK(as->status_message == "background audit");
+  CHECK(as->status_message.empty());
   CHECK(FindCompleted(completed, "slow-audit") == nullptr);
 
   // After turn settle, async hook finishes and emits paired HookCompleted.
@@ -281,18 +277,11 @@ TEST_CASE(
       "cat >/dev/null\necho 'exit2 block attempt' >&2\nexit 2\n");
   const std::string s_warn = pike::test::WriteHookTestScript(
       rig.root.Path(), "warn.sh", "cat >/dev/null\necho oops >&2\nexit 1\n");
-  const std::string s_ignore = pike::test::WriteHookTestScript(
-      rig.root.Path(), "ignore.sh", "cat >/dev/null\nexit 3\n");
-  const std::string s_err_deny = pike::test::WriteHookTestScript(
-      rig.root.Path(), "err_deny.sh", "cat >/dev/null\nexit 7\n");
-
   rig.WriteUserHooks(
       {MakeHookJson("async-deny", s_decide, "bash", true, 5000),
        MakeHookJson("async-ask", s_ask, "bash", true, 5000),
        MakeHookJson("async-ex2", s_ex2, "bash", true, 5000),
        MakeHookJson("async-warn", s_warn, "bash", true, 5000, "warn"),
-       MakeHookJson("async-ignore", s_ignore, "bash", true, 5000, "ignore"),
-       MakeHookJson("async-err-deny", s_err_deny, "bash", true, 5000, "deny"),
        MakeHookJson("sync-pass",
                     pike::test::WriteHookTestScript(
                         rig.root.Path(), "sync_pass.sh",
@@ -322,9 +311,8 @@ TEST_CASE(
   CHECK(rig.C().Snapshot().pending_interactions.empty());
 
   // Wait until all async hooks completed (some may finish after turn settle).
-  const std::array<std::string_view, 6> async_names{
-      "async-deny", "async-ask",    "async-ex2",
-      "async-warn", "async-ignore", "async-err-deny"};
+  const std::array<std::string_view, 4> async_names{"async-deny", "async-ask",
+                                                    "async-ex2", "async-warn"};
   REQUIRE(PumpUntil(
       rig.loop,
       [&] {
@@ -339,38 +327,25 @@ TEST_CASE(
   const auto* c_ask = FindCompleted(completed, "async-ask");
   const auto* c_ex2 = FindCompleted(completed, "async-ex2");
   const auto* c_warn = FindCompleted(completed, "async-warn");
-  const auto* c_ignore = FindCompleted(completed, "async-ignore");
   REQUIRE(c_deny != nullptr);
   REQUIRE(c_ask != nullptr);
   REQUIRE(c_ex2 != nullptr);
   REQUIRE(c_warn != nullptr);
-  REQUIRE(c_ignore != nullptr);
 
-  CHECK(c_deny->status == "completed");
-  CHECK(pike::test::HookHasEntry(c_deny->entries, "system_message",
-                                 "async notice ok"));
+  CHECK(c_deny->status == "failed");
+  CHECK(pike::test::HookHasEntry(c_deny->entries, "warning"));
   CHECK_FALSE(pike::test::HookAnyEntryKind(c_deny->entries, "context"));
   CHECK_FALSE(pike::test::HookAnyEntryKind(c_deny->entries, "feedback"));
 
-  CHECK(c_ask->status == "completed");
+  CHECK(c_ask->status == "failed");
   CHECK_FALSE(pike::test::HookAnyEntryKind(c_ask->entries, "feedback"));
 
-  CHECK(c_ex2->status == "completed");
+  CHECK(c_ex2->status == "failed");
   CHECK_FALSE(pike::test::HookAnyEntryKind(c_ex2->entries, "feedback"));
   CHECK_FALSE(pike::test::HookAnyEntryKind(c_ex2->entries, "context"));
 
   CHECK(c_warn->status == "failed");
   CHECK(pike::test::HookHasEntry(c_warn->entries, "warning"));
-
-  CHECK(c_ignore->status == "failed");
-  CHECK(c_ignore->entries.empty());
-
-  // on_error "deny" on a failed async hook still cannot deny the tool; it
-  // projects an error entry on HookCompleted with status failed.
-  const auto* c_err_deny = FindCompleted(completed, "async-err-deny");
-  REQUIRE(c_err_deny != nullptr);
-  CHECK(c_err_deny->status == "failed");
-  CHECK(pike::test::HookHasEntry(c_err_deny->entries, "error"));
 
   const auto* c_sync = FindCompleted(completed, "sync-pass");
   REQUIRE(c_sync != nullptr);
@@ -747,7 +722,7 @@ TEST_CASE(
   for (int i = 0; i < 12; ++i) {
     hw.BeginObject();
     hw.Field("name", "pre-cap-" + std::to_string(i));
-    hw.Field("matcher", "bash");
+    hw.StrArrayField("match", std::vector<std::string>{"bash"});
     hw.StrArrayField("command",
                      std::vector<std::string>{dir + "/cap_track.py"});
     hw.Field("async", true);
