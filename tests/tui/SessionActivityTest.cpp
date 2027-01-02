@@ -161,11 +161,15 @@ TEST_CASE("Session Activity: all five indicators show the same work") {
 TEST_CASE("Session Activity: a failed branch summary says why") {
   ActivityHarness a;
   a.TwoTurns();
+  a.h.vt.Resize(160, 30);
+  a.h.session->Resize(160, 30);
   a.fail = true;
   a.SummarizeToFirstTurn();
   REQUIRE(
       a.h.WaitUntil([&] { return a.h.vt.Contains("branch summary failed"); }));
-  CHECK(a.h.vt.Contains("bad api key"));
+  CHECK(a.h.vt.Contains("AuthError"));
+  CHECK(a.h.vt.Contains("HTTP 401"));
+  CHECK_FALSE(a.h.vt.Contains("bad api key"));
   CHECK(Resting(a.h.vt));
 }
 

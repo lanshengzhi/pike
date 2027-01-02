@@ -666,9 +666,9 @@ TEST_CASE("Inference stream applies a nonrenewable 5 s semantic tail") {
     INFO("error outcome: ", run.FailureMessage());
     REQUIRE(run.Settled());
     CHECK_FALSE(run.Succeeded());
-    CHECK(run.FailureCode() != ErrorCode::kTimeout);
-    CHECK(run.FailureMessage().find("Overloaded after terminal") !=
-          std::string::npos);
+    CHECK(run.FailureCode() == ErrorCode::kRateLimited);
+    CHECK(run.FailureMessage().contains("overloaded_error"));
+    CHECK_FALSE(run.FailureMessage().contains("Overloaded after terminal"));
   }
 
   SUBCASE("heartbeats during tail cannot extend it past a shorter idle limit") {
