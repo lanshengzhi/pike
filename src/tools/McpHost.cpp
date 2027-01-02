@@ -1470,36 +1470,31 @@ struct McpHost::Impl {
       return std::move(started.op);
     }
     PIKE_ASSIGN_OR_RETURN(pike::HttpClient * http, EnsureHttpClient(loop));
-    const std::string server_name = entry.def.http.name;
     const bool allow_host_refresh =
         entry.def.scope == McpConfigScope::kExplicit &&
         !entry.def.http.oauth.has_value() && static_cast<bool>(on_auth_refresh);
     McpAuthRefreshCallback refresh_hook =
         allow_host_refresh ? on_auth_refresh : McpAuthRefreshCallback{};
-    McpHeadersUpdatedCallback on_hdrs =
-        allow_host_refresh
-            ? McpHeadersUpdatedCallback{[weak, entry_ptr](
-                                            std::vector<std::pair<std::string,
-                                                                  std::string>>
-                                                hdrs) {
-                if (Impl* self = weak.Get();
-                    self != nullptr && self->ContainsEntry(entry_ptr)) {
-                  entry_ptr->def.http.headers = std::move(hdrs);
-                }
-              }}
-            : McpHeadersUpdatedCallback{};
-    McpOAuthSession::AuthorizationPresenter presenter =
-        on_oauth ? McpOAuthSession::AuthorizationPresenter{[server_name,
-                                                            cb = on_oauth](
-                                                               std::string_view
-                                                                   url) {
-          cb(server_name, url);
-        }}
-                 : McpOAuthSession::AuthorizationPresenter{};
+    McpHeadersUpdatedCallback on_hdrs;
+    if (allow_host_refresh) {
+      on_hdrs = [weak, entry_ptr](auto headers) {
+        if (Impl* self = weak.Get();
+            self != nullptr && self->ContainsEntry(entry_ptr)) {
+          entry_ptr->def.http.headers = std::move(headers);
+        }
+      };
+    }
+    McpOAuthInteraction interaction;
+    if (on_oauth) {
+      interaction.presenter = [server_name = entry.def.http.name,
+                               cb = on_oauth](std::string_view url) {
+        cb(server_name, url);
+      };
+    }
     auto started = StartMcpHttpClient(
-        loop, *http, entry.def.http, std::move(presenter),
+        loop, *http, entry.def.http, std::move(interaction),
         std::move(on_started), on_elicitation, std::move(refresh_hook),
-        std::move(on_hdrs), std::move(roots), {}, std::move(on_notif));
+        std::move(on_hdrs), std::move(roots), std::move(on_notif));
     if (Impl* self = weak.Get();
         self != nullptr && self->ContainsEntry(entry_ptr)) {
       entry_ptr->client = std::move(started.client);
@@ -2266,14 +2261,18 @@ pike::AsyncOp McpHost::StartAuthenticateHttpServer(
       [](pike::EventLoop& lp, pike::HttpClient& tr, McpHttpServerConfig cfg,
          std::function<void(std::string_view)> presenter,
          McpOAuthRedirectUrlProvider url_provider) -> pike::Task<Status> {
+    if (!cfg.oauth) cfg.oauth.emplace();
     std::unique_ptr<McpToolSource> client;
     auto res = co_await pike::AwaitAsyncOp<McpResult<void>>(
         [&lp, &tr, &client, cfg = std::move(cfg),
          presenter = std::move(presenter),
          url_provider = std::move(url_provider)](auto cb) mutable {
-          auto started = StartMcpHttpClient(
-              lp, tr, std::move(cfg), std::move(presenter), std::move(cb), {},
-              {}, {}, {}, std::move(url_provider));
+          auto started =
+              StartMcpHttpClient(lp, tr, std::move(cfg),
+                                 {.presenter = std::move(presenter),
+                                  .redirect_provider = std::move(url_provider),
+                                  .explicit_login = true},
+                                 std::move(cb));
           client = std::move(started.client);
           return std::move(started.op);
         });

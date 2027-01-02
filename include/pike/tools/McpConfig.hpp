@@ -61,8 +61,8 @@ struct McpServerConfig {
 
 // One MCP server reached over the Streamable-HTTP transport. `name` scopes
 // its discovered tools as mcp__<name>__<tool>; `url` is the single MCP
-// endpoint. OAuth is optional; when configured, the client stores credentials
-// by server URL and runs the RFC 8252 loopback flow on demand.
+// endpoint. Explicit OAuth login stores credentials by server URL. A connection
+// may refresh at the stored token endpoint but cannot start discovery.
 struct McpHttpServerConfig {
   std::string name{};  // [A-Za-z0-9_-]{1,64}
   std::string url{};   // http(s)://...

@@ -331,7 +331,7 @@ TEST_CASE("Print mode E2E: tools loop, MCP stdio/HTTP+OAuth, and resources") {
     const std::string creds = fx.sessions.Path() + "/credentials.json";
     REQUIRE(testing::WriteSeededCredentialStore(
         creds, srv.McpUrl(), "fixture-expired-access", "fixture-old-refresh",
-        1000, "e2e-client"));
+        1000, "e2e-client", oauth.TokenEndpoint()));
     WriteFile(
         cfg,
         std::string{R"({"mcp_servers":{"demo":{"type":"http","url":")"} +

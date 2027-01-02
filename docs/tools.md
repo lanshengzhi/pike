@@ -23,6 +23,8 @@ The `page_stop` and `past_eof` fields distinguish an empty file, a page at EOF a
 
 Run `pike mcp list --offline` to read static configuration without connecting. `pike mcp --help` describes adding a stdio command or Streamable HTTP endpoint, selecting the project file and managing MCP login. A configured stdio service can start a local program. Check the command, endpoint and project source before connecting. `mcp.json` startup validation is covered in [MCP configuration](configuration.md#mcp-configuration); it can refuse Print or `pike --mode host` startup even when server connections would start in the background.
 
+For an HTTP server that requires OAuth, run `pike mcp login <name>`. The login command can discover endpoints even when `mcp.json` has no `oauth` block. A connection that receives HTTP 401 can refresh a saved sign-in at its stored token endpoint. If refresh is unavailable or rejected, Pike reports `auth_required`. Run login again if the endpoint is missing or has changed. Ordinary connections never follow metadata addresses from a challenge.
+
 Use the server's exposure setting to choose how its tools reach the model.
 
 | Exposure | How to use it |

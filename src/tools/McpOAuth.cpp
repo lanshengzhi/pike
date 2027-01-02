@@ -868,15 +868,14 @@ McpOAuthChallenge ParseWwwAuthenticateChallenge(std::string_view header) {
 
 McpOAuthSession::McpOAuthSession(pike::EventLoop& lp, std::string srv_name,
                                  std::string srv_url, McpOAuthConfig cfg,
-                                 std::string path, AuthorizationPresenter pres,
-                                 RedirectUrlProvider redirect_provider)
+                                 std::string path,
+                                 McpOAuthInteraction interaction)
     : loop_(lp),
       server_name_(std::move(srv_name)),
       server_url_(std::move(srv_url)),
       config_(std::move(cfg)),
       store_path_(std::move(path)),
-      presenter_(std::move(pres)),
-      redirect_url_provider_(std::move(redirect_provider)),
+      interaction_(std::move(interaction)),
       http_(pike::HttpClient::CreateUntraced(lp)),
       auth_endpoint_(config_.authorization_endpoint),
       token_endpoint_(config_.token_endpoint),
@@ -1108,8 +1107,7 @@ McpResult<void> McpOAuthSession::ApplyProtectedResourceMetadata(
 }
 
 McpResult<void> McpOAuthSession::ApplyAuthorizationServerMetadata(
-    std::string_view body, std::string_view expected_issuer,
-    std::string resource_metadata_url) {
+    std::string_view body, std::string_view expected_issuer) {
   auto doc = pike::json::ParseDoc(body);
   if (!doc.has_value() || !doc->Root().IsObject()) {
     return std::unexpected(MakeErr(
@@ -1172,8 +1170,6 @@ McpResult<void> McpOAuthSession::ApplyAuthorizationServerMetadata(
   }
   token_auth_methods_ =
       ReadJsonStringArray(root, "token_endpoint_auth_methods_supported");
-  discovered_ = true;
-  last_resource_metadata_url_ = std::move(resource_metadata_url);
   return {};
 }
 
@@ -1190,8 +1186,9 @@ pike::Task<McpResult<std::string>> McpOAuthSession::DiscoverAuthServerUrl(
   }
 
   std::vector<std::string> prm_urls;
-  if (!resource_metadata_url.empty() &&
-      ParseSimpleHttpUrl(resource_metadata_url).has_value()) {
+  const auto metadata = ParseSimpleHttpUrl(resource_metadata_url);
+  if (metadata &&
+      pike::EqualsIgnoreCaseAscii(metadata->origin, server_parsed->origin)) {
     prm_urls.push_back(std::move(resource_metadata_url));
   } else {
     const std::string suffix = PathSuffix(server_parsed->path);
@@ -1244,13 +1241,6 @@ pike::Task<McpResult<void>> McpOAuthSession::EnsureDiscovered(
   if (has_static_endpoints && !self->client_id_.empty()) {
     co_return McpResult<void>{};
   }
-  if (self->discovered_ && !self->auth_endpoint_.empty() &&
-      !self->token_endpoint_.empty() &&
-      (resource_metadata_url.empty() ||
-       resource_metadata_url == self->last_resource_metadata_url_)) {
-    co_return McpResult<void>{};
-  }
-
   // Step 1: Protected Resource Metadata (RFC 9728).
   auto auth_server =
       co_await DiscoverAuthServerUrl(owner, server, resource_metadata_url);
@@ -1302,8 +1292,7 @@ pike::Task<McpResult<void>> McpOAuthSession::EnsureDiscovered(
       err.http_status = resp->status;
       co_return std::unexpected(std::move(err));
     }
-    co_return self->ApplyAuthorizationServerMetadata(
-        resp->body, *auth_server, std::move(resource_metadata_url));
+    co_return self->ApplyAuthorizationServerMetadata(resp->body, *auth_server);
   }
 
   if (!self->auth_endpoint_.empty() && !self->token_endpoint_.empty()) {
@@ -1526,8 +1515,7 @@ Result<McpOAuthCredential> McpOAuthSession::ParseTokenResponse(
 
 McpResult<void> McpOAuthSession::FinishTokenExchange(
     Result<FormResponse> resp, std::string prev_refresh,
-    std::string fallback_scope, std::string_view auth_fail_prefix,
-    bool mark_authorized) {
+    std::string fallback_scope, std::string_view auth_fail_prefix) {
   if (!resp.has_value()) return std::unexpected(MapTokenError(resp.error()));
   auto parsed = ParseTokenResponse(*resp, std::move(prev_refresh),
                                    std::move(fallback_scope));
@@ -1550,7 +1538,6 @@ McpResult<void> McpOAuthSession::FinishTokenExchange(
     }
     return std::unexpected(MapTokenError(err));
   }
-  if (mark_authorized) authorized_once_ = true;
   if (const Status saved = PersistCurrentRecord(*parsed); !saved.has_value()) {
     return std::unexpected(
         MakeErr(McpErrorKind::kProtocolError,
@@ -1561,8 +1548,7 @@ McpResult<void> McpOAuthSession::FinishTokenExchange(
 }
 
 pike::Task<McpResult<void>> McpOAuthSession::RunRefresh(
-    pike::WeakHandle<McpOAuthSession> owner, std::string server,
-    std::string resource_metadata_url) {
+    pike::WeakHandle<McpOAuthSession> owner, std::string server) {
   McpOAuthSession* self = owner.Get();
   if (self == nullptr) co_return std::unexpected(OAuthCancelled(server));
   if (!self->credential_.has_value()) {
@@ -1573,12 +1559,10 @@ pike::Task<McpResult<void>> McpOAuthSession::RunRefresh(
     co_return std::unexpected(
         self->AuthRequired("the stored MCP credential has no refresh token"));
   }
-  if (self->token_endpoint_.empty()) {
-    auto disc = co_await EnsureDiscovered(owner, server,
-                                          std::move(resource_metadata_url));
-    self = owner.Get();
-    if (self == nullptr) co_return std::unexpected(OAuthCancelled(server));
-    if (!disc.has_value()) co_return std::unexpected(std::move(disc.error()));
+  if (self->credential_->token_endpoint.empty() ||
+      self->credential_->token_endpoint != self->token_endpoint_) {
+    co_return std::unexpected(self->AuthRequired(
+        "MCP token endpoint is missing or changed. Sign in again."));
   }
   if (const Status v = self->ValidateEndpoints(false); !v.has_value()) {
     co_return std::unexpected(
@@ -1595,9 +1579,8 @@ pike::Task<McpResult<void>> McpOAuthSession::RunRefresh(
   auto resp = co_await PostTokenWithSecretFallback(owner, std::move(form));
   self = owner.Get();
   if (self == nullptr) co_return std::unexpected(OAuthCancelled(server));
-  co_return self->FinishTokenExchange(
-      std::move(resp), prev_refresh, prev_scope,
-      "automatic MCP token refresh failed: ", false);
+  co_return self->FinishTokenExchange(std::move(resp), prev_refresh, prev_scope,
+                                      "automatic MCP token refresh failed: ");
 }
 
 pike::Task<McpResult<void>> McpOAuthSession::RunAuthorizeInteractive(
@@ -1606,26 +1589,22 @@ pike::Task<McpResult<void>> McpOAuthSession::RunAuthorizeInteractive(
   McpOAuthSession* self = owner.Get();
   if (self == nullptr) co_return std::unexpected(OAuthCancelled(server));
 
-  auto disc =
-      co_await EnsureDiscovered(owner, server, challenge.resource_metadata_url);
-  self = owner.Get();
-  if (self == nullptr) co_return std::unexpected(OAuthCancelled(server));
-  if (!disc.has_value()) co_return std::unexpected(std::move(disc.error()));
-
-  const std::string requested_scope =
-      self->ResolveEffectiveScope(is_step_up, challenge.scope);
-  const AuthorizationPresenter presenter = self->presenter_;
-  const RedirectUrlProvider redirect_provider = self->redirect_url_provider_;
+  const AuthorizationPresenter presenter = self->interaction_.presenter;
+  const RedirectUrlProvider redirect_provider =
+      self->interaction_.redirect_provider;
   if (!presenter && !redirect_provider) {
-    if (is_step_up && !requested_scope.empty()) {
-      co_return std::unexpected(
-          self->AuthRequired("MCP server requires additional OAuth scope '" +
-                                 requested_scope + "' (insufficient_scope)",
-                             403));
-    }
     co_return std::unexpected(
         self->AuthRequired("MCP server requires OAuth sign-in", 401));
   }
+  if (!is_step_up) {
+    auto disc = co_await EnsureDiscovered(owner, server,
+                                          challenge.resource_metadata_url);
+    self = owner.Get();
+    if (self == nullptr) co_return std::unexpected(OAuthCancelled(server));
+    if (!disc.has_value()) co_return std::unexpected(std::move(disc.error()));
+  }
+  const std::string requested_scope =
+      self->ResolveEffectiveScope(is_step_up, challenge.scope);
 
   auto pkce = pike::GeneratePkcePair();
   if (!pkce.has_value()) {
@@ -1723,7 +1702,7 @@ pike::Task<McpResult<void>> McpOAuthSession::RunAuthorizeInteractive(
   self = owner.Get();
   if (self == nullptr) co_return std::unexpected(OAuthCancelled(server));
   co_return self->FinishTokenExchange(std::move(resp), {}, requested_scope,
-                                      "MCP OAuth authorization failed: ", true);
+                                      "MCP OAuth authorization failed: ");
 }
 
 pike::Task<McpResult<void>> McpOAuthSession::RunRecoverFromChallenge(
@@ -1732,72 +1711,43 @@ pike::Task<McpResult<void>> McpOAuthSession::RunRecoverFromChallenge(
   McpOAuthSession* self = owner.Get();
   if (self == nullptr) co_return std::unexpected(OAuthCancelled(server));
 
-  const bool is_step_up =
-      http_status == 403 && challenge.is_bearer_or_dpop &&
-      pike::EqualsIgnoreCaseAscii(challenge.error, "insufficient_scope");
-  const bool interactive = static_cast<bool>(self->presenter_) ||
-                           static_cast<bool>(self->redirect_url_provider_);
-
-  if (is_step_up) {
-    if (!interactive) {
-      if (self->auth_endpoint_.empty()) {
-        auto disc = co_await EnsureDiscovered(owner, server,
-                                              challenge.resource_metadata_url);
-        if (!disc.has_value() &&
-            disc.error().kind == McpErrorKind::kCancelled) {
-          co_return std::unexpected(std::move(disc.error()));
-        }
-        self = owner.Get();
-        if (self == nullptr) co_return std::unexpected(OAuthCancelled(server));
-      }
-      const std::string target_scope =
-          self->ResolveEffectiveScope(true, challenge.scope);
-      if (self->credential_.has_value()) {
-        self->credential_->access_token.clear();
-      }
-      std::string msg = target_scope.empty()
-                            ? "MCP server requires additional OAuth scope "
-                              "(insufficient_scope)"
-                            : ("MCP server requires additional OAuth scope '" +
-                               target_scope + "' (insufficient_scope)");
-      co_return std::unexpected(self->AuthRequired(std::move(msg), 403));
+  if (http_status == 403) {
+    // An authorized scope upgrade can reuse a saved sign-in. The challenge
+    // cannot select new endpoints or start registration.
+    auto& cred = self->credential_;
+    if (self->interaction_.presenter && cred && !cred->client_id.empty() &&
+        !cred->authorization_endpoint.empty() &&
+        !cred->token_endpoint.empty() &&
+        cred->authorization_endpoint == self->auth_endpoint_ &&
+        cred->token_endpoint == self->token_endpoint_ &&
+        cred->client_id == self->client_id_) {
+      co_return co_await RunAuthorizeInteractive(owner, server,
+                                                 std::move(challenge), true);
     }
-    co_return co_await RunAuthorizeInteractive(owner, server,
-                                               std::move(challenge), true);
+    const std::string target_scope =
+        self->ResolveEffectiveScope(true, challenge.scope);
+    if (cred) cred->access_token.clear();
+    std::string msg = target_scope.empty()
+                          ? "MCP server requires additional OAuth scope "
+                            "(insufficient_scope)"
+                          : ("MCP server requires additional OAuth scope '" +
+                             target_scope + "' (insufficient_scope)");
+    co_return std::unexpected(self->AuthRequired(std::move(msg), 403));
   }
 
-  // HTTP 401: try refresh first if a refresh token is stored.
-  if (self->credential_.has_value() &&
-      !self->credential_->refresh_token.empty()) {
-    auto refreshed =
-        co_await RunRefresh(owner, server, challenge.resource_metadata_url);
+  if (self->credential_ && !self->credential_->refresh_token.empty()) {
+    auto refreshed = co_await RunRefresh(owner, server);
     if (refreshed.has_value()) co_return McpResult<void>{};
     self = owner.Get();
     if (self == nullptr) co_return std::unexpected(OAuthCancelled(server));
-    if (refreshed.error().kind != McpErrorKind::kAuthRequired || !interactive) {
+    if (!self->interaction_.explicit_login ||
+        refreshed.error().kind != McpErrorKind::kAuthRequired) {
       co_return std::unexpected(std::move(refreshed.error()));
     }
   }
-
-  if (!interactive) {
-    if (self->auth_endpoint_.empty()) {
-      auto disc = co_await EnsureDiscovered(owner, server,
-                                            challenge.resource_metadata_url);
-      if (!disc.has_value() && disc.error().kind == McpErrorKind::kCancelled) {
-        co_return std::unexpected(std::move(disc.error()));
-      }
-      self = owner.Get();
-      if (self == nullptr) co_return std::unexpected(OAuthCancelled(server));
-    }
+  if (!self->interaction_.explicit_login) {
     co_return std::unexpected(
         self->AuthRequired("MCP server requires OAuth sign-in", 401));
-  }
-
-  if (self->authorized_once_) {
-    co_return std::unexpected(self->AuthRequired(
-        "stored MCP credentials were rejected and no refresh token is "
-        "available",
-        401));
   }
   co_return co_await RunAuthorizeInteractive(owner, server,
                                              std::move(challenge), false);
@@ -1823,8 +1773,7 @@ pike::Task<McpResult<std::string>> McpOAuthSession::RunPrepareBearer(
 pike::AsyncOp McpOAuthSession::StartOpen(
     pike::EventLoop& loop, std::string server_name, std::string server_url,
     McpOAuthConfig config, OpenCallback on_complete,
-    std::string credential_store_path, AuthorizationPresenter presenter,
-    RedirectUrlProvider redirect_url_provider) {
+    std::string credential_store_path, McpOAuthInteraction interaction) {
   auto fail_open = [&](std::string msg) {
     return detail::CompleteNow<McpResult<std::unique_ptr<McpOAuthSession>>>(
         loop, on_complete,
@@ -1839,7 +1788,7 @@ pike::AsyncOp McpOAuthSession::StartOpen(
 
   auto session = std::make_unique<McpOAuthSession>(
       loop, std::move(server_name), std::move(server_url), std::move(config),
-      std::move(*path), std::move(presenter), std::move(redirect_url_provider));
+      std::move(*path), std::move(interaction));
   for (McpOAuthCredential& e : *stored) {
     if (e.server_url == session->server_url_) {
       session->SeedFromCredential(e);
@@ -1861,7 +1810,7 @@ pike::AsyncOp McpOAuthSession::StartOpen(
         (void)co_await pike::Sleep(lp, pike::EventLoop::Milliseconds{0});
         if (!refreshed.has_value()) {
           if (refreshed.error().kind == McpErrorKind::kAuthRequired &&
-              (sess->presenter_ || sess->redirect_url_provider_)) {
+              sess->interaction_.explicit_login) {
             if (sess->credential_.has_value()) {
               sess->credential_->access_token.clear();
               sess->credential_->refresh_token.clear();
@@ -1887,8 +1836,7 @@ pike::AsyncOp McpOAuthSession::StartOpen(
 pike::AsyncOp McpOAuthSession::StartOpenIfStored(
     pike::EventLoop& loop, std::string server_name, std::string server_url,
     OpenCallback on_complete, std::string credential_store_path,
-    AuthorizationPresenter presenter,
-    RedirectUrlProvider redirect_url_provider) {
+    McpOAuthInteraction interaction) {
   auto path = ResolveCredentialStorePath(std::move(credential_store_path));
   if (!path.has_value()) {
     return detail::CompleteNow<McpResult<std::unique_ptr<McpOAuthSession>>>(
@@ -1910,7 +1858,7 @@ pike::AsyncOp McpOAuthSession::StartOpenIfStored(
   }
   return StartOpen(loop, std::move(server_name), std::move(server_url),
                    McpOAuthConfig{}, std::move(on_complete), std::move(*path),
-                   std::move(presenter), std::move(redirect_url_provider));
+                   std::move(interaction));
 }
 
 pike::AsyncOp McpOAuthSession::StartPrepareBearerHeader(

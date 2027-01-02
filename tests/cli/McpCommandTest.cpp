@@ -364,6 +364,65 @@ TEST_CASE(
 }
 
 TEST_CASE(
+    "McpCommand: live list reports auth_required without following a 401") {
+  TempDir dir;
+  pike::EventLoop loop;
+  int metadata_requests = 0;
+  pike::testing::LoopbackHttpServer metadata{
+      loop, [&](std::string_view) {
+        ++metadata_requests;
+        return pike::testing::HttpResponseScript{.status = 404};
+      }};
+  REQUIRE(metadata.ok());
+  int service_requests = 0;
+  pike::testing::LoopbackHttpServer service{
+      loop, [&](std::string_view) {
+        ++service_requests;
+        return pike::testing::HttpResponseScript{
+            .status = 401,
+            .status_text = "Unauthorized",
+            .headers = {{"WWW-Authenticate", "Bearer resource_metadata=\"" +
+                                                 metadata.BaseUrl() +
+                                                 "/metadata\""}}};
+      }};
+  REQUIRE(service.ok());
+  const std::string cfg = dir.Path() + "/mcp.json";
+  const std::string creds = dir.Path() + "/credentials.json";
+  const std::string url = service.BaseUrl() + "/mcp";
+  pike::testing::FakeOAuthTokenServer oauth{loop};
+  REQUIRE(oauth.ok());
+  std::string settings;
+  std::size_t expected_refreshes = 0;
+  SUBCASE("no stored sign-in") {}
+  SUBCASE("the stored endpoint refuses refresh") {
+    oauth.FailWith(400, "invalid_grant");
+    REQUIRE(pike::testing::WriteSeededCredentialStore(
+        creds, url, "rejected", "refresh", 0, "client", oauth.TokenEndpoint()));
+    expected_refreshes = 1;
+  }
+  SUBCASE("the configured token endpoint changed") {
+    REQUIRE(pike::testing::WriteSeededCredentialStore(
+        creds, url, "rejected", "refresh", 0, "client", oauth.TokenEndpoint()));
+    settings = R"(,"oauth":{"client_id":"client","token_endpoint":")" +
+               metadata.BaseUrl() + R"(/token"})";
+  }
+  WriteFile(cfg, R"({"mcp_servers":{"remote":{"type":"http","url":")" + url +
+                     "\"" + settings + "}}}");
+  const auto result = pike::test::RunPikeOnLoop(
+      loop, {"mcp", "list", "--json", "--timeout", "5"},
+      {"PIKE_MCP_CONFIG=" + cfg, "PIKE_DATA_DIR=" + dir.Path(),
+       "PIKE_MCP_CREDENTIALS=" + creds},
+      dir.Path());
+  CHECK(result.exit_code == 1);
+  CHECK(service_requests == 1);
+  CHECK(metadata_requests == 0);
+  CHECK(oauth.requests().size() == expected_refreshes);
+  const auto report = ParseJson(result.stdout_text);
+  CHECK(RequireArray(report, "servers", 1)[0].GetString("state") ==
+        "auth_required");
+}
+
+TEST_CASE(
     "McpCommand E2E: live list auth_required and headless stdin login paste") {
   TempDir dir;
   const std::string cfg_dir = dir.Path() + "/cfg";

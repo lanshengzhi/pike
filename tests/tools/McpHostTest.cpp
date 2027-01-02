@@ -188,6 +188,50 @@ TEST_CASE("McpHost: lifecycle, rollback, exposure, resources, and toggle") {
   }
 }
 
+TEST_CASE("McpHost: an ordinary 401 cannot start OAuth discovery") {
+  ToolHarness h;
+  TempDir dir;
+  int metadata_requests = 0;
+  testing::LoopbackHttpServer metadata{h.loop, [&](std::string_view) {
+                                         ++metadata_requests;
+                                         return sse::JsonResponse("{}", 404, {},
+                                                                  "Not Found");
+                                       }};
+  REQUIRE(metadata.ok());
+  int service_requests = 0;
+  testing::LoopbackHttpServer service{
+      h.loop, [&](std::string_view) {
+        ++service_requests;
+        return sse::JsonResponse(
+            "{}", 401,
+            {{"WWW-Authenticate", "Bearer resource_metadata=\"" +
+                                      metadata.BaseUrl() + "/metadata\""}},
+            "Unauthorized");
+      }};
+  REQUIRE(service.ok());
+  auto def = MakeHttpMcpServer("secured", service.BaseUrl() + "/mcp");
+  def.http.credential_store_path = dir.Path() + "/creds.json";
+  SUBCASE("without OAuth configuration") {}
+  SUBCASE("with OAuth configuration") { def.http.oauth.emplace(); }
+  SUBCASE("with a stored refresh token but no token endpoint") {
+    REQUIRE(testing::WriteSeededCredentialStore(def.http.credential_store_path,
+                                                def.http.url, "rejected",
+                                                "refresh", 0));
+  }
+
+  bool prompted = false;
+  auto host = StartMcpHostSync(
+      h.loop, h.pipeline, CfgOf({def}), nullptr,
+      [&](std::string_view, std::string_view) { prompted = true; }, 10s, false);
+  REQUIRE(host.has_value());
+  CHECK(service_requests == 1);
+  CHECK(metadata_requests == 0);
+  CHECK_FALSE(prompted);
+  REQUIRE(host->ServerSnapshots().size() == 1);
+  CHECK(host->ServerSnapshots()[0].state == McpServerState::kNeedsAuth);
+  host->Stop();
+}
+
 TEST_CASE("McpHost: HTTP SSE, paging, recovery, bearer 401, OAuth PKCE") {
   ToolHarness h;
 
@@ -1284,8 +1328,9 @@ TEST_CASE(
     //    automatically after 401 and succeeds.
     require_basic = true;
     srv.RequireBearer("secret-access-2");
-    REQUIRE(testing::WriteSeededCredentialStore(creds, srv.McpUrl(), "expired",
-                                                "ref-1", 1, "my-client"));
+    REQUIRE(testing::WriteSeededCredentialStore(
+        creds, srv.McpUrl(), "expired", "ref-1", 1, "my-client",
+        token_srv.BaseUrl() + "/token"));
     McpServerDefinition def;
     def.transport = McpTransport::kHttp;
     def.exposure = ToolExposure::kDirect;
@@ -1900,14 +1945,22 @@ TEST_CASE(
   }
 }
 
-TEST_CASE(
-    "McpHost: OAuth RFC 9728 + RFC 8414/OIDC discovery, DCR, 401 auto-OAuth, "
-    "and 403 step-up") {
+TEST_CASE("McpHost: explicit OAuth login, stored refresh, and 403 step-up") {
   ToolHarness h;
+  auto http = HttpClient::Create(h.loop);
+  REQUIRE(http.has_value());
+  auto login = [&](const McpHttpServerConfig& cfg, auto presenter) {
+    return RunOpSync<Status>(
+        h.loop,
+        [&](auto done) {
+          return McpHost::StartAuthenticateHttpServer(
+              h.loop, *http, cfg, std::move(done), presenter);
+        },
+        10s, Fail(ErrorCode::kTimeout, "oauth timeout"));
+  };
 
   SUBCASE(
-      "401 auto-OAuth discovers RFC 9728 + RFC 8414, registers via DCR, and "
-      "persists client for refresh") {
+      "explicit login discovers RFC 9728 and RFC 8414 and registers via DCR") {
     TempDir dir;
     const std::string creds = dir.Path() + "/mcp-credentials.json";
     std::string expected_challenge;
@@ -2087,21 +2140,19 @@ TEST_CASE(
     mcp_ptr = &mcp_srv;
     REQUIRE(mcp_srv.ok());
 
-    // 1. Bare HTTP server (NO oauth block, NO Authorization header) triggers
-    //    auto-OAuth on HTTP 401 -> RFC 9728 -> RFC 8414 -> DCR -> PKCE.
     McpServerDefinition def =
         MakeHttpMcpServer("auto_srv", mcp_srv.BaseUrl() + "/mcp");
     def.http.credential_store_path = creds;
     LoopbackBrowser br{h.loop};
     std::string presented_scope;
-    auto host = StartMcpHostSync(
-        h.loop, h.pipeline, CfgOf({def}), nullptr,
-        [&](std::string_view, std::string_view u) {
-          expected_challenge = UrlQueryParam(u, "code_challenge");
-          presented_scope = UrlQueryParam(u, "scope");
-          br.Visit(UrlQueryParam(u, "redirect_uri") +
-                   "?code=code-dcr&state=" + UrlQueryParam(u, "state"));
-        });
+    auto signed_in = login(def.http, [&](std::string_view u) {
+      expected_challenge = UrlQueryParam(u, "code_challenge");
+      presented_scope = UrlQueryParam(u, "scope");
+      br.Visit(UrlQueryParam(u, "redirect_uri") +
+               "?code=code-dcr&state=" + UrlQueryParam(u, "state"));
+    });
+    REQUIRE(signed_in.has_value());
+    auto host = StartMcpHostSync(h.loop, h.pipeline, CfgOf({def}));
     REQUIRE(host.has_value());
     CHECK(br.WaitAll(2000ms));
     CHECK(host->ServerCount() == 1U);
@@ -2230,33 +2281,26 @@ TEST_CASE(
     def.http.oauth = McpOAuthConfig{};
     def.http.credential_store_path = dir.Path() + "/oidc.json";
 
-    // 1. Issuer mismatch is rejected during discovery!
-    auto bad_iss = StartMcpHostSync(
-        h.loop, h.pipeline, CfgOf({def}), nullptr,
-        [&](std::string_view, std::string_view) {}, 10s, true);
+    auto bad_iss = login(def.http, [](std::string_view) {});
     CheckErr(bad_iss, ErrorCode::kProtocolError);
     CheckHas(bad_iss.error().message, "issuer mismatch");
 
-    // 2. Valid issuer + headless (no presenter) -> kNeedsAuth with discovered
-    //    authorization_url populated.
     wrong_issuer = false;
     auto headless = StartMcpHostSync(h.loop, h.pipeline, CfgOf({def}), nullptr,
                                      {}, 10s, false);
     REQUIRE(headless.has_value());
     REQUIRE(headless->ServerSnapshots().size() == 1U);
     CHECK(headless->ServerSnapshots()[0].state == McpServerState::kNeedsAuth);
-    CHECK(headless->ServerSnapshots()[0].authorization_url ==
-          auth_srv.BaseUrl() + "/tenant1/auth");
+    CHECK(headless->ServerSnapshots()[0].authorization_url.empty());
     headless->Stop();
 
-    // 3. Valid issuer + interactive presenter -> completes via OIDC fallback!
     LoopbackBrowser br{h.loop};
-    auto ok_host = StartMcpHostSync(
-        h.loop, h.pipeline, CfgOf({def}), nullptr,
-        [&](std::string_view, std::string_view u) {
-          br.Visit(UrlQueryParam(u, "redirect_uri") +
-                   "?code=oidc-code&state=" + UrlQueryParam(u, "state"));
-        });
+    auto signed_in = login(def.http, [&](std::string_view u) {
+      br.Visit(UrlQueryParam(u, "redirect_uri") +
+               "?code=oidc-code&state=" + UrlQueryParam(u, "state"));
+    });
+    REQUIRE(signed_in.has_value());
+    auto ok_host = StartMcpHostSync(h.loop, h.pipeline, CfgOf({def}));
     REQUIRE(ok_host.has_value());
     CHECK(br.WaitAll(2000ms));
     CHECK(ok_host->ServerCount() == 1U);
@@ -2483,17 +2527,19 @@ TEST_CASE(
     //    hits 403 insufficient_scope -> skips refresh, re-authorizes with
     //    merged scope "tools.read tools.write" reusing DCR client_id, retries!
     LoopbackBrowser br{h.loop};
+    auto present = [&](std::string_view u) {
+      const std::string sc = UrlQueryParam(u, "scope");
+      requested_scopes.push_back(sc);
+      const std::string code = sc.find("tools.write") != std::string::npos
+                                   ? "code-write"
+                                   : "code-read";
+      br.Visit(UrlQueryParam(u, "redirect_uri") + "?code=" + code +
+               "&state=" + UrlQueryParam(u, "state"));
+    };
+    REQUIRE(login(def.http, present).has_value());
     auto host = StartMcpHostSync(
         h.loop, h.pipeline, CfgOf({def}), nullptr,
-        [&](std::string_view, std::string_view u) {
-          const std::string sc = UrlQueryParam(u, "scope");
-          requested_scopes.push_back(sc);
-          const std::string code = sc.find("tools.write") != std::string::npos
-                                       ? "code-write"
-                                       : "code-read";
-          br.Visit(UrlQueryParam(u, "redirect_uri") + "?code=" + code +
-                   "&state=" + UrlQueryParam(u, "state"));
-        });
+        [&](std::string_view, std::string_view u) { present(u); });
     REQUIRE(host.has_value());
     CHECK(br.WaitAll(2000ms));
     REQUIRE(requested_scopes.size() == 1U);

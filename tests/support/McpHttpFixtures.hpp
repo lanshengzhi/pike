@@ -84,7 +84,8 @@ inline bool WriteSeededCredentialStore(
     const std::string& path, std::string_view server_url,
     std::string_view access_token, std::string_view refresh_token,
     std::int64_t expires_at_unix_ms,
-    std::string_view client_id = "pike-http-test") {
+    std::string_view client_id = "pike-http-test",
+    std::string_view token_endpoint = {}) {
   pike::json::Writer w;
   w.BeginObject();
   w.Key("credentials");
@@ -97,6 +98,7 @@ inline bool WriteSeededCredentialStore(
   w.Field("scope", "");
   w.Field("expires_at_unix_ms", expires_at_unix_ms);
   w.Field("client_id", client_id);
+  if (!token_endpoint.empty()) w.Field("token_endpoint", token_endpoint);
   w.EndObject();
   w.EndArray();
   w.EndObject();

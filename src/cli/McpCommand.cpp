@@ -52,6 +52,8 @@ constexpr std::string_view kHelpText =
     "--no-approve] [--redirect-url <url>] [--timeout <seconds>]\n"
     "  pike mcp logout <name> [-l | --local | --project] [--approve | "
     "--no-approve]\n\n"
+    "HTTP 401 reports auth_required. Run pike mcp login <name> to start "
+    "OAuth sign-in.\n\n"
     "Options:\n"
     "  -l, --local, --project              Use ./.pike/mcp.json "
     "(default: user config-dir)\n"

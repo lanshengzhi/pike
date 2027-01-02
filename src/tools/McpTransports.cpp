@@ -572,17 +572,15 @@ class McpStdioClient final : public McpToolSource {
 class McpHttpClient final : public McpToolSource {
  public:
   McpHttpClient(pike::EventLoop& loop, pike::HttpClient& transport,
-                McpOAuthSession::AuthorizationPresenter presenter,
+                McpOAuthInteraction interaction,
                 McpElicitationHandler on_elicitation = {},
                 McpAuthRefreshCallback on_auth_refresh = {},
                 McpHeadersUpdatedCallback on_headers_updated = {},
                 std::vector<McpRoot> roots = {},
-                McpOAuthSession::RedirectUrlProvider redirect_url_provider = {},
                 McpNotificationHandler on_notification = {})
       : McpToolSource(loop, McpViolationPolicy::kTolerate),
         transport_(transport),
-        presenter_(std::move(presenter)),
-        redirect_url_provider_(std::move(redirect_url_provider)),
+        interaction_(std::move(interaction)),
         elicitation_handler_(std::move(on_elicitation)),
         notification_handler_(std::move(on_notification)),
         auth_refresh_(std::move(on_auth_refresh)),
@@ -1373,8 +1371,6 @@ class McpHttpClient final : public McpToolSource {
       std::string www_authenticate, bool auth_retried) {
     McpHttpClient* self = owner.Get();
     if (self == nullptr) co_return std::unexpected(TransportCancelledError());
-    const McpOAuthChallenge challenge =
-        ParseWwwAuthenticateChallenge(www_authenticate);
     if (self->oauth_session_ == nullptr) {
       if (self->auth_refresh_) {
         if (auth_retried) {
@@ -1426,47 +1422,16 @@ class McpHttpClient final : public McpToolSource {
         co_return McpResult<void>{};
       }
 
-      // Auto-OAuth on HTTP 401 + `WWW-Authenticate: Bearer ...` when no
-      // static Authorization header is configured.
-      if (failed_status == 401 &&
-          !HasStaticAuthorizationHeader(self->config_.headers) &&
-          challenge.is_bearer_or_dpop && !auth_retried) {
-        McpOAuthConfig auto_cfg{};
-        auto_cfg.token_timeout = self->config_.request_timeout;
-        auto opened = co_await pike::AwaitAsyncOp<
-            McpResult<std::unique_ptr<McpOAuthSession>>>(
-            [self, auto_cfg = std::move(auto_cfg)](
-                McpOAuthSession::OpenCallback cb) mutable {
-              return McpOAuthSession::StartOpen(
-                  self->loop_, self->config_.name, self->config_.url,
-                  std::move(auto_cfg), std::move(cb),
-                  self->config_.credential_store_path, self->presenter_,
-                  self->redirect_url_provider_);
-            });
-        self = owner.Get();
-        if (self == nullptr)
-          co_return std::unexpected(TransportCancelledError());
-        if (!opened.has_value()) {
-          if (!self->presenter_ && !self->redirect_url_provider_) {
-            McpProtocolError err = self->peer_.Error(
-                McpErrorKind::kAuthRequired,
-                "MCP server requires authorization (HTTP 401)");
-            err.http_status = 401;
-            co_return std::unexpected(std::move(err));
-          }
-          co_return std::unexpected(std::move(opened.error()));
-        }
-        self->oauth_session_ = std::move(*opened);
-      } else {
-        McpProtocolError err =
-            self->peer_.Error(McpErrorKind::kAuthRequired,
-                              "MCP server requires authorization (HTTP " +
-                                  std::to_string(failed_status) + ")");
-        err.http_status = failed_status;
-        co_return std::unexpected(std::move(err));
-      }
+      McpProtocolError err =
+          self->peer_.Error(McpErrorKind::kAuthRequired,
+                            "MCP server requires authorization (HTTP " +
+                                std::to_string(failed_status) + ")");
+      err.http_status = failed_status;
+      co_return std::unexpected(std::move(err));
     }
 
+    const McpOAuthChallenge challenge =
+        ParseWwwAuthenticateChallenge(www_authenticate);
     if (failed_status == 403 &&
         !(challenge.is_bearer_or_dpop &&
           pike::EqualsIgnoreCaseAscii(challenge.error, "insufficient_scope"))) {
@@ -1673,8 +1638,7 @@ class McpHttpClient final : public McpToolSource {
             return McpOAuthSession::StartOpen(
                 self->loop_, self->config_.name, self->config_.url,
                 *self->config_.oauth, std::move(cb),
-                self->config_.credential_store_path, self->presenter_,
-                self->redirect_url_provider_);
+                self->config_.credential_store_path, self->interaction_);
           });
       self = owner.Get();
       if (self == nullptr) co_return std::unexpected(TransportCancelledError());
@@ -1690,13 +1654,14 @@ class McpHttpClient final : public McpToolSource {
             return McpOAuthSession::StartOpenIfStored(
                 self->loop_, self->config_.name, self->config_.url,
                 std::move(cb), self->config_.credential_store_path,
-                self->presenter_, self->redirect_url_provider_);
+                self->interaction_);
           });
       self = owner.Get();
       if (self == nullptr) co_return std::unexpected(TransportCancelledError());
-      if (opened.has_value() && *opened != nullptr) {
-        self->oauth_session_ = std::move(*opened);
+      if (!opened.has_value()) {
+        co_return std::unexpected(std::move(opened.error()));
       }
+      self->oauth_session_ = std::move(*opened);
     }
     auto res = co_await McpPeer::InitializeAndDiscover(
         self->peer_.Weak(), self->MakeExchange(), self->MakeNotify(),
@@ -1713,8 +1678,7 @@ class McpHttpClient final : public McpToolSource {
   }
 
   pike::HttpClient& transport_;
-  McpOAuthSession::AuthorizationPresenter presenter_{};
-  McpOAuthSession::RedirectUrlProvider redirect_url_provider_{};
+  McpOAuthInteraction interaction_{};
   McpElicitationHandler elicitation_handler_{};
   McpNotificationHandler notification_handler_{};
   McpAuthRefreshCallback auth_refresh_{};
@@ -1757,19 +1721,16 @@ StartedMcpClient StartMcpStdioClient(
 
 StartedMcpClient StartMcpHttpClient(
     pike::EventLoop& loop, pike::HttpClient& transport,
-    McpHttpServerConfig config,
-    McpOAuthSession::AuthorizationPresenter presenter,
+    McpHttpServerConfig config, McpOAuthInteraction interaction,
     std::move_only_function<void(McpResult<void>)> on_complete,
     McpElicitationHandler on_elicitation,
     McpAuthRefreshCallback on_auth_refresh,
     McpHeadersUpdatedCallback on_headers_updated, std::vector<McpRoot> roots,
-    McpOAuthSession::RedirectUrlProvider redirect_url_provider,
     McpNotificationHandler on_notification) {
   auto client = std::make_unique<McpHttpClient>(
-      loop, transport, std::move(presenter), std::move(on_elicitation),
+      loop, transport, std::move(interaction), std::move(on_elicitation),
       std::move(on_auth_refresh), std::move(on_headers_updated),
-      std::move(roots), std::move(redirect_url_provider),
-      std::move(on_notification));
+      std::move(roots), std::move(on_notification));
   pike::AsyncOp op = client->Start(std::move(config), std::move(on_complete));
   return {.client = std::move(client), .op = std::move(op)};
 }

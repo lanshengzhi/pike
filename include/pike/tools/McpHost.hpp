@@ -157,6 +157,8 @@ using McpAuthRefreshCallback = std::function<pike::AsyncOp(
 
 struct McpHostStartOptions {
   pike::HttpClient* shared_http{nullptr};
+  // Presents a scope upgrade for a stored sign-in on HTTP 403. Ordinary
+  // connections never start OAuth discovery, even with a presenter.
   McpOAuthPromptCallback on_oauth{};
   // Optional cancellable callback invoked when a non-OAuth host-injected HTTP
   // MCP server returns HTTP 401/403.
