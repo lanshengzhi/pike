@@ -1,6 +1,7 @@
 #include "CodemodeExecutor.hpp"
 
 #include "BashSpill.hpp"
+#include "CodemodeDiagnostic.hpp"
 #include "pike/support/FileUtils.hpp"
 #include "pike/support/ImageUtils.hpp"
 #include "pike/support/Json.hpp"
@@ -896,23 +897,13 @@ ToolOutcome RenderScriptOutcome(const ToolCallRequest& request,
     append_notices(body);
     AppendSection(body, overflow_store_notice);
   } else {
-    std::string diag;
-    if (result.error_message.has_value() && !result.error_message->empty()) {
-      diag = *result.error_message;
-    }
-    if (result.error_stack.has_value() && !result.error_stack->empty()) {
-      if (!diag.empty()) {
-        diag.push_back('\n');
-      }
-      diag.append(*result.error_stack);
-    }
-    if (diag.empty()) {
-      diag = !result.worker_stderr.empty()
-                 ? result.worker_stderr
-                 : ("Script execution ended with status '" +
-                    std::string{stop_name} + "'");
-    }
-    AppendSection(body, diag);
+    const PublicScriptErrorDiagnostic pub_diag =
+        BuildPublicScriptErrorDiagnostic(
+            ViewOrEmpty(result.error_message), ViewOrEmpty(result.error_stack),
+            result.worker_stderr,
+            "Script execution ended with status '" + std::string{stop_name} +
+                "'");
+    AppendSection(body, pub_diag.diagnostic);
     AppendSection(body, shaped.body);
     append_notices(body);
     AppendSection(body, FormatExecutedCallsSummary(result, counts));
@@ -920,10 +911,9 @@ ToolOutcome RenderScriptOutcome(const ToolCallRequest& request,
         !hint.empty()) {
       AppendSection(body, hint);
     }
-    const std::string err_summary =
-        (result.error_message.has_value() && !result.error_message->empty())
-            ? *result.error_message
-            : ("codemode " + std::string{stop_name});
+    const std::string err_summary = pub_diag.message.empty()
+                                        ? ("codemode " + std::string{stop_name})
+                                        : pub_diag.message;
     err = pike::MakeError(result.declined_by_user
                               ? pike::ErrorCode::kPermissionDenied
                               : ErrorCodeForStop(result.stop),

@@ -1,5 +1,6 @@
 #include "pike/tools/CodemodeWorker.hpp"
 
+#include "CodemodeDiagnostic.hpp"
 #include "CodemodePreludeAsset.hpp"
 #include "CodemodeProtocol.hpp"
 #include "pike/support/Json.hpp"
@@ -907,6 +908,7 @@ struct ExtractedException {
   std::string message{};
   std::string stack{};
   bool is_oom{false};
+  bool truncated{false};
 };
 
 bool LooksLikeOom(std::string_view msg) noexcept {
@@ -963,7 +965,14 @@ ExtractedException ExtractFatalException(JSContext* ctx, JSValueConst exc,
 
   {
     const JsCString msg{ctx, exc};
-    out.message = msg.Valid() ? msg.Copy() : "Uncaught JavaScript exception";
+    if (msg.Valid()) {
+      BoundedUtf8Text bounded =
+          BoundUtf8Prefix(msg.View(), kMaxScriptErrorDiagnosticBytes);
+      out.truncated = bounded.truncated;
+      out.message = std::move(bounded.text);
+    } else {
+      out.message = "Uncaught JavaScript exception";
+    }
   }
   // Clarify QuickJS TDZ shadowing errors such as `const api = await api(...)`.
   constexpr std::string_view kRefPrefix = "ReferenceError: ";
@@ -996,7 +1005,17 @@ ExtractedException ExtractFatalException(JSContext* ctx, JSValueConst exc,
     if (!JS_IsUndefined(stack_val.Get()) && !JS_IsNull(stack_val.Get()) &&
         !JS_IsException(stack_val.Get())) {
       if (const JsCString s{ctx, stack_val.Get()}; s.Valid()) {
-        out.stack = FilterStackTrace(s.View());
+        constexpr std::size_t kStackFilterWindow =
+            4U * kMaxScriptErrorDiagnosticBytes;
+        const std::string_view view = s.View();
+        const std::size_t scan = std::min(view.size(), kStackFilterWindow);
+        std::string filtered = FilterStackTrace(view.substr(0U, scan));
+        BoundedUtf8Text bounded =
+            BoundUtf8Prefix(filtered, kMaxScriptErrorDiagnosticBytes);
+        if (view.size() > scan || bounded.truncated) {
+          out.truncated = true;
+        }
+        out.stack = std::move(bounded.text);
       }
     }
     if (out.stack.empty()) {
@@ -1009,7 +1028,12 @@ ExtractedException ExtractFatalException(JSContext* ctx, JSValueConst exc,
         if (JS_IsString(file_val.Get())) {
           if (const JsCString f{ctx, file_val.Get()};
               f.Valid() && !f.View().empty()) {
-            fname = f.Copy();
+            BoundedUtf8Text fb =
+                BoundUtf8Prefix(f.View(), kMaxScriptErrorDiagnosticBytes / 4U);
+            if (fb.truncated) {
+              out.truncated = true;
+            }
+            fname = std::move(fb.text);
           }
         }
         out.stack = "    at " + fname + ":" + std::to_string(line_no);
@@ -1099,11 +1123,16 @@ UniqueJsContext CreateLockedExecutionContext(JSRuntime* rt) {
 }
 
 void SetReplyError(WorkerCompleteWire& reply, ScriptStop stop,
-                   std::string message, std::string stack = {}) {
+                   std::string message, std::string stack = {},
+                   bool already_truncated = false) {
+  BoundedScriptErrorParts parts = BoundScriptErrorParts(
+      message, stack, kMaxScriptErrorDiagnosticBytes, already_truncated);
   reply.script_stop = std::string{ScriptStopName(stop)};
-  reply.error_message = std::move(message);
-  if (!stack.empty()) {
-    reply.error_stack = std::move(stack);
+  reply.error_message = std::move(parts.message);
+  if (!parts.stack.empty()) {
+    reply.error_stack = std::move(parts.stack);
+  } else {
+    reply.error_stack.reset();
   }
 }
 
@@ -1111,7 +1140,9 @@ void SetScriptError(WorkerCompleteWire& reply, ExtractedException ex) {
   const ScriptStop stop = (ex.is_oom || LooksLikeOom(ex.message))
                               ? ScriptStop::kMemoryLimit
                               : ScriptStop::kScriptError;
-  SetReplyError(reply, stop, std::move(ex.message), std::move(ex.stack));
+  const bool was_truncated = ex.truncated;
+  SetReplyError(reply, stop, std::move(ex.message), std::move(ex.stack),
+                was_truncated);
 }
 
 void SetWorkerOrOomError(WorkerCompleteWire& reply, std::string_view prefix,
@@ -1119,8 +1150,10 @@ void SetWorkerOrOomError(WorkerCompleteWire& reply, std::string_view prefix,
   if (ex.is_oom) {
     SetScriptError(reply, std::move(ex));
   } else {
+    const bool was_truncated = ex.truncated;
     SetReplyError(reply, ScriptStop::kWorkerFailed,
-                  std::string{prefix} + ex.message, std::move(ex.stack));
+                  std::string{prefix} + ex.message, std::move(ex.stack),
+                  was_truncated);
   }
 }
 
